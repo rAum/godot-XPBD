@@ -292,14 +292,14 @@ void RDClothCompute::step_on_render_thread(
             }
         }
 
-        // 3. Colliders, velocity integration, & write pos/normal Texture2DRD on final substep
+        // 3a. Colliders & velocity integration
         {
             const bool is_last = (s + 1u == substeps);
             struct FinalizePC {
                 uint32_t cols, rows, col_cnt, write_tex;
                 float inv_h, prad, max_vel, pad0;
             } pc{
-                cols_, rows_, col_count, is_last ? 1u : 0u,
+                cols_, rows_, col_count, 0u,
                 1.0f / h, config.particle_radius, config.max_velocity, 0.0f
             };
             auto bytes = to_bytes(pc);
@@ -307,8 +307,14 @@ void RDClothCompute::step_on_render_thread(
             rd->compute_list_bind_uniform_set(cl, uset_finalize_, 0);
             rd->compute_list_set_push_constant(cl, bytes, bytes.size());
             rd->compute_list_dispatch(cl, gx, gy, 1);
-            if (!is_last) {
-                rd->compute_list_add_barrier(cl);
+            rd->compute_list_add_barrier(cl);
+
+            // 3b. On final substep, after barrier, compute race-free outward normals & store Texture2DRD
+            if (is_last) {
+                pc.write_tex = 1u;
+                auto tex_bytes = to_bytes(pc);
+                rd->compute_list_set_push_constant(cl, tex_bytes, tex_bytes.size());
+                rd->compute_list_dispatch(cl, gx, gy, 1);
             }
         }
     }

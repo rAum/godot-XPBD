@@ -67,8 +67,8 @@ private:
 
     godot::Vector3i subdivisions_{4, 4, 4};
     godot::Vector3 box_size_{1.2f, 1.2f, 1.2f};
-    float edge_compliance_ = 0.0008f;
-    float volume_compliance_ = 0.0004f;
+    float edge_compliance_ = 0.00001f;
+    float volume_compliance_ = 0.0f;
     float break_strain_ = 0.35f;
 
     std::unique_ptr<XPBDSolver> solver_;

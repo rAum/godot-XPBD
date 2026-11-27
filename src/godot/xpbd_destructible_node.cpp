@@ -42,7 +42,8 @@ void XPBDDestructibleMesh3D::rebuild_mesh() {
     XPBDWorld3D* world = XPBDWorld3D::find_world(this);
     solver_ = std::make_unique<XPBDSolver>(world ? world->job_system() : nullptr);
     solver_->config().substeps = world ? world->profile().cloth_substeps : 6;
-    solver_->config().iterations = 2;
+    solver_->config().iterations = 4;
+    solver_->config().linear_damping = 0.25f;
     solver_->config().enable_tearing = true;
     solver_->config().particle_radius = 0.04f;
 

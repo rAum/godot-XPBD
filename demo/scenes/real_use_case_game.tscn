@@ -125,11 +125,12 @@ break_strain = 1.65
 pin_top_edge = true
 
 [node name="HighResBannerBack" type="XPBDCloth3D" parent="XPBDWorld3D"]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0.0, 3.3, -4.2)
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0.0, 3.6, -4.2)
 backend = 1
 cols = 96
 rows = 96
-cloth_size = Vector2(3.6, 2.5)
+cloth_size = Vector2(3.6, 2.25)
+stretch_compliance = 0.0
 tearing_enabled = false
 pin_top_edge = true
 
@@ -160,9 +161,11 @@ stretch_compliance = 0.00001
 bend_compliance = 0.02
 
 [node name="DestructibleCrate" type="XPBDDestructibleMesh3D" parent="XPBDWorld3D"]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -0.2, 1.0, -1.2)
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -0.2, 0.15, -1.2)
 subdivisions = Vector3i(4, 4, 4)
 box_size = Vector3(1.05, 1.05, 1.05)
+edge_compliance = 0.00001
+volume_compliance = 0.0
 break_strain = 1.35
 
 [node name="FountainBasin" type="XPBDFluid3D" parent="XPBDWorld3D"]

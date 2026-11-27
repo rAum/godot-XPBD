@@ -407,9 +407,10 @@ GeneratedMesh build_destructible_tet_box(
         }
     }
 
+    // Godot 4 uses clockwise (CW) front-face winding when viewed from outside.
     auto emit_quad = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-        out.indices.push_back(a); out.indices.push_back(b); out.indices.push_back(c);
-        out.indices.push_back(a); out.indices.push_back(c); out.indices.push_back(d);
+        out.indices.push_back(a); out.indices.push_back(c); out.indices.push_back(b);
+        out.indices.push_back(a); out.indices.push_back(d); out.indices.push_back(c);
     };
 
     for (uint32_t y = 0; y < ny; ++y) {

@@ -189,6 +189,12 @@ static void test_destructible_tet_volume() {
     float height = box.max_pt.y - box.min_pt.y;
     EXPECT_TRUE(height > 0.65f && height < 1.35f, "Tetrahedral volume constraints prevent box collapse on floor");
 
+    // Verify Godot CW front-face winding produces strictly outward smooth normals on top face
+    AlignedVector<float> nx, ny, nz;
+    compute_smooth_normals(solver.particles(), solver.triangles(), solver.triangle_active(), nx, ny, nz, &jobs);
+    uint32_t top_center = (1u * 4u + 3u) * 4u + 1u; // (x=1, y=3, z=1) on top face
+    EXPECT_TRUE(ny[top_center] > 0.7f, "Top face smooth normal points strictly outward (+Y) for Godot CW winding");
+
     uint32_t blasted = solver.tear_constraints_in_sphere({0, 0.5f, 0}, 0.5f);
     EXPECT_TRUE(blasted > 0, "Blast breaks tetrahedral box constraints");
     std::printf("[PASS] test_destructible_tet_volume (settled height=%.3fm, blasted=%u)\n", height, blasted);

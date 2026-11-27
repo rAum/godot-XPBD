@@ -39,9 +39,10 @@ void compute_smooth_normals(
         float e1x = px[i1] - px[i0], e1y = py[i1] - py[i0], e1z = pz[i1] - pz[i0];
         float e2x = px[i2] - px[i0], e2y = py[i2] - py[i0], e2z = pz[i2] - pz[i0];
 
-        float fx = e1y * e2z - e1z * e2y;
-        float fy = e1z * e2x - e1x * e2z;
-        float fz = e1x * e2y - e1y * e2x;
+        // Godot 4 front faces use clockwise (CW) winding -> outward normal is e2 x e1.
+        float fx = e2y * e1z - e2z * e1y;
+        float fy = e2z * e1x - e2x * e1z;
+        float fz = e2x * e1y - e2y * e1x;
 
         nx[i0] += fx; ny[i0] += fy; nz[i0] += fz;
         nx[i1] += fx; ny[i1] += fy; nz[i1] += fz;
@@ -110,9 +111,10 @@ void compute_smooth_normals_and_tangents(
         float e1x = px[i1] - px[i0], e1y = py[i1] - py[i0], e1z = pz[i1] - pz[i0];
         float e2x = px[i2] - px[i0], e2y = py[i2] - py[i0], e2z = pz[i2] - pz[i0];
 
-        float fx = e1y * e2z - e1z * e2y;
-        float fy = e1z * e2x - e1x * e2z;
-        float fz = e1x * e2y - e1y * e2x;
+        // Godot 4 front faces use clockwise (CW) winding -> outward normal is e2 x e1.
+        float fx = e2y * e1z - e2z * e1y;
+        float fy = e2z * e1x - e2x * e1z;
+        float fz = e2x * e1y - e2y * e1x;
 
         out_nx[i0] += fx; out_ny[i0] += fy; out_nz[i0] += fz;
         out_nx[i1] += fx; out_ny[i1] += fy; out_nz[i1] += fz;
