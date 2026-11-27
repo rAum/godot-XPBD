@@ -160,14 +160,20 @@ void XPBDSolver::clear() {
     dist_constraints_.clear();
     bend_constraints_.clear();
     vol_constraints_.clear();
+    neohookean_constraints_.clear();
     pins_.clear();
     skinned_tethers_.clear();
     dist_batches_.clear();
     bend_batches_.clear();
     vol_batches_.clear();
+    neohookean_batches_.clear();
     triangles_.clear();
     triangle_active_.clear();
     collider_feedback_.clear();
+    rest_enclosed_volume_ = 0.0f;
+    pressure_volume_sign_ = 1.0f;
+    effective_pressure_factor_ = config_.pressure_factor;
+    pressure_lambda_ = 0.0f;
     batches_dirty_ = true;
     topology_dirty_ = false;
     broken_count_.store(0, std::memory_order_relaxed);
@@ -247,6 +253,97 @@ void XPBDSolver::add_volume_constraint(uint32_t i0, uint32_t i1, uint32_t i2, ui
     batches_dirty_ = true;
 }
 
+void XPBDSolver::add_neohookean_constraint(
+    uint32_t i0, uint32_t i1, uint32_t i2, uint32_t i3,
+    float youngs_modulus, float poisson_ratio,
+    float plastic_yield, float plastic_rate
+) {
+    if (i0 >= particles_.count || i1 >= particles_.count ||
+        i2 >= particles_.count || i3 >= particles_.count) return;
+
+    Vec3 p0 = particles_.get_pos(i0);
+    Vec3 p1 = particles_.get_pos(i1);
+    Vec3 p2 = particles_.get_pos(i2);
+    Vec3 p3 = particles_.get_pos(i3);
+
+    Vec3 d1 = p1 - p0;
+    Vec3 d2 = p2 - p0;
+    Vec3 d3 = p3 - p0;
+    float det = d1.cross(d2).dot(d3);
+    if (!std::isfinite(det) || std::abs(det) < 1e-9f) return;
+    if (det < 0.0f) {
+        std::swap(i1, i2);
+        std::swap(d1, d2);
+        det = -det;
+    }
+
+    // Invert 3x3 column-major rest shape matrix D_m = [d1 d2 d3]
+    // Rows of D_m^{-1} are (d2 x d3)/det, (d3 x d1)/det, (d1 x d2)/det
+    const float inv_det = 1.0f / det;
+    Vec3 r0 = d2.cross(d3) * inv_det;
+    Vec3 r1 = d3.cross(d1) * inv_det;
+    Vec3 r2 = d1.cross(d2) * inv_det;
+
+    const float E = std::max(10.0f, youngs_modulus);
+    const float nu = clampf(poisson_ratio, 0.01f, 0.495f);
+    const float mu = E / (2.0f * (1.0f + nu));
+    const float lam = (E * nu) / ((1.0f + nu) * (1.0f - 2.0f * nu));
+    const float v0 = det / 6.0f;
+
+    NeoHookeanConstraint nh;
+    nh.i0 = i0; nh.i1 = i1; nh.i2 = i2; nh.i3 = i3;
+    // Column-major storage: col c at [c*3 + row]
+    nh.inv_dm[0] = r0.x; nh.inv_dm[1] = r1.x; nh.inv_dm[2] = r2.x;
+    nh.inv_dm[3] = r0.y; nh.inv_dm[4] = r1.y; nh.inv_dm[5] = r2.y;
+    nh.inv_dm[6] = r0.z; nh.inv_dm[7] = r1.z; nh.inv_dm[8] = r2.z;
+    nh.rest_volume = v0;
+    nh.lambda_compliance = 1.0f / std::max(lam * v0, 1e-6f);
+    nh.mu_compliance = 1.0f / std::max(mu * v0, 1e-6f);
+    nh.gamma = 1.0f + mu / std::max(lam, 1e-6f);
+    nh.plastic_yield = std::max(0.0f, plastic_yield);
+    nh.plastic_rate = std::max(0.0f, plastic_rate);
+    nh.active = 1;
+    neohookean_constraints_.push_back(nh);
+    batches_dirty_ = true;
+}
+
+float XPBDSolver::current_enclosed_volume() const {
+    if (triangles_.empty() || particles_.count == 0) return 0.0f;
+    // Subtract centroid for translation invariance & float32 precision
+    double cx = 0.0, cy = 0.0, cz = 0.0;
+    for (uint32_t i = 0; i < particles_.count; ++i) {
+        cx += particles_.pos_x[i];
+        cy += particles_.pos_y[i];
+        cz += particles_.pos_z[i];
+    }
+    const float inv_n = 1.0f / static_cast<float>(particles_.count);
+    Vec3 c{static_cast<float>(cx) * inv_n, static_cast<float>(cy) * inv_n, static_cast<float>(cz) * inv_n};
+
+    const uint32_t tri_count = static_cast<uint32_t>(triangles_.size() / 3);
+    const bool has_active = (triangle_active_.size() == tri_count);
+    double sum6 = 0.0;
+    for (uint32_t t = 0; t < tri_count; ++t) {
+        if (has_active && !triangle_active_[t]) continue;
+        Vec3 q0 = particles_.get_pos(triangles_[t * 3 + 0]) - c;
+        Vec3 q1 = particles_.get_pos(triangles_[t * 3 + 1]) - c;
+        Vec3 q2 = particles_.get_pos(triangles_[t * 3 + 2]) - c;
+        // Godot CW outward winding: (q2 x q1) . q0 > 0
+        sum6 += static_cast<double>(q2.cross(q1).dot(q0));
+    }
+    return static_cast<float>(sum6 / 6.0) * pressure_volume_sign_;
+}
+
+void XPBDSolver::recompute_rest_enclosed_volume() {
+    pressure_volume_sign_ = 1.0f;
+    float signed_vol = current_enclosed_volume();
+    if (signed_vol < 0.0f) {
+        pressure_volume_sign_ = -1.0f;
+        signed_vol = -signed_vol;
+    }
+    rest_enclosed_volume_ = signed_vol;
+    effective_pressure_factor_ = config_.pressure_factor;
+}
+
 void XPBDSolver::add_pin_constraint(uint32_t particle, const Vec3& target, float compliance) {
     if (particle >= particles_.count) return;
     pins_.push_back({particle, target, std::max(0.0f, compliance)});
@@ -320,6 +417,7 @@ void XPBDSolver::build_color_batches() {
     // 2-vertex coloring in opposite-edge mode cuts cloth bending batches ~3x!
     bend_batches_ = color_bending_constraints(bend_constraints_, particles_.count, !config_.use_dihedral_bending);
     vol_batches_ = color_volume_constraints(vol_constraints_, particles_.count);
+    neohookean_batches_ = color_neohookean_constraints(neohookean_constraints_, particles_.count);
     last_colored_dihedral_ = config_.use_dihedral_bending;
     batches_dirty_ = false;
 }
@@ -479,6 +577,19 @@ void XPBDSolver::step(float dt) {
             }
         }
         if (pre_nan > 0) sanitized_nan_count_.fetch_add(pre_nan, std::memory_order_relaxed);
+    }
+
+    // Handle pressure decay when a closed inflatable soft body has been punctured
+    if (config_.enable_pressure) {
+        if (rest_enclosed_volume_ <= 1e-8f && !triangles_.empty()) {
+            recompute_rest_enclosed_volume();
+        }
+        uint32_t broken_now = broken_count_.load(std::memory_order_relaxed);
+        if (config_.deflate_on_puncture && broken_now > 0) {
+            effective_pressure_factor_ = std::max(0.0f, effective_pressure_factor_ - config_.deflate_rate * dt);
+        } else {
+            effective_pressure_factor_ = config_.pressure_factor;
+        }
     }
 
     for (uint32_t s = 0; s < substeps; ++s) {
@@ -696,6 +807,8 @@ void XPBDSolver::substep_solve_constraints(float h) {
     for (auto& c : dist_constraints_) c.lambda = 0.0f;
     for (auto& b : bend_constraints_) b.lambda = 0.0f;
     for (auto& v : vol_constraints_) v.lambda = 0.0f;
+    for (auto& nh : neohookean_constraints_) { nh.lambda_h = 0.0f; nh.lambda_d = 0.0f; }
+    pressure_lambda_ = 0.0f;
 
     const uint32_t iters = std::max(1u, config_.iterations);
     for (uint32_t it = 0; it < iters; ++it) {
@@ -709,6 +822,12 @@ void XPBDSolver::substep_solve_constraints(float h) {
         }
         for (const auto& batch : vol_batches_) {
             substep_solve_volume_batch(batch, inv_h2);
+        }
+        for (const auto& batch : neohookean_batches_) {
+            substep_solve_neohookean_batch(batch, h, inv_h2);
+        }
+        if (config_.enable_pressure && rest_enclosed_volume_ > 1e-8f && effective_pressure_factor_ > 1e-4f) {
+            substep_solve_pressure(inv_h2);
         }
     }
 }
@@ -1056,6 +1175,254 @@ void XPBDSolver::substep_solve_volume_batch(const ColorBatch& batch, float inv_h
     });
 }
 
+void XPBDSolver::substep_solve_neohookean_batch(const ColorBatch& batch, float h, float inv_h2) {
+    if (batch.count == 0) return;
+
+    float* __restrict px = particles_.pos_x.data();
+    float* __restrict py = particles_.pos_y.data();
+    float* __restrict pz = particles_.pos_z.data();
+    const float* __restrict inv_m = particles_.inv_mass.data();
+    NeoHookeanConstraint* constraints = neohookean_constraints_.data() + batch.offset;
+    const float max_corr = config_.max_correction;
+
+    jobs_->parallel_for(batch.count, 512, [=](uint32_t begin, uint32_t end) {
+        for (uint32_t k = begin; k < end; ++k) {
+            NeoHookeanConstraint& nh = constraints[k];
+            if (!nh.active) continue;
+
+            const uint32_t i0 = nh.i0, i1 = nh.i1, i2 = nh.i2, i3 = nh.i3;
+            const float w0 = inv_m[i0], w1 = inv_m[i1], w2 = inv_m[i2], w3 = inv_m[i3];
+            if (w0 + w1 + w2 + w3 <= 0.0f) continue;
+
+            const float* Q = nh.inv_dm; // Column-major D_m^{-1}: Q[col*3 + row]
+
+            auto compute_F = [&](Vec3& f1, Vec3& f2, Vec3& f3) {
+                Vec3 p0{px[i0], py[i0], pz[i0]};
+                Vec3 d1{px[i1] - p0.x, py[i1] - p0.y, pz[i1] - p0.z};
+                Vec3 d2{px[i2] - p0.x, py[i2] - p0.y, pz[i2] - p0.z};
+                Vec3 d3{px[i3] - p0.x, py[i3] - p0.y, pz[i3] - p0.z};
+                f1 = d1 * Q[0] + d2 * Q[1] + d3 * Q[2];
+                f2 = d1 * Q[3] + d2 * Q[4] + d3 * Q[5];
+                f3 = d1 * Q[6] + d2 * Q[7] + d3 * Q[8];
+            };
+
+            auto apply_clamped = [&](uint32_t idx, const Vec3& g, float dl_w) {
+                if (dl_w == 0.0f) return;
+                Vec3 dp = g * dl_w;
+                float l2 = dp.length_sq();
+                if (l2 > max_corr * max_corr) {
+                    dp *= (max_corr / std::sqrt(l2));
+                }
+                px[idx] += dp.x;
+                py[idx] += dp.y;
+                pz[idx] += dp.z;
+            };
+
+            // 1. Deviatoric constraint: C_D = sqrt(||F||_F^2) (Macklin & Müller 2021)
+            {
+                Vec3 f1, f2, f3;
+                compute_F(f1, f2, f3);
+                float frob2 = f1.length_sq() + f2.length_sq() + f3.length_sq();
+                float C_D = std::sqrt(std::max(frob2, 1e-10f));
+                if (C_D > 1e-5f) {
+                    float inv_cd = 1.0f / C_D;
+                    // [g1 g2 g3] = (1/C_D) * F * (D_m^{-1})^T
+                    Vec3 g1 = (f1 * Q[0] + f2 * Q[3] + f3 * Q[6]) * inv_cd;
+                    Vec3 g2 = (f1 * Q[1] + f2 * Q[4] + f3 * Q[7]) * inv_cd;
+                    Vec3 g3 = (f1 * Q[2] + f2 * Q[5] + f3 * Q[8]) * inv_cd;
+                    Vec3 g0 = -(g1 + g2 + g3);
+
+                    float denom = w0 * g0.length_sq() + w1 * g1.length_sq() +
+                                  w2 * g2.length_sq() + w3 * g3.length_sq();
+                    float alpha_d = nh.mu_compliance * inv_h2;
+                    if (denom + alpha_d > 1e-10f) {
+                        float dlam = (-C_D - alpha_d * nh.lambda_d) / (denom + alpha_d);
+                        nh.lambda_d += dlam;
+                        apply_clamped(i0, g0, dlam * w0);
+                        apply_clamped(i1, g1, dlam * w1);
+                        apply_clamped(i2, g2, dlam * w2);
+                        apply_clamped(i3, g3, dlam * w3);
+                    }
+                }
+            }
+
+            // 2. Hydrostatic constraint: C_H = det(F) - gamma (100% inversion-safe!)
+            {
+                Vec3 f1, f2, f3;
+                compute_F(f1, f2, f3);
+                float det_F = f1.cross(f2).dot(f3);
+                float C_H = det_F - nh.gamma;
+
+                // Cofactor matrix P_H = [f2 x f3, f3 x f1, f1 x f2]
+                Vec3 p1 = f2.cross(f3);
+                Vec3 p2 = f3.cross(f1);
+                Vec3 p3 = f1.cross(f2);
+
+                Vec3 g1 = p1 * Q[0] + p2 * Q[3] + p3 * Q[6];
+                Vec3 g2 = p1 * Q[1] + p2 * Q[4] + p3 * Q[7];
+                Vec3 g3 = p1 * Q[2] + p2 * Q[5] + p3 * Q[8];
+                Vec3 g0 = -(g1 + g2 + g3);
+
+                float denom = w0 * g0.length_sq() + w1 * g1.length_sq() +
+                              w2 * g2.length_sq() + w3 * g3.length_sq();
+                float alpha_h = nh.lambda_compliance * inv_h2;
+                if (denom + alpha_h > 1e-10f) {
+                    float dlam = (-C_H - alpha_h * nh.lambda_h) / (denom + alpha_h);
+                    nh.lambda_h += dlam;
+                    apply_clamped(i0, g0, dlam * w0);
+                    apply_clamped(i1, g1, dlam * w1);
+                    apply_clamped(i2, g2, dlam * w2);
+                    apply_clamped(i3, g3, dlam * w3);
+                }
+            }
+
+            // 3. Optional permanent plastic deformation (rotation-invariant Green-Lagrange strain ||F^T F - I||_F)
+            if (nh.plastic_yield > 0.0f && nh.plastic_rate > 0.0f) {
+                Vec3 f1, f2, f3;
+                compute_F(f1, f2, f3);
+                float c11 = f1.length_sq() - 1.0f;
+                float c22 = f2.length_sq() - 1.0f;
+                float c33 = f3.length_sq() - 1.0f;
+                float c12 = f1.dot(f2);
+                float c23 = f2.dot(f3);
+                float c31 = f3.dot(f1);
+                float distortion = std::sqrt(
+                    c11 * c11 + c22 * c22 + c33 * c33 +
+                    2.0f * (c12 * c12 + c23 * c23 + c31 * c31)
+                );
+                if (distortion > nh.plastic_yield) {
+                    Vec3 p0{px[i0], py[i0], pz[i0]};
+                    Vec3 ds1{px[i1] - p0.x, py[i1] - p0.y, pz[i1] - p0.z};
+                    Vec3 ds2{px[i2] - p0.x, py[i2] - p0.y, pz[i2] - p0.z};
+                    Vec3 ds3{px[i3] - p0.x, py[i3] - p0.y, pz[i3] - p0.z};
+                    float det_ds = ds1.cross(ds2).dot(ds3);
+                    if (det_ds > 0.25f * (6.0f * nh.rest_volume)) {
+                        // Invert current D_m^{-1} to recover D_m, blend toward D_s, re-invert
+                        Vec3 q0{Q[0], Q[1], Q[2]};
+                        Vec3 q1{Q[3], Q[4], Q[5]};
+                        Vec3 q2{Q[6], Q[7], Q[8]};
+                        float det_q = q0.cross(q1).dot(q2);
+                        if (std::abs(det_q) > 1e-9f) {
+                            float inv_dq = 1.0f / det_q;
+                            Vec3 mr0 = q1.cross(q2) * inv_dq;
+                            Vec3 mr1 = q2.cross(q0) * inv_dq;
+                            Vec3 mr2 = q0.cross(q1) * inv_dq;
+                            Vec3 dm1{mr0.x, mr1.x, mr2.x};
+                            Vec3 dm2{mr0.y, mr1.y, mr2.y};
+                            Vec3 dm3{mr0.z, mr1.z, mr2.z};
+
+                            float blend = clampf(nh.plastic_rate * h, 0.0f, 0.25f);
+                            Vec3 n1 = lerp_vec3(dm1, ds1, blend);
+                            Vec3 n2 = lerp_vec3(dm2, ds2, blend);
+                            Vec3 n3 = lerp_vec3(dm3, ds3, blend);
+                            float ndet = n1.cross(n2).dot(n3);
+                            float target_det = 6.0f * nh.rest_volume;
+                            if (ndet > 0.20f * target_det) {
+                                // Volume-preserving (isochoric / J2) plasticity: clay/metal dents and bulges
+                                // permanently without ever collapsing to zero volume under gravity!
+                                float vol_scale = std::cbrt(target_det / ndet);
+                                n1 *= vol_scale;
+                                n2 *= vol_scale;
+                                n3 *= vol_scale;
+                                float inv_nd = 1.0f / target_det;
+                                Vec3 nr0 = n2.cross(n3) * inv_nd;
+                                Vec3 nr1 = n3.cross(n1) * inv_nd;
+                                Vec3 nr2 = n1.cross(n2) * inv_nd;
+                                nh.inv_dm[0] = nr0.x; nh.inv_dm[1] = nr1.x; nh.inv_dm[2] = nr2.x;
+                                nh.inv_dm[3] = nr0.y; nh.inv_dm[4] = nr1.y; nh.inv_dm[5] = nr2.y;
+                                nh.inv_dm[6] = nr0.z; nh.inv_dm[7] = nr1.z; nh.inv_dm[8] = nr2.z;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+void XPBDSolver::substep_solve_pressure(float inv_h2) {
+    const uint32_t vcount = particles_.count;
+    const uint32_t tri_count = static_cast<uint32_t>(triangles_.size() / 3);
+    if (vcount == 0 || tri_count == 0) return;
+
+    pressure_gx_.assign(vcount, 0.0f);
+    pressure_gy_.assign(vcount, 0.0f);
+    pressure_gz_.assign(vcount, 0.0f);
+
+    float* __restrict px = particles_.pos_x.data();
+    float* __restrict py = particles_.pos_y.data();
+    float* __restrict pz = particles_.pos_z.data();
+    const float* __restrict inv_m = particles_.inv_mass.data();
+    float* __restrict gx = pressure_gx_.data();
+    float* __restrict gy = pressure_gy_.data();
+    float* __restrict gz = pressure_gz_.data();
+
+    // Translation-invariant centroid for numerical accuracy
+    float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+    for (uint32_t i = 0; i < vcount; ++i) { cx += px[i]; cy += py[i]; cz += pz[i]; }
+    const float inv_n = 1.0f / static_cast<float>(vcount);
+    cx *= inv_n; cy *= inv_n; cz *= inv_n;
+
+    const bool has_active = (triangle_active_.size() == tri_count);
+    const float sign_scale = pressure_volume_sign_ / 6.0f;
+    double cur_vol = 0.0;
+
+    for (uint32_t t = 0; t < tri_count; ++t) {
+        if (has_active && !triangle_active_[t]) continue;
+        const uint32_t i0 = triangles_[t * 3 + 0];
+        const uint32_t i1 = triangles_[t * 3 + 1];
+        const uint32_t i2 = triangles_[t * 3 + 2];
+
+        Vec3 q0{px[i0] - cx, py[i0] - cy, pz[i0] - cz};
+        Vec3 q1{px[i1] - cx, py[i1] - cy, pz[i1] - cz};
+        Vec3 q2{px[i2] - cx, py[i2] - cy, pz[i2] - cz};
+
+        Vec3 c21 = q2.cross(q1);
+        cur_vol += static_cast<double>(c21.dot(q0)) * static_cast<double>(sign_scale);
+
+        Vec3 g0 = c21 * sign_scale;
+        Vec3 g1 = q0.cross(q2) * sign_scale;
+        Vec3 g2 = q1.cross(q0) * sign_scale;
+
+        gx[i0] += g0.x; gy[i0] += g0.y; gz[i0] += g0.z;
+        gx[i1] += g1.x; gy[i1] += g1.y; gz[i1] += g1.z;
+        gx[i2] += g2.x; gy[i2] += g2.y; gz[i2] += g2.z;
+    }
+
+    double denom = 0.0;
+    for (uint32_t i = 0; i < vcount; ++i) {
+        if (inv_m[i] <= 0.0f) continue;
+        float g2 = gx[i] * gx[i] + gy[i] * gy[i] + gz[i] * gz[i];
+        denom += static_cast<double>(inv_m[i] * g2);
+    }
+
+    const float target_vol = rest_enclosed_volume_ * effective_pressure_factor_;
+    const float C = static_cast<float>(cur_vol) - target_vol;
+    const float alpha_tilde = config_.pressure_compliance * inv_h2;
+    const double total_denom = denom + static_cast<double>(alpha_tilde);
+    if (total_denom < 1e-12) return;
+
+    const float dlambda = static_cast<float>((-static_cast<double>(C) - static_cast<double>(alpha_tilde * pressure_lambda_)) / total_denom);
+    pressure_lambda_ += dlambda;
+
+    const float max_corr = config_.max_correction;
+    const float max_corr2 = max_corr * max_corr;
+    for (uint32_t i = 0; i < vcount; ++i) {
+        float w = inv_m[i];
+        if (w <= 0.0f) continue;
+        float s = dlambda * w;
+        float dx = gx[i] * s, dy = gy[i] * s, dz = gz[i] * s;
+        float l2 = dx * dx + dy * dy + dz * dz;
+        if (l2 > max_corr2) {
+            float sc = max_corr / std::sqrt(l2);
+            dx *= sc; dy *= sc; dz *= sc;
+        }
+        px[i] += dx;
+        py[i] += dy;
+        pz[i] += dz;
+    }
+}
+
 void XPBDSolver::substep_solve_collisions(float substep_alpha, float h) {
     if (colliders_.empty()) return;
 
@@ -1270,6 +1637,18 @@ void XPBDSolver::prune_broken_triangles() {
             broken_edges.count(edge_key(v.i1, v.i3)) ||
             broken_edges.count(edge_key(v.i2, v.i3))) {
             v.active = 0;
+        }
+    }
+
+    for (auto& nh : neohookean_constraints_) {
+        if (!nh.active) continue;
+        if (broken_edges.count(edge_key(nh.i0, nh.i1)) ||
+            broken_edges.count(edge_key(nh.i0, nh.i2)) ||
+            broken_edges.count(edge_key(nh.i0, nh.i3)) ||
+            broken_edges.count(edge_key(nh.i1, nh.i2)) ||
+            broken_edges.count(edge_key(nh.i1, nh.i3)) ||
+            broken_edges.count(edge_key(nh.i2, nh.i3))) {
+            nh.active = 0;
         }
     }
 

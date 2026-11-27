@@ -23,6 +23,7 @@ add_library(xpbd_core STATIC
     src/core/spatial_hash.cpp
     src/core/graph_coloring.cpp
     src/core/xpbd_solver.cpp
+    src/core/xpbd_rigid_ragdoll.cpp
     src/core/pbf_fluid_solver.cpp
     src/core/mesh_generators.cpp
     src/core/vertex_packer.cpp
@@ -82,6 +83,9 @@ if(XPBD_BUILD_GDEXTENSION)
         src/godot/xpbd_rope_node.cpp
         src/godot/xpbd_destructible_node.cpp
         src/godot/xpbd_fluid_node.cpp
+        src/godot/xpbd_jiggle_node.cpp
+        src/godot/xpbd_softbody_node.cpp
+        src/godot/xpbd_ragdoll_node.cpp
         src/godot/register_types.cpp
     )
 
@@ -132,6 +136,10 @@ if(XPBD_BUILD_TESTS)
     add_executable(test_stability_and_real_usecase tests/test_stability_and_real_usecase.cpp)
     target_link_libraries(test_stability_and_real_usecase PRIVATE xpbd_core)
     add_test(NAME xpbd_stability_and_usecase_tests COMMAND test_stability_and_real_usecase)
+
+    add_executable(test_advanced_xpbd tests/test_advanced_xpbd.cpp)
+    target_link_libraries(test_advanced_xpbd PRIVATE xpbd_core)
+    add_test(NAME xpbd_advanced_softbody_ragdoll_tests COMMAND test_advanced_xpbd)
 
     add_executable(bench_steamdeck tests/bench_steamdeck.cpp)
     target_link_libraries(bench_steamdeck PRIVATE xpbd_core)

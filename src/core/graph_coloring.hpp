@@ -27,4 +27,9 @@ std::vector<ColorBatch> color_volume_constraints(
     uint32_t particle_count
 );
 
+std::vector<ColorBatch> color_neohookean_constraints(
+    std::vector<NeoHookeanConstraint>& constraints,
+    uint32_t particle_count
+);
+
 } // namespace xpbd

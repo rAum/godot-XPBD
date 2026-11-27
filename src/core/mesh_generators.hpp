@@ -79,4 +79,61 @@ GeneratedMesh build_destructible_tet_box(
     float break_strain
 );
 
+// Watertight CW geodesic icosphere for closed-mesh overpressure soft bodies (balloons, tires, slimes)
+GeneratedMesh build_pressure_icosphere(
+    XPBDSolver& solver,
+    uint32_t subdivisions,
+    float radius,
+    const Vec3& center,
+    float stretch_compliance,
+    float bend_compliance,
+    float break_strain = 0.0f
+);
+
+// Stable Neo-Hookean FEM tetrahedral grid box with optional plastic deformation
+GeneratedMesh build_neohookean_tet_box(
+    XPBDSolver& solver,
+    uint32_t nx,
+    uint32_t ny,
+    uint32_t nz,
+    const Vec3& origin,
+    const Vec3& size,
+    float youngs_modulus,
+    float poisson_ratio,
+    float plastic_yield = 0.0f,
+    float plastic_rate = 0.0f
+);
+
+// Coarse tetrahedral cage barycentric embedding: simulates a lightweight Neo-Hookean tet cage
+// (e.g. 4x4x4) and deforms an arbitrary high-resolution artist ArrayMesh smoothly at runtime!
+struct CageBinding {
+    uint32_t tet_v[4] = {0, 0, 0, 0};
+    float w[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+};
+
+struct CageEmbedding {
+    std::vector<CageBinding> bindings; // Size = high-res render vertex count
+};
+
+CageEmbedding build_embedded_neohookean_cage(
+    XPBDSolver& solver,
+    const Vec3* render_vertices,
+    uint32_t render_vertex_count,
+    uint32_t nx,
+    uint32_t ny,
+    uint32_t nz,
+    float padding,
+    float youngs_modulus,
+    float poisson_ratio,
+    float plastic_yield = 0.0f,
+    float plastic_rate = 0.0f
+);
+
+void evaluate_cage_embedding(
+    const CageEmbedding& embedding,
+    const ParticleSystemSoA& cage_particles,
+    ParticleSystemSoA& out_render_particles,
+    JobSystem* jobs = nullptr
+);
+
 } // namespace xpbd

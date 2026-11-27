@@ -437,4 +437,332 @@ GeneratedMesh build_destructible_tet_box(
     return out;
 }
 
+GeneratedMesh build_pressure_icosphere(
+    XPBDSolver& solver,
+    uint32_t subdivisions,
+    float radius,
+    const Vec3& center,
+    float stretch_compliance,
+    float bend_compliance,
+    float break_strain
+) {
+    solver.clear();
+    GeneratedMesh out;
+    subdivisions = std::clamp(subdivisions, 1u, 4u);
+    radius = std::max(radius, 0.05f);
+
+    const float phi = (1.0f + std::sqrt(5.0f)) * 0.5f;
+    std::vector<Vec3> verts = {
+        {-1,  phi, 0}, { 1,  phi, 0}, {-1, -phi, 0}, { 1, -phi, 0},
+        { 0, -1,  phi}, { 0,  1,  phi}, { 0, -1, -phi}, { 0,  1, -phi},
+        { phi, 0, -1}, { phi, 0,  1}, {-phi, 0, -1}, {-phi, 0,  1}
+    };
+    for (auto& v : verts) v = v.normalized();
+
+    // Base icosahedron faces (initially CCW; converted to Godot CW outward below)
+    std::vector<uint32_t> tris = {
+        0,11,5,  0,5,1,   0,1,7,   0,7,10,  0,10,11,
+        1,5,9,   5,11,4,  11,10,2, 10,7,6,  7,1,8,
+        3,9,4,   3,4,2,   3,2,6,   3,6,8,   3,8,9,
+        4,9,5,   2,4,11,  6,2,10,  8,6,7,   9,8,1
+    };
+
+    for (uint32_t s = 0; s < subdivisions; ++s) {
+        std::unordered_map<uint64_t, uint32_t> midpoint_cache;
+        midpoint_cache.reserve(tris.size());
+        auto get_mid = [&](uint32_t a, uint32_t b) -> uint32_t {
+            uint64_t key = edge_id(a, b);
+            auto it = midpoint_cache.find(key);
+            if (it != midpoint_cache.end()) return it->second;
+            uint32_t idx = static_cast<uint32_t>(verts.size());
+            verts.push_back((verts[a] + verts[b]).normalized());
+            midpoint_cache.emplace(key, idx);
+            return idx;
+        };
+
+        std::vector<uint32_t> next_tris;
+        next_tris.reserve(tris.size() * 4);
+        for (size_t t = 0; t < tris.size(); t += 3) {
+            uint32_t a = tris[t + 0];
+            uint32_t b = tris[t + 1];
+            uint32_t c = tris[t + 2];
+            uint32_t ab = get_mid(a, b);
+            uint32_t bc = get_mid(b, c);
+            uint32_t ca = get_mid(c, a);
+            next_tris.insert(next_tris.end(), {a, ab, ca, b, bc, ab, c, ca, bc, ab, bc, ca});
+        }
+        tris.swap(next_tris);
+    }
+
+    // Ensure Godot 4 CW outward winding on every triangle: (p2 - p0) x (p1 - p0) points outward (+dir)
+    for (size_t t = 0; t < tris.size(); t += 3) {
+        Vec3 p0 = verts[tris[t + 0]];
+        Vec3 p1 = verts[tris[t + 1]];
+        Vec3 p2 = verts[tris[t + 2]];
+        Vec3 outward = (p2 - p0).cross(p1 - p0);
+        if (outward.dot(p0 + p1 + p2) < 0.0f) {
+            std::swap(tris[t + 1], tris[t + 2]);
+        }
+    }
+
+    const uint32_t vcount = static_cast<uint32_t>(verts.size());
+    solver.particles().reserve(vcount);
+    out.uvs.reserve(vcount * 2);
+    constexpr float kInvTwoPi = 1.0f / 6.28318530717958647692f;
+    constexpr float kInvPi = 1.0f / 3.14159265358979323846f;
+    for (const Vec3& d : verts) {
+        solver.particles().add_particle(center + d * radius, 1.0f);
+        float u = 0.5f + std::atan2(d.z, d.x) * kInvTwoPi;
+        float v = 0.5f - std::asin(std::clamp(d.y, -1.0f, 1.0f)) * kInvPi;
+        out.uvs.push_back(u);
+        out.uvs.push_back(v);
+    }
+
+    struct EdgeAdj { uint32_t v0, v1, opp0, opp1; };
+    std::unordered_map<uint64_t, EdgeAdj> edges;
+    edges.reserve(tris.size());
+    auto reg_edge = [&](uint32_t a, uint32_t b, uint32_t opp) {
+        uint64_t k = edge_id(a, b);
+        auto it = edges.find(k);
+        if (it == edges.end()) {
+            edges.emplace(k, EdgeAdj{std::min(a, b), std::max(a, b), opp, UINT32_MAX});
+        } else if (it->second.opp1 == UINT32_MAX && it->second.opp0 != opp) {
+            it->second.opp1 = opp;
+        }
+    };
+
+    for (size_t t = 0; t < tris.size(); t += 3) {
+        uint32_t a = tris[t + 0], b = tris[t + 1], c = tris[t + 2];
+        reg_edge(a, b, c);
+        reg_edge(b, c, a);
+        reg_edge(c, a, b);
+    }
+
+    for (const auto& kv : edges) {
+        const EdgeAdj& e = kv.second;
+        solver.add_distance_constraint(e.v0, e.v1, stretch_compliance, break_strain);
+        if (bend_compliance >= 0.0f && e.opp0 != UINT32_MAX && e.opp1 != UINT32_MAX) {
+            solver.add_bending_constraint(e.v0, e.v1, e.opp0, e.opp1, bend_compliance);
+        }
+    }
+
+    out.indices = std::move(tris);
+    solver.set_triangles(out.indices);
+    solver.recompute_rest_enclosed_volume();
+    solver.build_color_batches();
+    return out;
+}
+
+GeneratedMesh build_neohookean_tet_box(
+    XPBDSolver& solver,
+    uint32_t nx,
+    uint32_t ny,
+    uint32_t nz,
+    const Vec3& origin,
+    const Vec3& size,
+    float youngs_modulus,
+    float poisson_ratio,
+    float plastic_yield,
+    float plastic_rate
+) {
+    solver.clear();
+    GeneratedMesh out;
+    nx = std::max(nx, 1u);
+    ny = std::max(ny, 1u);
+    nz = std::max(nz, 1u);
+
+    const uint32_t vx = nx + 1;
+    const uint32_t vy = ny + 1;
+    const uint32_t vz = nz + 1;
+    const uint32_t vcount = vx * vy * vz;
+    solver.particles().reserve(vcount);
+    out.uvs.reserve(vcount * 2);
+
+    auto vid = [vx, vy](uint32_t x, uint32_t y, uint32_t z) {
+        return (z * vy + y) * vx + x;
+    };
+
+    for (uint32_t z = 0; z < vz; ++z) {
+        for (uint32_t y = 0; y < vy; ++y) {
+            for (uint32_t x = 0; x < vx; ++x) {
+                float fx = static_cast<float>(x) / static_cast<float>(nx);
+                float fy = static_cast<float>(y) / static_cast<float>(ny);
+                float fz = static_cast<float>(z) / static_cast<float>(nz);
+                Vec3 p{
+                    origin.x + (fx - 0.5f) * size.x,
+                    origin.y + fy * size.y,
+                    origin.z + (fz - 0.5f) * size.z
+                };
+                solver.particles().add_particle(p, 1.0f);
+                out.uvs.push_back(fx);
+                out.uvs.push_back(fy);
+            }
+        }
+    }
+
+    auto add_nh_tet = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+        solver.add_neohookean_constraint(a, b, c, d, youngs_modulus, poisson_ratio, plastic_yield, plastic_rate);
+    };
+
+    for (uint32_t z = 0; z < nz; ++z) {
+        for (uint32_t y = 0; y < ny; ++y) {
+            for (uint32_t x = 0; x < nx; ++x) {
+                uint32_t p000 = vid(x,     y,     z);
+                uint32_t p100 = vid(x + 1, y,     z);
+                uint32_t p010 = vid(x,     y + 1, z);
+                uint32_t p110 = vid(x + 1, y + 1, z);
+                uint32_t p001 = vid(x,     y,     z + 1);
+                uint32_t p101 = vid(x + 1, y,     z + 1);
+                uint32_t p011 = vid(x,     y + 1, z + 1);
+                uint32_t p111 = vid(x + 1, y + 1, z + 1);
+
+                if (((x + y + z) & 1u) == 0u) {
+                    add_nh_tet(p000, p100, p110, p101);
+                    add_nh_tet(p000, p110, p010, p011);
+                    add_nh_tet(p000, p001, p101, p011);
+                    add_nh_tet(p111, p110, p101, p011);
+                    add_nh_tet(p000, p110, p101, p011);
+                } else {
+                    add_nh_tet(p100, p110, p010, p111);
+                    add_nh_tet(p000, p100, p010, p001);
+                    add_nh_tet(p100, p101, p001, p111);
+                    add_nh_tet(p010, p011, p001, p111);
+                    add_nh_tet(p100, p010, p001, p111);
+                }
+            }
+        }
+    }
+
+    auto emit_quad = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+        out.indices.push_back(a); out.indices.push_back(c); out.indices.push_back(b);
+        out.indices.push_back(a); out.indices.push_back(d); out.indices.push_back(c);
+    };
+
+    for (uint32_t y = 0; y < ny; ++y) {
+        for (uint32_t x = 0; x < nx; ++x) {
+            emit_quad(vid(x, y, 0), vid(x, y + 1, 0), vid(x + 1, y + 1, 0), vid(x + 1, y, 0));
+            emit_quad(vid(x, y, nz), vid(x + 1, y, nz), vid(x + 1, y + 1, nz), vid(x, y + 1, nz));
+        }
+    }
+    for (uint32_t z = 0; z < nz; ++z) {
+        for (uint32_t x = 0; x < nx; ++x) {
+            emit_quad(vid(x, 0, z), vid(x + 1, 0, z), vid(x + 1, 0, z + 1), vid(x, 0, z + 1));
+            emit_quad(vid(x, ny, z), vid(x, ny, z + 1), vid(x + 1, ny, z + 1), vid(x + 1, ny, z));
+        }
+    }
+    for (uint32_t z = 0; z < nz; ++z) {
+        for (uint32_t y = 0; y < ny; ++y) {
+            emit_quad(vid(0, y, z), vid(0, y, z + 1), vid(0, y + 1, z + 1), vid(0, y + 1, z));
+            emit_quad(vid(nx, y, z), vid(nx, y + 1, z), vid(nx, y + 1, z + 1), vid(nx, y, z + 1));
+        }
+    }
+
+    solver.set_triangles(out.indices);
+    solver.build_color_batches();
+    return out;
+}
+
+CageEmbedding build_embedded_neohookean_cage(
+    XPBDSolver& solver,
+    const Vec3* render_vertices,
+    uint32_t render_vertex_count,
+    uint32_t nx,
+    uint32_t ny,
+    uint32_t nz,
+    float padding,
+    float youngs_modulus,
+    float poisson_ratio,
+    float plastic_yield,
+    float plastic_rate
+) {
+    CageEmbedding emb;
+    if (!render_vertices || render_vertex_count == 0) return emb;
+
+    AABB box;
+    for (uint32_t i = 0; i < render_vertex_count; ++i) box.expand(render_vertices[i]);
+    Vec3 pad{std::max(0.01f, padding), std::max(0.01f, padding), std::max(0.01f, padding)};
+    Vec3 min_p = box.min_pt - pad;
+    Vec3 max_p = box.max_pt + pad;
+    Vec3 sz = max_p - min_p;
+    Vec3 origin{(min_p.x + max_p.x) * 0.5f, min_p.y, (min_p.z + max_p.z) * 0.5f};
+
+    build_neohookean_tet_box(
+        solver, nx, ny, nz, origin, sz,
+        youngs_modulus, poisson_ratio, plastic_yield, plastic_rate
+    );
+
+    // Bind each high-res render vertex to the enclosing tetrahedron using exact barycentric coordinates
+    const auto& pts = solver.particles();
+    const auto& tets = solver.neohookean_constraints();
+    emb.bindings.resize(render_vertex_count);
+
+    for (uint32_t rv = 0; rv < render_vertex_count; ++rv) {
+        const Vec3 p = render_vertices[rv];
+        float best_err = 1e30f;
+        CageBinding best;
+
+        for (const auto& nh : tets) {
+            Vec3 p0 = pts.get_pos(nh.i0);
+            Vec3 d = p - p0;
+            const float* Q = nh.inv_dm;
+            // b = D_m^{-1} * (p - p0)
+            float w1 = Q[0] * d.x + Q[3] * d.y + Q[6] * d.z;
+            float w2 = Q[1] * d.x + Q[4] * d.y + Q[7] * d.z;
+            float w3 = Q[2] * d.x + Q[5] * d.y + Q[8] * d.z;
+            float w0 = 1.0f - (w1 + w2 + w3);
+
+            float min_w = std::min(std::min(w0, w1), std::min(w2, w3));
+            float max_w = std::max(std::max(w0, w1), std::max(w2, w3));
+            float err = std::max(0.0f, -min_w) + std::max(0.0f, max_w - 1.0f);
+            if (err < best_err) {
+                best_err = err;
+                best.tet_v[0] = nh.i0; best.tet_v[1] = nh.i1;
+                best.tet_v[2] = nh.i2; best.tet_v[3] = nh.i3;
+                best.w[0] = w0; best.w[1] = w1; best.w[2] = w2; best.w[3] = w3;
+                if (err <= 1e-5f) break;
+            }
+        }
+        emb.bindings[rv] = best;
+    }
+
+    return emb;
+}
+
+void evaluate_cage_embedding(
+    const CageEmbedding& embedding,
+    const ParticleSystemSoA& cage_particles,
+    ParticleSystemSoA& out_render_particles,
+    JobSystem* jobs
+) {
+    const uint32_t n = static_cast<uint32_t>(embedding.bindings.size());
+    if (n == 0 || cage_particles.count == 0) return;
+    if (out_render_particles.count != n) {
+        out_render_particles.resize(n);
+    }
+
+    const float* __restrict cx = cage_particles.pos_x.data();
+    const float* __restrict cy = cage_particles.pos_y.data();
+    const float* __restrict cz = cage_particles.pos_z.data();
+    float* __restrict ox = out_render_particles.pos_x.data();
+    float* __restrict oy = out_render_particles.pos_y.data();
+    float* __restrict oz = out_render_particles.pos_z.data();
+    const CageBinding* bindings = embedding.bindings.data();
+
+    auto eval_range = [=](uint32_t begin, uint32_t end) {
+        for (uint32_t i = begin; i < end; ++i) {
+            const CageBinding& b = bindings[i];
+            const uint32_t v0 = b.tet_v[0], v1 = b.tet_v[1], v2 = b.tet_v[2], v3 = b.tet_v[3];
+            ox[i] = cx[v0] * b.w[0] + cx[v1] * b.w[1] + cx[v2] * b.w[2] + cx[v3] * b.w[3];
+            oy[i] = cy[v0] * b.w[0] + cy[v1] * b.w[1] + cy[v2] * b.w[2] + cy[v3] * b.w[3];
+            oz[i] = cz[v0] * b.w[0] + cz[v1] * b.w[1] + cz[v2] * b.w[2] + cz[v3] * b.w[3];
+        }
+    };
+
+    if (jobs && n >= 2048) {
+        jobs->parallel_for(n, 1024, eval_range);
+    } else {
+        eval_range(0, n);
+    }
+}
+
 } // namespace xpbd

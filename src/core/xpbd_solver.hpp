@@ -28,6 +28,13 @@ struct SolverConfig {
     float max_velocity = 35.0f;        // Stability velocity clamp (m/s)
     float max_correction = 0.35f;      // Per-constraint position correction cap (prevents impulse blowups)
     float sleep_velocity = 0.002f;     // Micro-jitter settling threshold (m/s)
+
+    // Closed-mesh overpressure soft-body parameters (balloons, tires, slimes, cushions)
+    bool enable_pressure = false;
+    float pressure_factor = 1.05f;     // Target volume multiplier relative to rest volume V0
+    float pressure_compliance = 0.0001f;
+    bool deflate_on_puncture = true;   // Drop pressure when tearing breaks any surface edge
+    float deflate_rate = 1.8f;         // Pressure decay rate (1/s) after puncture
 };
 
 // Multi-threaded, SIMD-accelerated, Graph-Colored XPBD Solver with:
@@ -48,6 +55,16 @@ public:
     void add_distance_constraint(uint32_t i0, uint32_t i1, float compliance = 0.0f, float break_strain = 0.0f, float rest_len_override = -1.0f);
     void add_bending_constraint(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t i3, float compliance = 0.02f);
     void add_volume_constraint(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t i3, float compliance = 0.0005f);
+    void add_neohookean_constraint(
+        uint32_t i0, uint32_t i1, uint32_t i2, uint32_t i3,
+        float youngs_modulus = 25000.0f, float poisson_ratio = 0.38f,
+        float plastic_yield = 0.0f, float plastic_rate = 0.0f
+    );
+    void recompute_rest_enclosed_volume();
+    float rest_enclosed_volume() const { return rest_enclosed_volume_; }
+    float current_enclosed_volume() const;
+    float effective_pressure_factor() const { return effective_pressure_factor_; }
+    void reset_pressure() { effective_pressure_factor_ = config_.pressure_factor; }
     void add_pin_constraint(uint32_t particle, const Vec3& target, float compliance = 0.0f);
     void update_pin_target(uint32_t pin_index, const Vec3& target);
     void clear_pins() { pins_.clear(); }
@@ -86,8 +103,10 @@ public:
     const std::vector<DistanceConstraint>& distance_constraints() const { return dist_constraints_; }
     const std::vector<BendingConstraint>& bending_constraints() const { return bend_constraints_; }
     const std::vector<VolumeConstraint>& volume_constraints() const { return vol_constraints_; }
+    const std::vector<NeoHookeanConstraint>& neohookean_constraints() const { return neohookean_constraints_; }
     const std::vector<ColorBatch>& distance_batches() const { return dist_batches_; }
     const std::vector<ColorBatch>& bending_batches() const { return bend_batches_; }
+    const std::vector<ColorBatch>& neohookean_batches() const { return neohookean_batches_; }
 
     bool consume_topology_dirty();
     AABB compute_aabb() const;
@@ -100,6 +119,8 @@ private:
     void substep_solve_distance_batch(const ColorBatch& batch, float h, float inv_h2);
     void substep_solve_bending_batch(const ColorBatch& batch, float h, float inv_h2);
     void substep_solve_volume_batch(const ColorBatch& batch, float inv_h2);
+    void substep_solve_neohookean_batch(const ColorBatch& batch, float h, float inv_h2);
+    void substep_solve_pressure(float inv_h2);
     void substep_solve_pins(float inv_h2);
     void substep_solve_skinned_tethers(float substep_alpha);
     void substep_solve_collisions(float substep_alpha, float h);
@@ -116,12 +137,21 @@ private:
     std::vector<DistanceConstraint> dist_constraints_;
     std::vector<BendingConstraint> bend_constraints_;
     std::vector<VolumeConstraint> vol_constraints_;
+    std::vector<NeoHookeanConstraint> neohookean_constraints_;
     std::vector<PinConstraint> pins_;
     std::vector<SkinnedTetherConstraint> skinned_tethers_;
 
     std::vector<ColorBatch> dist_batches_;
     std::vector<ColorBatch> bend_batches_;
     std::vector<ColorBatch> vol_batches_;
+    std::vector<ColorBatch> neohookean_batches_;
+
+    // Overpressure closed-mesh state & reusable scratch gradients (zero per-frame alloc!)
+    float rest_enclosed_volume_ = 0.0f;
+    float pressure_volume_sign_ = 1.0f;
+    float effective_pressure_factor_ = 1.05f;
+    float pressure_lambda_ = 0.0f;
+    AlignedVector<float> pressure_gx_, pressure_gy_, pressure_gz_;
 
     std::vector<uint32_t> triangles_;
     std::vector<uint8_t> triangle_active_;

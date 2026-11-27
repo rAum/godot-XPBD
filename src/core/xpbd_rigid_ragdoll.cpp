@@ -1,0 +1,561 @@
+#include "xpbd_rigid_ragdoll.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+
+namespace xpbd {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+inline float clampf(float v, float lo, float hi) {
+    return std::max(lo, std::min(hi, v));
+}
+
+inline Vec3 mul_elem(const Vec3& a, const Vec3& b) {
+    return {a.x * b.x, a.y * b.y, a.z * b.z};
+}
+
+// Compute generalized inverse mass for a world-space vector v on body: v_loc^T * I_loc^{-1} * v_loc
+inline float angular_gen_inv_mass(const RagdollBody& body, const Vec3& world_vec) {
+    if (body.inv_mass <= 0.0f) return 0.0f;
+    Vec3 loc = body.rot.inv_rotate(world_vec);
+    return loc.x * loc.x * body.inv_inertia_local.x +
+           loc.y * loc.y * body.inv_inertia_local.y +
+           loc.z * loc.z * body.inv_inertia_local.z;
+}
+
+// Apply world-space angular impulse p_w to body quaternion: q += 0.5 * [I_world^{-1} p_w, 0] * q
+inline void apply_angular_delta(RagdollBody& body, const Vec3& world_imp) {
+    if (body.inv_mass <= 0.0f) return;
+    Vec3 loc = body.rot.inv_rotate(world_imp);
+    Vec3 dw_loc = mul_elem(loc, body.inv_inertia_local);
+    Vec3 dw = body.rot.rotate(dw_loc);
+    // Clamp per-correction angular step to 0.45 rad for rock-solid numerical stability
+    float len = dw.length();
+    if (len > 0.45f) dw *= (0.45f / len);
+    Quat dq{dw.x * 0.5f, dw.y * 0.5f, dw.z * 0.5f, 0.0f};
+    Quat res = dq * body.rot;
+    body.rot = Quat{
+        body.rot.x + res.x,
+        body.rot.y + res.y,
+        body.rot.z + res.z,
+        body.rot.w + res.w
+    }.normalized();
+}
+
+// Closest points between two line segments P1-Q1 and P2-Q2
+void closest_points_segments(
+    const Vec3& p1, const Vec3& q1,
+    const Vec3& p2, const Vec3& q2,
+    Vec3& c1, Vec3& c2
+) {
+    Vec3 d1 = q1 - p1;
+    Vec3 d2 = q2 - p2;
+    Vec3 r = p1 - p2;
+    float a = d1.dot(d1);
+    float e = d2.dot(d2);
+    float f = d2.dot(r);
+
+    float s = 0.0f, t = 0.0f;
+    if (a <= 1e-8f && e <= 1e-8f) {
+        c1 = p1; c2 = p2; return;
+    }
+    if (a <= 1e-8f) {
+        t = clampf(f / e, 0.0f, 1.0f);
+    } else {
+        float c = d1.dot(r);
+        if (e <= 1e-8f) {
+            s = clampf(-c / a, 0.0f, 1.0f);
+        } else {
+            float b = d1.dot(d2);
+            float denom = a * e - b * b;
+            s = (denom > 1e-8f) ? clampf((b * f - c * e) / denom, 0.0f, 1.0f) : 0.0f;
+            t = (b * s + f) / e;
+            if (t < 0.0f) {
+                t = 0.0f;
+                s = clampf(-c / a, 0.0f, 1.0f);
+            } else if (t > 1.0f) {
+                t = 1.0f;
+                s = clampf((b - c) / a, 0.0f, 1.0f);
+            }
+        }
+    }
+    c1 = p1 + d1 * s;
+    c2 = p2 + d2 * t;
+}
+
+} // namespace
+
+void XPBDRigidRagdollSolver::clear() {
+    bodies_.clear();
+    joints_.clear();
+    colliders_.clear();
+    interp_colliders_.clear();
+    last_step_ms_ = 0.0;
+}
+
+uint32_t XPBDRigidRagdollSolver::add_body(
+    const Vec3& pos,
+    const Quat& rot,
+    float mass,
+    float radius,
+    float half_height,
+    int32_t bone_idx,
+    int32_t parent_body
+) {
+    RagdollBody b;
+    b.pos = pos;
+    b.prev_pos = pos;
+    b.rot = rot.normalized();
+    b.prev_rot = b.rot;
+    b.radius = std::max(0.02f, radius);
+    b.half_height = std::max(0.01f, half_height);
+    b.bone_idx = bone_idx;
+    b.parent_body = parent_body;
+    b.target_pos = pos;
+    b.target_rot = b.rot;
+
+    if (mass > 0.0f) {
+        b.mass = mass;
+        b.inv_mass = 1.0f / mass;
+        // Solid capsule principal inertia tensor (local +Y axis)
+        float r = b.radius;
+        float L = 2.0f * b.half_height;
+        float Iy = std::max(1e-4f, 0.5f * mass * r * r);
+        float Ixz = std::max(1e-4f, mass * (L * L / 12.0f + 0.25f * r * r));
+        b.inv_inertia_local = {1.0f / Ixz, 1.0f / Iy, 1.0f / Ixz};
+    } else {
+        b.mass = 0.0f;
+        b.inv_mass = 0.0f;
+        b.inv_inertia_local = {0, 0, 0};
+    }
+
+    uint32_t id = static_cast<uint32_t>(bodies_.size());
+    bodies_.push_back(b);
+    return id;
+}
+
+uint32_t XPBDRigidRagdollSolver::add_joint(const RagdollJoint& joint) {
+    uint32_t id = static_cast<uint32_t>(joints_.size());
+    joints_.push_back(joint);
+    return id;
+}
+
+void XPBDRigidRagdollSolver::set_body_target_pose(uint32_t body_idx, const Vec3& pos, const Quat& rot) {
+    if (body_idx >= bodies_.size() || !pos.is_finite() || !rot.is_finite()) return;
+    bodies_[body_idx].target_pos = pos;
+    bodies_[body_idx].target_rot = rot.normalized();
+    bodies_[body_idx].has_target_pose = true;
+}
+
+void XPBDRigidRagdollSolver::set_joint_target_rotation(uint32_t joint_idx, const Quat& target_rel_rot) {
+    if (joint_idx >= joints_.size() || !target_rel_rot.is_finite()) return;
+    joints_[joint_idx].target_rel_rot = target_rel_rot.normalized();
+}
+
+void XPBDRigidRagdollSolver::set_body_world_pin(
+    uint32_t body_idx, bool enabled, const Vec3& local_anchor, const Vec3& world_target, float compliance
+) {
+    if (body_idx >= bodies_.size()) return;
+    auto& b = bodies_[body_idx];
+    b.has_world_pin = enabled;
+    b.world_pin_local = local_anchor;
+    b.world_pin_target = world_target;
+    b.world_pin_compliance = std::max(0.0f, compliance);
+}
+
+void XPBDRigidRagdollSolver::apply_impulse(uint32_t body_idx, const Vec3& world_impulse, const Vec3& world_point) {
+    if (body_idx >= bodies_.size() || !world_impulse.is_finite() || !world_point.is_finite()) return;
+    auto& b = bodies_[body_idx];
+    if (b.inv_mass <= 0.0f) return;
+    b.vel += world_impulse * b.inv_mass;
+    Vec3 r = world_point - b.pos;
+    Vec3 torque = r.cross(world_impulse);
+    Vec3 loc_t = b.rot.inv_rotate(torque);
+    b.ang_vel += b.rot.rotate(mul_elem(loc_t, b.inv_inertia_local));
+}
+
+void XPBDRigidRagdollSolver::apply_radial_blast(const Vec3& center, float radius, float strength) {
+    if (radius <= 1e-4f || !center.is_finite()) return;
+    for (uint32_t i = 0; i < bodies_.size(); ++i) {
+        auto& b = bodies_[i];
+        if (b.inv_mass <= 0.0f) continue;
+        Vec3 diff = b.pos - center;
+        float dist = diff.length();
+        if (dist < radius) {
+            Vec3 dir = (dist > 1e-4f) ? (diff / dist) : Vec3{0, 1, 0};
+            float falloff = 1.0f - dist / radius;
+            Vec3 imp = (dir + Vec3{0, 0.35f, 0}).normalized() * (strength * falloff * b.mass);
+            apply_impulse(i, imp, b.pos + Vec3{0, b.half_height * 0.3f, 0});
+        }
+    }
+}
+
+void XPBDRigidRagdollSolver::teleport_offset(const Vec3& delta) {
+    if (!delta.is_finite()) return;
+    for (auto& b : bodies_) {
+        b.pos += delta;
+        b.prev_pos = b.pos;
+        b.vel = {0, 0, 0};
+        b.ang_vel = {0, 0, 0};
+        b.target_pos += delta;
+        if (b.has_world_pin) b.world_pin_target += delta;
+    }
+}
+
+void XPBDRigidRagdollSolver::apply_positional_correction(
+    RagdollBody& a, const Vec3& r_a_world,
+    RagdollBody* b, const Vec3& r_b_world,
+    const Vec3& corr_vec, float compliance, float inv_h2
+) {
+    float c = corr_vec.length();
+    if (c < 1e-7f) return;
+    Vec3 n = corr_vec / c;
+
+    float w_a = a.inv_mass + angular_gen_inv_mass(a, r_a_world.cross(n));
+    float w_b = b ? (b->inv_mass + angular_gen_inv_mass(*b, r_b_world.cross(n))) : 0.0f;
+    float alpha_tilde = compliance * inv_h2;
+    float denom = w_a + w_b + alpha_tilde;
+    if (denom < 1e-10f) return;
+
+    float dlambda = c / denom;
+    Vec3 p = n * dlambda;
+
+    if (a.inv_mass > 0.0f) {
+        a.pos += p * a.inv_mass;
+        apply_angular_delta(a, r_a_world.cross(p));
+    }
+    if (b && b->inv_mass > 0.0f) {
+        b->pos -= p * b->inv_mass;
+        apply_angular_delta(*b, -(r_b_world.cross(p)));
+    }
+}
+
+void XPBDRigidRagdollSolver::apply_angular_correction(
+    RagdollBody& a, RagdollBody* b,
+    const Vec3& rot_vec, float compliance, float inv_h2
+) {
+    float theta = rot_vec.length();
+    if (theta < 1e-6f) return;
+    Vec3 n = rot_vec / theta;
+
+    float w_a = angular_gen_inv_mass(a, n);
+    float w_b = b ? angular_gen_inv_mass(*b, n) : 0.0f;
+    float alpha_tilde = compliance * inv_h2;
+    float denom = w_a + w_b + alpha_tilde;
+    if (denom < 1e-10f) return;
+
+    float dlambda = theta / denom;
+    Vec3 p = n * dlambda;
+
+    if (a.inv_mass > 0.0f) apply_angular_delta(a, p);
+    if (b && b->inv_mass > 0.0f) apply_angular_delta(*b, -p);
+}
+
+void XPBDRigidRagdollSolver::solve_joint(RagdollJoint& j, float inv_h2) {
+    if (j.body_a >= bodies_.size() || j.body_b >= bodies_.size()) return;
+    RagdollBody& a = bodies_[j.body_a];
+    RagdollBody& b = bodies_[j.body_b];
+
+    // 1. Ball-and-socket positional constraint (p_b -> p_a)
+    Vec3 r_a = a.rot.rotate(j.local_anchor_a);
+    Vec3 r_b = b.rot.rotate(j.local_anchor_b);
+    Vec3 p_a = a.pos + r_a;
+    Vec3 p_b = b.pos + r_b;
+    // Correction moves a toward p_b and b toward p_a
+    apply_positional_correction(a, r_a, &b, r_b, p_b - p_a, j.pos_compliance, inv_h2);
+
+    // 2. Swing-twist cone & twist angular limits (Müller et al. 2020)
+    Quat qa_frame = (a.rot * j.local_frame_a).normalized();
+    Quat qb_frame = (b.rot * j.local_frame_b).normalized();
+
+    // Swing: align local +Y twist axes within swing_limit_rad cone
+    Vec3 axis_a = qa_frame.rotate({0, 1, 0});
+    Vec3 axis_b = qb_frame.rotate({0, 1, 0});
+    float cos_swing = clampf(axis_a.dot(axis_b), -1.0f, 1.0f);
+    float swing_angle = std::acos(cos_swing);
+    if (swing_angle > j.swing_limit_rad) {
+        Vec3 swing_axis = axis_a.cross(axis_b);
+        float sl = swing_axis.length();
+        if (sl > 1e-5f) {
+            swing_axis = swing_axis / sl;
+            float excess = swing_angle - j.swing_limit_rad;
+            // Rotate a toward b (and b toward a) by excess
+            apply_angular_correction(a, &b, swing_axis * excess, j.limit_compliance, inv_h2);
+        }
+    }
+
+    // Twist: measure axial twist around axis_b after removing swing
+    qa_frame = (a.rot * j.local_frame_a).normalized();
+    qb_frame = (b.rot * j.local_frame_b).normalized();
+    axis_a = qa_frame.rotate({0, 1, 0});
+    axis_b = qb_frame.rotate({0, 1, 0});
+    Quat swing_q = Quat::from_to(axis_a, axis_b);
+    Vec3 ref_x_a = swing_q.rotate(qa_frame.rotate({1, 0, 0}));
+    Vec3 cur_x_b = qb_frame.rotate({1, 0, 0});
+    // Project orthogonal to axis_b
+    ref_x_a = (ref_x_a - axis_b * ref_x_a.dot(axis_b)).normalized();
+    cur_x_b = (cur_x_b - axis_b * cur_x_b.dot(axis_b)).normalized();
+    float sin_t = ref_x_a.cross(cur_x_b).dot(axis_b);
+    float cos_t = clampf(ref_x_a.dot(cur_x_b), -1.0f, 1.0f);
+    float twist = std::atan2(sin_t, cos_t);
+    if (twist < j.twist_min_rad) {
+        float excess = j.twist_min_rad - twist;
+        apply_angular_correction(a, &b, -axis_b * excess, j.limit_compliance, inv_h2);
+    } else if (twist > j.twist_max_rad) {
+        float excess = twist - j.twist_max_rad;
+        apply_angular_correction(a, &b, axis_b * excess, j.limit_compliance, inv_h2);
+    }
+
+    // 3. Active Ragdoll compliant angular motor drive toward animated relative orientation!
+    if (config_.active_strength > 1e-4f) {
+        Quat desired_b = (a.rot * j.target_rel_rot).normalized();
+        Quat q_err = desired_b * b.rot.conjugate(); // World-space rotation taking b.rot -> desired_b
+        if (q_err.w < 0.0f) { q_err.x = -q_err.x; q_err.y = -q_err.y; q_err.z = -q_err.z; q_err.w = -q_err.w; }
+        Vec3 v{q_err.x, q_err.y, q_err.z};
+        float vl = v.length();
+        if (vl > 1e-5f) {
+            float angle = 2.0f * std::atan2(vl, q_err.w);
+            Vec3 rot_b = (v / vl) * angle;
+            // Scale compliance inversely by active_strength^2 so 0 -> limp, 1 -> crisp active posture!
+            float s2 = config_.active_strength * config_.active_strength;
+            float eff_comp = j.motor_compliance / std::max(s2, 1e-4f);
+            // Apply opposite to a, positive to b
+            apply_angular_correction(a, &b, -rot_b, eff_comp, inv_h2);
+        }
+    }
+}
+
+void XPBDRigidRagdollSolver::solve_world_collisions(
+    RagdollBody& body, float /*substep_alpha*/, float h, float inv_h2
+) {
+    if (body.inv_mass <= 0.0f || interp_colliders_.empty()) return;
+
+    // Test both capsule endpoints + center against all scene colliders
+    const float offsets[3] = {-body.half_height, 0.0f, body.half_height};
+
+    for (const auto& col : interp_colliders_) {
+        for (int k = 0; k < 3; ++k) {
+            Vec3 r_loc{0.0f, offsets[k], 0.0f};
+            Vec3 r_w = body.rot.rotate(r_loc);
+            Vec3 p = body.pos + r_w;
+
+            Vec3 normal{0, 1, 0};
+            float pen = 0.0f;
+
+            switch (col.type) {
+                case ColliderType::PLANE: {
+                    float d = p.dot(col.pos_a) - col.radius;
+                    if (d < body.radius) {
+                        normal = col.pos_a;
+                        pen = body.radius - d;
+                    }
+                    break;
+                }
+                case ColliderType::SPHERE: {
+                    Vec3 diff = p - col.pos_a;
+                    float dist_sq = diff.length_sq();
+                    float min_d = col.radius + body.radius;
+                    if (dist_sq < min_d * min_d) {
+                        float dist = std::sqrt(std::max(dist_sq, 1e-12f));
+                        normal = (dist > 1e-5f) ? (diff / dist) : Vec3{0, 1, 0};
+                        pen = min_d - dist;
+                    }
+                    break;
+                }
+                case ColliderType::CAPSULE: {
+                    Vec3 ab = col.pos_b - col.pos_a;
+                    float ab2 = ab.length_sq();
+                    float t = (ab2 > 1e-10f) ? clampf((p - col.pos_a).dot(ab) / ab2, 0.0f, 1.0f) : 0.0f;
+                    Vec3 closest = col.pos_a + ab * t;
+                    Vec3 diff = p - closest;
+                    float dist_sq = diff.length_sq();
+                    float min_d = col.radius + body.radius;
+                    if (dist_sq < min_d * min_d) {
+                        float dist = std::sqrt(std::max(dist_sq, 1e-12f));
+                        normal = (dist > 1e-5f) ? (diff / dist) : Vec3{0, 1, 0};
+                        pen = min_d - dist;
+                    }
+                    break;
+                }
+                case ColliderType::BOX: {
+                    Vec3 loc = col.rot.inv_rotate(p - col.pos_a);
+                    Vec3 he = col.pos_b + Vec3{body.radius, body.radius, body.radius};
+                    if (std::abs(loc.x) < he.x && std::abs(loc.y) < he.y && std::abs(loc.z) < he.z) {
+                        float dx = he.x - std::abs(loc.x);
+                        float dy = he.y - std::abs(loc.y);
+                        float dz = he.z - std::abs(loc.z);
+                        Vec3 ln{0, 1, 0};
+                        if (dx <= dy && dx <= dz) { ln = {(loc.x >= 0.0f) ? 1.0f : -1.0f, 0, 0}; pen = dx; }
+                        else if (dy <= dx && dy <= dz) { ln = {0, (loc.y >= 0.0f) ? 1.0f : -1.0f, 0}; pen = dy; }
+                        else { ln = {0, 0, (loc.z >= 0.0f) ? 1.0f : -1.0f}; pen = dz; }
+                        normal = col.rot.rotate(ln);
+                    }
+                    break;
+                }
+            }
+
+            if (pen > 1e-6f) {
+                Vec3 contact_r = r_w - normal * body.radius;
+                apply_positional_correction(body, contact_r, nullptr, {0, 0, 0}, normal * pen, 0.0f, inv_h2);
+
+                // Position-based Coulomb contact friction at contact point
+                float frict = std::max(config_.contact_friction, col.friction);
+                if (frict > 0.0f) {
+                    Vec3 p_now = body.pos + body.rot.rotate(r_loc) - normal * body.radius;
+                    Vec3 p_prev = body.prev_pos + body.prev_rot.rotate(r_loc) - normal * body.radius;
+                    Vec3 dp = (p_now - p_prev) - col.velocity * h;
+                    Vec3 tang = dp - normal * dp.dot(normal);
+                    float tl = tang.length();
+                    if (tl > 1e-7f) {
+                        float max_t = frict * pen;
+                        Vec3 f_corr = (tl <= max_t) ? (-tang) : (-tang * (max_t / tl));
+                        apply_positional_correction(body, contact_r, nullptr, {0, 0, 0}, f_corr, 0.0f, inv_h2);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void XPBDRigidRagdollSolver::solve_self_collisions(float inv_h2) {
+    const uint32_t n = static_cast<uint32_t>(bodies_.size());
+    for (uint32_t i = 0; i < n; ++i) {
+        for (uint32_t j = i + 1; j < n; ++j) {
+            // Skip direct parent-child pairs joined at a socket
+            if (bodies_[i].parent_body == static_cast<int32_t>(j) ||
+                bodies_[j].parent_body == static_cast<int32_t>(i)) {
+                continue;
+            }
+            RagdollBody& a = bodies_[i];
+            RagdollBody& b = bodies_[j];
+            if (a.inv_mass <= 0.0f && b.inv_mass <= 0.0f) continue;
+
+            Vec3 a_up = a.rot.rotate({0, a.half_height, 0});
+            Vec3 b_up = b.rot.rotate({0, b.half_height, 0});
+            Vec3 c1, c2;
+            closest_points_segments(a.pos - a_up, a.pos + a_up, b.pos - b_up, b.pos + b_up, c1, c2);
+
+            Vec3 diff = c1 - c2;
+            float dist_sq = diff.length_sq();
+            float min_d = a.radius + b.radius;
+            if (dist_sq < min_d * min_d && dist_sq > 1e-10f) {
+                float dist = std::sqrt(dist_sq);
+                Vec3 nrm = diff / dist;
+                float pen = min_d - dist;
+                apply_positional_correction(a, c1 - a.pos, &b, c2 - b.pos, nrm * pen, 0.0f, inv_h2);
+            }
+        }
+    }
+}
+
+void XPBDRigidRagdollSolver::step(float dt) {
+    auto t0 = Clock::now();
+    if (bodies_.empty() || !std::isfinite(dt) || dt <= 1e-6f) return;
+
+    dt = clampf(dt, 1e-5f, 1.0f / 20.0f);
+    const uint32_t substeps = std::max(1u, config_.substeps);
+    const uint32_t iters = std::max(1u, config_.iterations);
+    const float h = dt / static_cast<float>(substeps);
+    const float inv_h = 1.0f / h;
+    const float inv_h2 = inv_h * inv_h;
+
+    const float lin_damp = std::max(0.0f, 1.0f - config_.linear_damping * h);
+    const float ang_damp = std::max(0.0f, 1.0f - config_.angular_damping * h);
+
+    interp_colliders_.resize(colliders_.size());
+
+    for (uint32_t s = 0; s < substeps; ++s) {
+        const float alpha = static_cast<float>(s + 1) / static_cast<float>(substeps);
+        for (size_t c = 0; c < colliders_.size(); ++c) {
+            interp_colliders_[c] = colliders_[c].interpolated(alpha);
+        }
+
+        // 1. Predict linear & angular poses
+        for (auto& b : bodies_) {
+            b.prev_pos = b.pos;
+            b.prev_rot = b.rot;
+            if (b.inv_mass <= 0.0f) continue;
+
+            b.vel = (b.vel + config_.gravity * h) * lin_damp;
+            b.pos += b.vel * h;
+
+            b.ang_vel *= ang_damp;
+            Quat wq{b.ang_vel.x * 0.5f * h, b.ang_vel.y * 0.5f * h, b.ang_vel.z * 0.5f * h, 0.0f};
+            Quat dq = wq * b.rot;
+            b.rot = Quat{b.rot.x + dq.x, b.rot.y + dq.y, b.rot.z + dq.z, b.rot.w + dq.w}.normalized();
+        }
+
+        // 2. Solve world pins, root active-ragdoll drive, joints, and collisions
+        for (uint32_t it = 0; it < iters; ++it) {
+            for (auto& b : bodies_) {
+                if (b.has_world_pin) {
+                    Vec3 r_w = b.rot.rotate(b.world_pin_local);
+                    Vec3 p_w = b.pos + r_w;
+                    apply_positional_correction(b, r_w, nullptr, {0, 0, 0}, b.world_pin_target - p_w, b.world_pin_compliance, inv_h2);
+                }
+                // Optional root stabilization for standing active ragdoll
+                if (b.parent_body < 0 && b.has_target_pose && config_.active_strength > 0.25f) {
+                    float s2 = config_.active_strength * config_.active_strength;
+                    float rc = config_.root_drive_compliance / std::max(s2, 1e-4f);
+                    // Gentle upright orientation stabilization on root pelvis
+                    Quat q_err = b.target_rot * b.rot.conjugate();
+                    if (q_err.w < 0.0f) { q_err.x = -q_err.x; q_err.y = -q_err.y; q_err.z = -q_err.z; q_err.w = -q_err.w; }
+                    Vec3 v{q_err.x, q_err.y, q_err.z};
+                    float vl = v.length();
+                    if (vl > 1e-5f) {
+                        float angle = 2.0f * std::atan2(vl, q_err.w);
+                        apply_angular_correction(b, nullptr, (v / vl) * angle, rc, inv_h2);
+                    }
+                }
+            }
+
+            for (auto& j : joints_) {
+                solve_joint(j, inv_h2);
+            }
+            for (auto& b : bodies_) {
+                solve_world_collisions(b, alpha, h, inv_h2);
+            }
+            if (config_.enable_self_collision && bodies_.size() > 1) {
+                solve_self_collisions(inv_h2);
+            }
+        }
+
+        // 3. Derive velocities (Müller 2020 Eqs. 7-9) + NaN firewall
+        for (auto& b : bodies_) {
+            if (b.inv_mass <= 0.0f) {
+                b.vel = {0, 0, 0};
+                b.ang_vel = {0, 0, 0};
+                continue;
+            }
+            if (!b.pos.is_finite() || !b.rot.is_finite()) {
+                b.pos = b.prev_pos;
+                b.rot = b.prev_rot;
+                b.vel = {0, 0, 0};
+                b.ang_vel = {0, 0, 0};
+                continue;
+            }
+
+            b.vel = (b.pos - b.prev_pos) * inv_h;
+            float vl = b.vel.length();
+            if (vl > config_.max_linear_velocity) {
+                b.vel *= (config_.max_linear_velocity / vl);
+            }
+
+            Quat dq = b.rot * b.prev_rot.conjugate();
+            float sign = (dq.w >= 0.0f) ? 2.0f : -2.0f;
+            b.ang_vel = Vec3{dq.x, dq.y, dq.z} * (sign * inv_h);
+            float al = b.ang_vel.length();
+            if (al > config_.max_angular_velocity) {
+                b.ang_vel *= (config_.max_angular_velocity / al);
+            }
+        }
+    }
+
+    last_step_ms_ = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+} // namespace xpbd

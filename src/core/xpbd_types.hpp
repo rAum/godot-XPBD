@@ -130,6 +130,37 @@ struct Quat {
     }
 
     Quat conjugate() const { return {-x, -y, -z, w}; }
+    bool is_finite() const { return std::isfinite(x) && std::isfinite(y) && std::isfinite(z) && std::isfinite(w); }
+
+    Quat operator*(const Quat& b) const {
+        return {
+            w * b.x + x * b.w + y * b.z - z * b.y,
+            w * b.y - x * b.z + y * b.w + z * b.x,
+            w * b.z + x * b.y - y * b.x + z * b.w,
+            w * b.w - x * b.x - y * b.y - z * b.z
+        };
+    }
+
+    static Quat from_axis_angle(const Vec3& axis, float angle) {
+        float half = angle * 0.5f;
+        float s = std::sin(half);
+        Vec3 a = axis.normalized();
+        return Quat{a.x * s, a.y * s, a.z * s, std::cos(half)}.normalized();
+    }
+
+    static Quat from_to(const Vec3& from_dir, const Vec3& to_dir) {
+        Vec3 u = from_dir.normalized();
+        Vec3 v = to_dir.normalized();
+        float d = std::max(-1.0f, std::min(1.0f, u.dot(v)));
+        if (d > 0.99999f) return {0.0f, 0.0f, 0.0f, 1.0f};
+        if (d < -0.99999f) {
+            Vec3 ortho = (std::abs(u.x) < 0.9f) ? Vec3{1, 0, 0}.cross(u) : Vec3{0, 1, 0}.cross(u);
+            ortho = ortho.normalized();
+            return {ortho.x, ortho.y, ortho.z, 0.0f};
+        }
+        Vec3 c = u.cross(v);
+        return Quat{c.x, c.y, c.z, 1.0f + d}.normalized();
+    }
 
     // Fast quaternion-vector rotation: v + 2 * cross(q.xyz, cross(q.xyz, v) + q.w * v)
     Vec3 rotate(const Vec3& v) const {
@@ -420,6 +451,23 @@ struct VolumeConstraint {
     float rest_volume = 0.0f;
     float compliance = 0.0005f;
     float lambda = 0.0f;
+    uint8_t active = 1;
+};
+
+// Stable Neo-Hookean FEM tetrahedral constraint (Macklin & Müller 2021).
+// Hydrostatic + deviatoric energy with exact zero-stress rest shift (gamma = 1 + mu/lambda),
+// 100% inversion-safe even under complete 0-volume crushing, plus optional plastic denting.
+struct NeoHookeanConstraint {
+    uint32_t i0 = 0, i1 = 0, i2 = 0, i3 = 0;
+    float inv_dm[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}; // Column-major 3x3 D_m^{-1}
+    float rest_volume = 0.0f;
+    float lambda_compliance = 0.0f; // 1 / (lambda * V0)
+    float mu_compliance = 0.0f;     // 1 / (mu * V0)
+    float gamma = 1.0f;             // 1 + mu / lambda
+    float lambda_h = 0.0f;
+    float lambda_d = 0.0f;
+    float plastic_yield = 0.0f;     // 0 = purely elastic; > 0 = deviatoric yield threshold
+    float plastic_rate = 0.0f;      // Plastic flow rate (1/s)
     uint8_t active = 1;
 };
 

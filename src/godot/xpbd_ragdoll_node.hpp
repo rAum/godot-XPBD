@@ -1,0 +1,119 @@
+#pragma once
+
+#include "../core/xpbd_rigid_ragdoll.hpp"
+
+#include <godot_cpp/classes/capsule_mesh.hpp>
+#include <godot_cpp/classes/material.hpp>
+#include <godot_cpp/classes/skeleton3d.hpp>
+#include <godot_cpp/classes/skeleton_modifier3d.hpp>
+#include <godot_cpp/variant/dictionary.hpp>
+#include <godot_cpp/variant/packed_float32_array.hpp>
+#include <godot_cpp/variant/rid.hpp>
+#include <godot_cpp/variant/string.hpp>
+#include <godot_cpp/variant/transform3d.hpp>
+#include <godot_cpp/variant/vector3.hpp>
+
+#include <unordered_map>
+#include <vector>
+
+namespace xpbd {
+
+// Production XPBD Rigid-Body Active Ragdoll node (Godot 4.7+ SkeletonModifier3D).
+// Implements Müller et al. (2020) XPBD-RB directly on any Skeleton3D:
+// - active_strength = 0.0: full limp ragdoll with anatomical swing-twist limits & floor friction
+// - active_strength = 0.3..0.8: Euphoria/Gang Beasts-style physics-driven active hit-reaction ragdoll
+// - Supports world/chain pinning (pin_bone_to_world) for unified XPBD rope/chain coupling
+// - Optional single-draw-call MultiMesh capsule visualization (render_capsules = true)
+class XPBDRagdoll3D : public godot::SkeletonModifier3D {
+    GDCLASS(XPBDRagdoll3D, godot::SkeletonModifier3D)
+
+public:
+    XPBDRagdoll3D() = default;
+    ~XPBDRagdoll3D() override;
+
+    void _ready() override;
+    void _exit_tree() override;
+    void _process_modification_with_delta(double p_delta) override;
+    void _skeleton_changed(godot::Skeleton3D* p_old_skeleton, godot::Skeleton3D* p_new_skeleton) override;
+
+    void rebuild_ragdoll();
+    void reset_pose();
+    void apply_impulse_at_bone(const godot::String& bone_name, const godot::Vector3& world_impulse);
+    void apply_blast(const godot::Vector3& world_center, float radius, float strength);
+    void pin_bone_to_world(const godot::String& bone_name, const godot::Vector3& world_target, float compliance = 0.0f);
+    void unpin_bone(const godot::String& bone_name);
+    godot::Vector3 get_bone_body_world_position(const godot::String& bone_name) const;
+    godot::Dictionary get_stats() const;
+
+    void set_active_strength(float s) { active_strength_ = std::clamp(s, 0.0f, 1.0f); }
+    float get_active_strength() const { return active_strength_; }
+
+    void set_swing_limit_deg(float d) { swing_limit_deg_ = std::clamp(d, 5.0f, 175.0f); }
+    float get_swing_limit_deg() const { return swing_limit_deg_; }
+
+    void set_twist_limit_deg(float d) { twist_limit_deg_ = std::clamp(d, 0.0f, 180.0f); }
+    float get_twist_limit_deg() const { return twist_limit_deg_; }
+
+    void set_motor_compliance(float c) { motor_compliance_ = std::max(0.00001f, c); }
+    float get_motor_compliance() const { return motor_compliance_; }
+
+    void set_capsule_radius(float r) { capsule_radius_ = std::clamp(r, 0.02f, 0.6f); }
+    float get_capsule_radius() const { return capsule_radius_; }
+
+    void set_limb_mass(float m) { limb_mass_ = std::max(0.1f, m); }
+    float get_limb_mass() const { return limb_mass_; }
+
+    void set_tip_length(float l) { tip_length_ = std::max(0.05f, l); }
+    float get_tip_length() const { return tip_length_; }
+
+    void set_enable_self_collision(bool e) { enable_self_collision_ = e; }
+    bool is_self_collision_enabled() const { return enable_self_collision_; }
+
+    void set_render_capsules(bool r);
+    bool get_render_capsules() const { return render_capsules_; }
+
+    void set_material(const godot::Ref<godot::Material>& mat);
+    godot::Ref<godot::Material> get_material() const { return material_; }
+
+protected:
+    static void _bind_methods();
+
+private:
+    struct BoneBodyBinding {
+        int32_t bone_idx = -1;
+        uint32_t body_idx = 0;
+        // Transform from bone frame to capsule body center frame (body_xform = bone_xform * bone_to_body)
+        godot::Transform3D bone_to_body;
+        godot::Transform3D body_to_bone;
+        float radius = 0.09f;
+        float half_height = 0.16f;
+    };
+
+    int32_t find_body_for_bone_name(const godot::String& bone_name) const;
+    void create_capsule_visuals();
+    void update_capsule_visuals();
+    void free_capsule_visuals();
+
+    float active_strength_ = 0.45f;
+    float swing_limit_deg_ = 65.0f;
+    float twist_limit_deg_ = 40.0f;
+    float motor_compliance_ = 0.002f;
+    float capsule_radius_ = 0.085f;
+    float limb_mass_ = 5.0f;
+    float tip_length_ = 0.24f;
+    bool enable_self_collision_ = true;
+    bool render_capsules_ = true;
+
+    XPBDRigidRagdollSolver solver_;
+    std::vector<BoneBodyBinding> bindings_;
+    std::unordered_map<int32_t, uint32_t> bone_to_body_idx_;
+    bool needs_rebuild_ = true;
+
+    godot::Ref<godot::CapsuleMesh> capsule_mesh_;
+    godot::Ref<godot::Material> material_;
+    godot::RID multimesh_rid_;
+    godot::RID instance_rid_;
+    godot::PackedFloat32Array mm_buffer_;
+};
+
+} // namespace xpbd

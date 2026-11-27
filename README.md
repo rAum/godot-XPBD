@@ -5,11 +5,13 @@ A high-performance, hybrid **multi-threaded C++20 + Vulkan Compute (`RenderingDe
 Engineered from day one for **Steam Deck minspec** (AMD Zen 2 4C/8T + RDNA 2 8 CU, 16 GB unified LPDDR5, SteamOS Linux `x86_64`, 1280×800 @ 60–90 Hz).
 
 <p align="center">
-  <img src="docs/media/cape_and_dash.gif" alt="Rigged Skeleton3D hero cape and auto-synced capsule collider" width="32%" />
-  <img src="docs/media/banner_slash_and_chain.gif" alt="Surgical cloth tearing, 96x96 GPU cloth, interlocking steel chain, and destructible crate" width="32%" />
-  <img src="docs/media/gpu_pbf_fluid.gif" alt="4,096-particle zero-readback GPU Compute PBF fluid dam-break and OBB crate splash" width="32%" />
+  <img src="docs/media/cape_and_dash.gif" alt="Rigged Skeleton3D hero cape and auto-synced capsule collider" width="48%" />
+  <img src="docs/media/banner_slash_and_chain.gif" alt="Surgical cloth tearing, 96x96 GPU cloth, interlocking steel chain, and destructible crate" width="48%" />
   <br>
-  <sub><b>Left:</b> Rigged <code>Skeleton3D</code> normal-mapped cape + auto-synced capsule collider &nbsp;·&nbsp; <b>Center:</b> Surgical cloth tearing + 96×96 GPU cloth + interlocking steel chain + destructible crate &nbsp;·&nbsp; <b>Right:</b> 4,096-particle zero-readback GPU PBF fluid + rotating OBB splash. Captured live in Godot 4.7.2.</sub>
+  <img src="docs/media/gpu_pbf_fluid.gif" alt="4,096-particle zero-readback GPU Compute PBF fluid dam-break and OBB crate splash" width="48%" />
+  <img src="docs/media/jiggle_softbody_ragdoll.gif" alt="Jiggle bones, pressure inflatable soft body, Neo-Hookean cage-embedded torus, and XPBD-RB active ragdoll" width="48%" />
+  <br>
+  <sub><b>Top-Left:</b> Rigged <code>Skeleton3D</code> normal-mapped cape + auto-synced capsule &nbsp;·&nbsp; <b>Top-Right:</b> Surgical cloth tearing + 96×96 GPU cloth + interlocking steel chain + destructible crate<br><b>Bottom-Left:</b> 4,096-particle zero-readback GPU PBF fluid + rotating OBB splash &nbsp;·&nbsp; <b>Bottom-Right:</b> <code>XPBDSkeletonJiggle3D</code> bones + puncturable pressure inflatable + Neo-Hookean cage torus + <code>XPBDRagdoll3D</code> active ragdoll. Captured live in Godot 4.7.2.</sub>
 </p>
 
 ---
@@ -21,6 +23,9 @@ Engineered from day one for **Steam Deck minspec** (AMD Zen 2 4C/8T + RDNA 2 8 C
 | **Cloth (`XPBDCloth3D`)** | **GPU Compute** (`RDClothCompute`) up to 128×128 verts | **CPU MT XPBD** (`XPBDSolver`) up to 48×48 verts with interactive tearing | **Zero-readback `Texture2DRD`** (GPU) / `RenderingServer::mesh_surface_update_vertex_region` + octahedral `uint16` normals (CPU) |
 | **Ropes (`XPBDRope3D`)** | **CPU MT XPBD** with Bishop parallel-transport tubular mesh | Same | `RenderingServer::mesh_surface_update_vertex_region` |
 | **Destructible Meshes (`XPBDDestructibleMesh3D`)** | **CPU MT XPBD** (5-tet volume + breakable structural edges) | Same | `mesh_surface_update_vertex_region` + dynamic degenerate triangle pruning via `mesh_surface_update_index_region` (zero GPU realloc) |
+| **Soft Bodies & Pressure (`XPBDSoftBody3D`)** | **CPU MT XPBD** (Closed-mesh overpressure w/ puncture deflation + **Stable Neo-Hookean FEM** w/ J2 plasticity & coarse tet-cage barycentric skinning) | Same | `mesh_surface_update_vertex_region` + optional puncture index pruning |
+| **Jiggle Bones (`XPBDSkeletonJiggle3D`)** | **CPU XPBD `SkeletonModifier3D`** (pose-matching stiffness, cone limits, shared colliders, wind, teleport protection) | Same | Writes directly to `Skeleton3D` global poses inside `_process_modification_with_delta` |
+| **Active Ragdolls (`XPBDRagdoll3D`)** | **CPU XPBD-RB `SkeletonModifier3D`** (Müller 2020 articulated rigid capsules, ball-socket + swing-twist limits, compliant angular motors, world/chain pinning) | Same | Writes directly to `Skeleton3D` + optional single-draw-call `MultiMesh` capsules |
 | **Fluids (`XPBDFluid3D`)** | **GPU Compute PBF** (`RDFluidCompute`) up to 16,384 particles | **CPU MT PBF** (`PBFFluidSolver`) up to 4,096 particles | **Zero-readback direct write to `RenderingServer::multimesh_get_buffer_rd_rid`** (GPU) / `multimesh_set_buffer` (CPU) |
 
 ### Steam Deck Minspec Engineering
