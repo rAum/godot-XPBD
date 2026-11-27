@@ -379,6 +379,172 @@ static void test_skinned_tethers_teleport_tangents_and_chains() {
                 max_dev, min_z, ortho_dot);
 }
 
+// 6. CoatCloth Parity Tests: Boundary-Straddling Welding, Multi-Panel Skirt Joins w/ Slit,
+//    Hem Max-Rise Cap, and Standing-Safe Rest-Pose + Velocity-Gated Colliders!
+static void test_coat_skirt_garment_parity() {
+    JobSystem jobs(4);
+
+    // 6a. Boundary-straddling UV-seam welding (two coincident verts straddling a quantization cell boundary)
+    {
+        XPBDSolver s(&jobs);
+        const float eps = 1e-4f;
+        // Place seam right across x = 0.00005 (cell boundary for eps = 1e-4), 0.02 mm apart!
+        std::vector<Vec3> verts = {
+            {0.00004f, 1.0f, 0.0f}, {0.5f, 1.0f, 0.0f}, {0.00004f, 0.5f, 0.0f},
+            {0.00006f, 1.0f, 0.0f}, {-0.5f, 1.0f, 0.0f}, {0.00006f, 0.5f, 0.0f}
+        };
+        std::vector<uint32_t> idx = {0, 1, 2, 3, 5, 4};
+        ImportedMeshResult res = import_arbitrary_cloth_mesh(
+            s, verts.data(), static_cast<uint32_t>(verts.size()),
+            idx.data(), static_cast<uint32_t>(idx.size()),
+            nullptr, 0.1f, 0.0001f, 0.02f, 0.0f, eps
+        );
+        EXPECT_TRUE(res.welded_particle_count == 4, "3x3x3 spatial-hash welding merges vertices across cell boundaries");
+        EXPECT_TRUE(res.render_to_particle[0] == res.render_to_particle[3], "Top seam vertices welded to same particle");
+        EXPECT_TRUE(res.render_to_particle[2] == res.render_to_particle[5], "Bottom seam vertices welded to same particle");
+        EXPECT_TRUE(res.physics_triangles.size() == idx.size(), "physics_triangles stays 1:1 with render indices");
+    }
+
+    // 6b. Multi-panel skirt with 1.5 cm gap + lower coat slit (panel_join_min_y_ratio = 0.4)
+    {
+        XPBDSolver skirt(&jobs);
+        skirt.config().substeps = 6;
+        skirt.config().wind_velocity = {4.0f, 0.0f, 5.0f};
+
+        const uint32_t pcols = 5, rows = 8;
+        std::vector<Vec3> verts;
+        std::vector<float> pins;
+        std::vector<uint32_t> idx;
+
+        // Left panel: x in [-0.40, -0.0075], Right panel: x in [+0.0075, +0.40] (1.5 cm seam gap)
+        for (int panel = 0; panel < 2; ++panel) {
+            uint32_t base = static_cast<uint32_t>(verts.size());
+            float x0 = (panel == 0) ? -0.40f : 0.0075f;
+            float x1 = (panel == 0) ? -0.0075f : 0.40f;
+            for (uint32_t r = 0; r < rows; ++r) {
+                float v = static_cast<float>(r) / static_cast<float>(rows - 1);
+                for (uint32_t c = 0; c < pcols; ++c) {
+                    float u = static_cast<float>(c) / static_cast<float>(pcols - 1);
+                    verts.push_back({x0 + (x1 - x0) * u, 1.0f - v * 0.8f, 0.0f});
+                    pins.push_back(r == 0 ? 1.0f : 0.0f);
+                }
+            }
+            for (uint32_t r = 0; r < rows - 1; ++r) {
+                for (uint32_t c = 0; c < pcols - 1; ++c) {
+                    uint32_t a = base + r * pcols + c;
+                    idx.push_back(a); idx.push_back(a + 1); idx.push_back(a + pcols);
+                    idx.push_back(a + 1); idx.push_back(a + pcols + 1); idx.push_back(a + pcols);
+                }
+            }
+        }
+
+        ImportedMeshResult res = import_arbitrary_cloth_mesh(
+            skirt, verts.data(), static_cast<uint32_t>(verts.size()),
+            idx.data(), static_cast<uint32_t>(idx.size()),
+            pins.data(), 0.05f, 0.0001f, 0.02f, 0.0f, 0.0005f,
+            /*panel_join_distance=*/0.025f, /*panel_join_compliance=*/0.00005f,
+            /*panel_join_min_y_ratio=*/0.4f
+        );
+        EXPECT_TRUE(res.panel_join_count > 0, "Panel joins created across adjacent coat/skirt panel seams");
+
+        // Push left & right panels apart laterally via opposite impulses; upper stitched seam must stay closed!
+        skirt.apply_radial_impulse({-0.25f, 0.6f, 0.0f}, 0.3f, 2.0f);
+        skirt.apply_radial_impulse({0.25f, 0.6f, 0.0f}, 0.3f, 2.0f);
+        for (int f = 0; f < 45; ++f) skirt.step(1.0f / 60.0f);
+
+        // Row 2 (upper seam, y = 0.77 -> ratio 0.71 >= 0.4) left inner edge vs right inner edge
+        uint32_t upper_l = res.render_to_particle[2 * pcols + (pcols - 1)];
+        uint32_t upper_r = res.render_to_particle[pcols * rows + 2 * pcols + 0];
+        float upper_gap = (skirt.particles().get_pos(upper_l) - skirt.particles().get_pos(upper_r)).length();
+        EXPECT_TRUE(upper_gap < 0.03f, "Stitched upper panel seam stays tightly joined under load");
+    }
+
+    // 6c. Hem Max-Rise Cap (prevents skirt hem from flipping upward on jump/updraft!)
+    {
+        XPBDSolver skirt(&jobs);
+        skirt.config().substeps = 6;
+        skirt.config().wind_velocity = {0.0f, 18.0f, 14.0f}; // Strong updraft + horizontal gust!
+        build_cloth_grid(skirt, 8, 8, 1.0f, 0.8f, {0.0f, 1.0f, 0.0f}, true, false, true, 0.0001f, 0.02f);
+
+        const float max_rise = 0.05f;
+        std::vector<SkinnedTetherConstraint> tethers;
+        for (uint32_t i = 0; i < skirt.particles().count; ++i) {
+            SkinnedTetherConstraint t;
+            t.particle = i;
+            t.target_pos = skirt.particles().get_pos(i);
+            t.prev_target_pos = t.target_pos;
+            t.max_distance = (skirt.particles().inv_mass[i] <= 0.0f) ? 0.0f : 0.45f;
+            t.max_rise_height = (skirt.particles().inv_mass[i] <= 0.0f) ? -1.0f : max_rise;
+            t.has_prev = true;
+            tethers.push_back(t);
+        }
+        skirt.set_skinned_tethers(tethers);
+
+        for (int f = 0; f < 45; ++f) skirt.step(1.0f / 60.0f);
+
+        float worst_rise = -10.0f;
+        float max_horiz_swing = 0.0f;
+        for (uint32_t i = 0; i < skirt.particles().count; ++i) {
+            Vec3 p = skirt.particles().get_pos(i);
+            Vec3 tgt = skirt.skinned_tethers()[i].target_pos;
+            worst_rise = std::max(worst_rise, p.y - tgt.y);
+            max_horiz_swing = std::max(max_horiz_swing, std::abs(p.z - tgt.z));
+        }
+        EXPECT_TRUE(worst_rise <= max_rise + 0.005f, "Hem max-rise cap strictly prevents upward skirt flip");
+        EXPECT_TRUE(max_horiz_swing > 0.12f, "Skirt hem still swings freely horizontally under wind");
+    }
+
+    // 6d. Standing-Safe Colliders (rest-pose collider relief prevents standing puffing, moving leg still deflects!)
+    {
+        XPBDSolver skirt(&jobs);
+        skirt.config().substeps = 6;
+        skirt.config().particle_radius = 0.01f;
+        skirt.config().standing_collider_scale = 0.85f;
+        skirt.config().standing_speed_threshold = 0.2f;
+        build_cloth_grid(skirt, 8, 8, 0.8f, 0.8f, {0.0f, 1.0f, 0.12f}, true, false, true, 0.0001f, 0.02f);
+
+        // Thigh capsule centered at z=0.0 with radius=0.14 overlaps standing skirt at z=0.12 by 3 cm (0.14+0.01 - 0.12)!
+        Collider thigh;
+        thigh.type = ColliderType::CAPSULE;
+        thigh.pos_a = {0.0f, 0.2f, 0.0f};
+        thigh.pos_b = {0.0f, 0.9f, 0.0f};
+        thigh.prev_pos_a = thigh.pos_a;
+        thigh.prev_pos_b = thigh.pos_b;
+        thigh.radius = 0.14f;
+        thigh.velocity = {0.0f, 0.0f, 0.0f};
+
+        skirt.capture_rest_collider_clearance({thigh}, 0.0f);
+        skirt.set_colliders({thigh});
+
+        // Standing idle for 30 frames: skirt must NOT be puffed outward past its rest z=0.12!
+        for (int f = 0; f < 30; ++f) skirt.step(1.0f / 60.0f);
+        float standing_max_z = -10.0f;
+        for (uint32_t i = 0; i < skirt.particles().count; ++i) {
+            standing_max_z = std::max(standing_max_z, skirt.particles().pos_z[i]);
+        }
+        EXPECT_TRUE(standing_max_z < 0.125f, "Standing rest-pose relief keeps thigh capsule from puffing skirt outward");
+
+        // Now stride the thigh forward +0.12 m in Z at 1.2 m/s: skirt must deflect outward!
+        for (int f = 0; f < 10; ++f) {
+            thigh.prev_pos_a = thigh.pos_a;
+            thigh.prev_pos_b = thigh.pos_b;
+            thigh.pos_a.z += 0.012f;
+            thigh.pos_b.z += 0.012f;
+            thigh.has_prev_pose = true;
+            thigh.velocity = {0.0f, 0.0f, 0.72f};
+            skirt.set_colliders({thigh});
+            skirt.step(1.0f / 60.0f);
+        }
+        float stride_max_z = -10.0f;
+        for (uint32_t i = 0; i < skirt.particles().count; ++i) {
+            stride_max_z = std::max(stride_max_z, skirt.particles().pos_z[i]);
+        }
+        EXPECT_TRUE(stride_max_z > 0.20f, "Moving leg capsule smoothly engages and deflects skirt during stride");
+    }
+
+    std::printf("[PASS] test_coat_skirt_garment_parity (3x3x3 weld, panel joins + slit, hem max-rise cap, standing-safe colliders)\n");
+}
+
 int main() {
     std::printf("=== Running Stability & Real-Game Use-Case Soak Tests ===\n");
     test_arbitrary_array_mesh_uv_welding();
@@ -386,6 +552,7 @@ int main() {
     test_adversarial_numeric_stability();
     test_sorted_pbf_fluid_with_moving_obb();
     test_skinned_tethers_teleport_tangents_and_chains();
+    test_coat_skirt_garment_parity();
 
     if (g_failures == 0) {
         std::printf("\nALL STABILITY & REAL-USE-CASE TESTS PASSED!\n");

@@ -29,6 +29,11 @@ struct SolverConfig {
     float max_correction = 0.35f;      // Per-constraint position correction cap (prevents impulse blowups)
     float sleep_velocity = 0.002f;     // Micro-jitter settling threshold (m/s)
 
+    // Standing-safe garment collider relief: smoothly shrinks stationary non-plane colliders
+    // so hip/thigh capsules stay out of the way when standing idle, restoring full radius on motion.
+    float standing_collider_scale = 1.0f;    // [0..1] radius multiplier when collider speed == 0 (1.0 = disabled)
+    float standing_speed_threshold = 0.25f;  // Collider speed (m/s) at which full radius is restored
+
     // Closed-mesh overpressure soft-body parameters (balloons, tires, slimes, cushions)
     bool enable_pressure = false;
     float pressure_factor = 1.05f;     // Target volume multiplier relative to rest volume V0
@@ -69,11 +74,24 @@ public:
     void update_pin_target(uint32_t pin_index, const Vec3& target);
     void clear_pins() { pins_.clear(); }
 
-    // Skinned cloth tether & backstop constraints (for Skeleton3D-driven character clothing)
+    // Skinned cloth tether, backstop, hem max-rise cap & standing rest-pose collider clearance
     void set_skinned_tethers(std::vector<SkinnedTetherConstraint> tethers);
     void update_skinned_target(uint32_t tether_idx, const Vec3& target_pos, const Vec3& target_normal);
     const std::vector<SkinnedTetherConstraint>& skinned_tethers() const { return skinned_tethers_; }
     void clear_skinned_tethers() { skinned_tethers_.clear(); }
+
+    // Measure rest-pose collider overlap per particle so standing colliders never puff garments outward
+    void capture_rest_collider_clearance(const std::vector<Collider>& rest_colliders, float extra_margin = 0.0f);
+    void clear_rest_collider_clearance() { particle_rest_clearance_.clear(); }
+    const std::vector<float>& particle_rest_clearance() const { return particle_rest_clearance_; }
+
+    // Apply standing velocity radius scaling (shared between CPU solver and GPU compute upload)
+    static void apply_standing_collider_scaling(
+        const std::vector<Collider>& src,
+        float standing_scale,
+        float speed_threshold,
+        std::vector<Collider>& out
+    );
 
     // Teleport & reset helpers (prevents cross-map cloth stretching on character respawn/cutscene)
     void teleport_offset(const Vec3& delta);
@@ -159,6 +177,7 @@ private:
     std::vector<Collider> colliders_;
     std::vector<Collider> interp_colliders_;
     std::vector<ColliderImpulseFeedback> collider_feedback_;
+    std::vector<float> particle_rest_clearance_; // Per-particle rest-pose overlap allowance (>= 0)
     SpatialHashGrid self_collision_grid_;
 
     bool batches_dirty_ = true;

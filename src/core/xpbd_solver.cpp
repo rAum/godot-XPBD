@@ -35,7 +35,38 @@ inline bool is_finite3(float x, float y, float z) {
     return std::isfinite(x) && std::isfinite(y) && std::isfinite(z);
 }
 
+// Exact signed distance from point `p` to collider surface (negative inside, positive outside).
+inline float compute_collider_signed_distance(const Collider& col, const Vec3& p) {
+    switch (col.type) {
+        case ColliderType::PLANE:
+            return p.dot(col.pos_a) - col.radius;
+        case ColliderType::SPHERE:
+            return (p - col.pos_a).length() - col.radius;
+        case ColliderType::CAPSULE: {
+            Vec3 ab = col.pos_b - col.pos_a;
+            float ab_len_sq = ab.length_sq();
+            float t = (ab_len_sq > 1e-10f) ? clampf((p - col.pos_a).dot(ab) / ab_len_sq, 0.0f, 1.0f) : 0.0f;
+            Vec3 closest = col.pos_a + ab * t;
+            return (p - closest).length() - col.radius;
+        }
+        case ColliderType::BOX: {
+            Vec3 local = col.rot.inv_rotate(p - col.pos_a);
+            Vec3 q{
+                std::abs(local.x) - col.pos_b.x,
+                std::abs(local.y) - col.pos_b.y,
+                std::abs(local.z) - col.pos_b.z
+            };
+            Vec3 q_out{std::max(q.x, 0.0f), std::max(q.y, 0.0f), std::max(q.z, 0.0f)};
+            float out_d = q_out.length();
+            float in_d = std::min(std::max(q.x, std::max(q.y, q.z)), 0.0f);
+            return out_d + in_d;
+        }
+    }
+    return 1e9f;
+}
+
 // Analytical collision projection supporting Plane, Sphere, Capsule, and full Oriented Box (OBB).
+// `radius` may be reduced by per-particle rest-pose collider clearance so standing garments don't puff out.
 // Returns true on contact, writing position correction vector `out_corr` for two-way impulse feedback.
 inline bool solve_collider_for_particle(
     const Collider& col,
@@ -63,8 +94,8 @@ inline bool solve_collider_for_particle(
         case ColliderType::SPHERE: {
             Vec3 diff = p - col.pos_a;
             float dist_sq = diff.length_sq();
-            float min_dist = col.radius + radius;
-            if (dist_sq < min_dist * min_dist) {
+            float min_dist = std::max(0.0f, col.radius + radius);
+            if (min_dist > 1e-6f && dist_sq < min_dist * min_dist) {
                 float dist = std::sqrt(std::max(dist_sq, 1e-12f));
                 normal = (dist > 1e-5f) ? (diff / dist) : Vec3{0, 1, 0};
                 corr = normal * (min_dist - dist);
@@ -79,8 +110,8 @@ inline bool solve_collider_for_particle(
             Vec3 closest = col.pos_a + ab * t;
             Vec3 diff = p - closest;
             float dist_sq = diff.length_sq();
-            float min_dist = col.radius + radius;
-            if (dist_sq < min_dist * min_dist) {
+            float min_dist = std::max(0.0f, col.radius + radius);
+            if (min_dist > 1e-6f && dist_sq < min_dist * min_dist) {
                 float dist = std::sqrt(std::max(dist_sq, 1e-12f));
                 normal = (dist > 1e-5f) ? (diff / dist) : Vec3{0, 1, 0};
                 corr = normal * (min_dist - dist);
@@ -91,8 +122,13 @@ inline bool solve_collider_for_particle(
         case ColliderType::BOX: {
             // Oriented Bounding Box (OBB): transform particle into box local frame via inverse quaternion
             Vec3 local = col.rot.inv_rotate(p - col.pos_a);
-            Vec3 he = col.pos_b + Vec3{radius, radius, radius};
-            if (std::abs(local.x) < he.x && std::abs(local.y) < he.y && std::abs(local.z) < he.z) {
+            Vec3 he{
+                std::max(0.0f, col.pos_b.x + radius),
+                std::max(0.0f, col.pos_b.y + radius),
+                std::max(0.0f, col.pos_b.z + radius)
+            };
+            if (he.x > 1e-6f && he.y > 1e-6f && he.z > 1e-6f &&
+                std::abs(local.x) < he.x && std::abs(local.y) < he.y && std::abs(local.z) < he.z) {
                 float dx = he.x - std::abs(local.x);
                 float dy = he.y - std::abs(local.y);
                 float dz = he.z - std::abs(local.z);
@@ -170,6 +206,7 @@ void XPBDSolver::clear() {
     triangles_.clear();
     triangle_active_.clear();
     collider_feedback_.clear();
+    particle_rest_clearance_.clear();
     rest_enclosed_volume_ = 0.0f;
     pressure_volume_sign_ = 1.0f;
     effective_pressure_factor_ = config_.pressure_factor;
@@ -357,6 +394,72 @@ void XPBDSolver::update_pin_target(uint32_t pin_index, const Vec3& target) {
 
 void XPBDSolver::set_skinned_tethers(std::vector<SkinnedTetherConstraint> tethers) {
     skinned_tethers_ = std::move(tethers);
+    // Preserve any explicit per-tether rest collider clearance into particle_rest_clearance_
+    bool has_any = false;
+    for (const auto& t : skinned_tethers_) {
+        if (t.rest_collider_clearance > 0.0f) { has_any = true; break; }
+    }
+    if (has_any) {
+        particle_rest_clearance_.assign(particles_.count, 0.0f);
+        for (const auto& t : skinned_tethers_) {
+            if (t.particle < particles_.count) {
+                particle_rest_clearance_[t.particle] = std::max(0.0f, t.rest_collider_clearance);
+            }
+        }
+    }
+}
+
+void XPBDSolver::capture_rest_collider_clearance(const std::vector<Collider>& rest_colliders, float extra_margin) {
+    const uint32_t pcount = particles_.count;
+    particle_rest_clearance_.assign(pcount, 0.0f);
+    if (pcount == 0 || rest_colliders.empty()) {
+        for (auto& t : skinned_tethers_) t.rest_collider_clearance = 0.0f;
+        return;
+    }
+
+    const float margin = config_.particle_radius + std::max(0.0f, extra_margin);
+    for (uint32_t i = 0; i < pcount; ++i) {
+        Vec3 rp = particles_.get_pos(i);
+        float max_overlap = 0.0f;
+        for (const auto& col : rest_colliders) {
+            if (col.type == ColliderType::PLANE) continue; // Never ignore floor/ground planes!
+            float sdf = compute_collider_signed_distance(col, rp);
+            if (sdf < margin) {
+                max_overlap = std::max(max_overlap, margin - sdf);
+            }
+        }
+        particle_rest_clearance_[i] = max_overlap;
+    }
+
+    for (auto& t : skinned_tethers_) {
+        if (t.particle < pcount) {
+            t.rest_collider_clearance = particle_rest_clearance_[t.particle];
+        }
+    }
+}
+
+void XPBDSolver::apply_standing_collider_scaling(
+    const std::vector<Collider>& src,
+    float standing_scale,
+    float speed_threshold,
+    std::vector<Collider>& out
+) {
+    out = src;
+    const float sc = clampf(standing_scale, 0.0f, 1.0f);
+    if (sc >= 0.999f || speed_threshold <= 1e-5f) return;
+
+    for (auto& col : out) {
+        if (col.type == ColliderType::PLANE) continue;
+        float speed = col.velocity.length();
+        float move_t = clampf(speed / speed_threshold, 0.0f, 1.0f);
+        float eff_scale = sc + (1.0f - sc) * move_t;
+        if (col.type == ColliderType::BOX) {
+            col.pos_b *= eff_scale;
+            col.prev_pos_b *= eff_scale;
+        } else {
+            col.radius *= eff_scale;
+        }
+    }
 }
 
 void XPBDSolver::update_skinned_target(uint32_t tether_idx, const Vec3& target_pos, const Vec3& target_normal) {
@@ -859,6 +962,10 @@ void XPBDSolver::substep_solve_skinned_tethers(float substep_alpha) {
     const SkinnedTetherConstraint* tethers = skinned_tethers_.data();
 
     const uint32_t pcount = particles_.count;
+    const Vec3 up_dir = (config_.gravity.length_sq() > 1e-6f)
+        ? (-config_.gravity).normalized()
+        : Vec3{0.0f, 1.0f, 0.0f};
+
     jobs_->parallel_for(count, 1024, [=](uint32_t begin, uint32_t end) {
         for (uint32_t k = begin; k < end; ++k) {
             const SkinnedTetherConstraint& t = tethers[k];
@@ -894,7 +1001,15 @@ void XPBDSolver::substep_solve_skinned_tethers(float substep_alpha) {
                 }
             }
 
-            // 3. Max-distance tether sphere around animated skinned pose
+            // 3. Hem max-rise cap: prevents skirts/coats from riding up above rest pose on jumps/dashes
+            if (t.max_rise_height >= 0.0f) {
+                float rise = (p - target).dot(up_dir);
+                if (rise > t.max_rise_height) {
+                    p -= up_dir * (rise - t.max_rise_height);
+                }
+            }
+
+            // 4. Max-distance tether sphere around animated skinned pose
             if (t.max_distance > 0.0f) {
                 Vec3 d = p - target;
                 float d2 = d.length_sq();
@@ -1426,22 +1541,30 @@ void XPBDSolver::substep_solve_pressure(float inv_h2) {
 void XPBDSolver::substep_solve_collisions(float substep_alpha, float h) {
     if (colliders_.empty()) return;
 
-    // Continuous substep collider interpolation prevents fast-moving characters from tunneling through cloth!
+    // Continuous substep collider interpolation + standing velocity radius relief!
     const size_t col_count = colliders_.size();
     bool has_two_way = false;
-    if (config_.interpolate_colliders) {
-        interp_colliders_.resize(col_count);
-        for (size_t c = 0; c < col_count; ++c) {
-            interp_colliders_[c] = colliders_[c].interpolated(substep_alpha);
-            if (colliders_[c].body_instance_id != 0) has_two_way = true;
+    const bool use_standing_scale =
+        (config_.standing_collider_scale < 0.999f && config_.standing_speed_threshold > 1e-5f);
+
+    interp_colliders_.resize(col_count);
+    for (size_t c = 0; c < col_count; ++c) {
+        Collider col = config_.interpolate_colliders ? colliders_[c].interpolated(substep_alpha) : colliders_[c];
+        if (use_standing_scale && col.type != ColliderType::PLANE) {
+            float speed = col.velocity.length();
+            float move_t = clampf(speed / config_.standing_speed_threshold, 0.0f, 1.0f);
+            float eff_scale = config_.standing_collider_scale + (1.0f - config_.standing_collider_scale) * move_t;
+            if (col.type == ColliderType::BOX) {
+                col.pos_b *= eff_scale;
+            } else {
+                col.radius *= eff_scale;
+            }
         }
-    } else {
-        for (size_t c = 0; c < col_count; ++c) {
-            if (colliders_[c].body_instance_id != 0) has_two_way = true;
-        }
+        interp_colliders_[c] = col;
+        if (colliders_[c].body_instance_id != 0) has_two_way = true;
     }
 
-    const Collider* cols = config_.interpolate_colliders ? interp_colliders_.data() : colliders_.data();
+    const Collider* cols = interp_colliders_.data();
     float* __restrict px = particles_.pos_x.data();
     float* __restrict py = particles_.pos_y.data();
     float* __restrict pz = particles_.pos_z.data();
@@ -1449,6 +1572,8 @@ void XPBDSolver::substep_solve_collisions(float substep_alpha, float h) {
     const float* __restrict oy = particles_.prev_y.data();
     const float* __restrict oz = particles_.prev_z.data();
     const float* __restrict inv_m = particles_.inv_mass.data();
+    const float* __restrict rest_clr =
+        (particle_rest_clearance_.size() == particles_.count) ? particle_rest_clearance_.data() : nullptr;
     const float radius = config_.particle_radius;
     const float inv_h = 1.0f / std::max(h, 1e-5f);
 
@@ -1457,9 +1582,11 @@ void XPBDSolver::substep_solve_collisions(float substep_alpha, float h) {
             Vec3 corr;
             for (uint32_t i = begin; i < end; ++i) {
                 if (inv_m[i] <= 0.0f) continue;
+                const float clr = rest_clr ? rest_clr[i] : 0.0f;
                 for (size_t c = 0; c < col_count; ++c) {
+                    const float eff_r = (cols[c].type == ColliderType::PLANE) ? radius : (radius - clr);
                     solve_collider_for_particle(
-                        cols[c], radius, h,
+                        cols[c], eff_r, h,
                         px[i], py[i], pz[i],
                         ox[i], oy[i], oz[i],
                         corr
@@ -1474,9 +1601,11 @@ void XPBDSolver::substep_solve_collisions(float substep_alpha, float h) {
             float w = inv_m[i];
             if (w <= 0.0f) continue;
             float mass = 1.0f / w;
+            const float clr = rest_clr ? rest_clr[i] : 0.0f;
             for (size_t c = 0; c < col_count; ++c) {
+                const float eff_r = (cols[c].type == ColliderType::PLANE) ? radius : (radius - clr);
                 if (solve_collider_for_particle(
-                        cols[c], radius, h,
+                        cols[c], eff_r, h,
                         px[i], py[i], pz[i],
                         ox[i], oy[i], oz[i],
                         corr

@@ -18,11 +18,12 @@ struct GeneratedMesh {
 // while `render_to_particle` preserves 1-to-1 mapping back to the original render vertex buffer!
 struct ImportedMeshResult {
     std::vector<uint32_t> render_to_particle; // Size = original render vertex count
-    std::vector<uint32_t> physics_triangles;  // Triangle indices in welded particle space
+    std::vector<uint32_t> physics_triangles;  // Triangle indices in welded particle space (1:1 with render triangles)
     uint32_t welded_particle_count = 0;
     uint32_t pinned_particle_count = 0;
     uint32_t structural_edge_count = 0;
     uint32_t bending_edge_count = 0;
+    uint32_t panel_join_count = 0;
 };
 
 GeneratedMesh build_cloth_grid(
@@ -40,7 +41,8 @@ GeneratedMesh build_cloth_grid(
     float break_strain = 0.0f
 );
 
-// Import ANY triangle mesh into XPBDSolver with automatic UV-seam welding, edge/bending extraction,
+// Import ANY triangle mesh into XPBDSolver with neighbor-checked spatial-hash UV-seam welding,
+// edge/bending + smooth-hem stabilization, optional cross-panel seam stitching (panel joins),
 // and vertex-color pinning (pin_weights[v] > 0.5) or automatic top-Y band pinning fallback.
 ImportedMeshResult import_arbitrary_cloth_mesh(
     XPBDSolver& solver,
@@ -53,7 +55,10 @@ ImportedMeshResult import_arbitrary_cloth_mesh(
     float stretch_compliance,
     float bend_compliance,
     float break_strain = 0.0f,
-    float weld_epsilon = 1e-4f
+    float weld_epsilon = 1e-4f,
+    float panel_join_distance = 0.0f,     // > 0 stitches nearby open boundary edges across disconnected/non-adjacent panels
+    float panel_join_compliance = 0.0001f,
+    float panel_join_min_y_ratio = 0.0f   // [0..1] normalized height above hem below which intentional coat slits stay open
 );
 
 void build_rope_chain(
