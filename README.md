@@ -4,6 +4,14 @@ A high-performance, hybrid **multi-threaded C++20 + Vulkan Compute (`RenderingDe
 
 Engineered from day one for **Steam Deck minspec** (AMD Zen 2 4C/8T + RDNA 2 8 CU, 16 GB unified LPDDR5, SteamOS Linux `x86_64`, 1280×800 @ 60–90 Hz).
 
+<p align="center">
+  <img src="docs/media/cape_and_dash.gif" alt="Rigged Skeleton3D hero cape and auto-synced capsule collider" width="32%" />
+  <img src="docs/media/banner_slash_and_chain.gif" alt="Surgical cloth tearing, 96x96 GPU cloth, interlocking steel chain, and destructible crate" width="32%" />
+  <img src="docs/media/gpu_pbf_fluid.gif" alt="4,096-particle zero-readback GPU Compute PBF fluid dam-break and OBB crate splash" width="32%" />
+  <br>
+  <sub><b>Left:</b> Rigged <code>Skeleton3D</code> normal-mapped cape + auto-synced capsule collider &nbsp;·&nbsp; <b>Center:</b> Surgical cloth tearing + 96×96 GPU cloth + interlocking steel chain + destructible crate &nbsp;·&nbsp; <b>Right:</b> 4,096-particle zero-readback GPU PBF fluid + rotating OBB splash. Captured live in Godot 4.7.2.</sub>
+</p>
+
 ---
 
 ## Architecture Overview
