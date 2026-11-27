@@ -27,6 +27,8 @@ add_library(xpbd_core STATIC
     src/core/pbf_fluid_solver.cpp
     src/core/mesh_generators.cpp
     src/core/vertex_packer.cpp
+    src/core/structural_destruction.cpp
+    src/core/debris_pool.cpp
 )
 
 target_include_directories(xpbd_core PUBLIC
@@ -78,10 +80,12 @@ if(XPBD_BUILD_GDEXTENSION)
     add_library(xpbd_physics SHARED
         src/gpu/rd_fluid_compute.cpp
         src/gpu/rd_cloth_compute.cpp
+        src/gpu/rd_debris_compute.cpp
         src/godot/xpbd_world.cpp
         src/godot/xpbd_cloth_node.cpp
         src/godot/xpbd_rope_node.cpp
         src/godot/xpbd_destructible_node.cpp
+        src/godot/xpbd_destruction_node.cpp
         src/godot/xpbd_fluid_node.cpp
         src/godot/xpbd_jiggle_node.cpp
         src/godot/xpbd_softbody_node.cpp
@@ -140,6 +144,10 @@ if(XPBD_BUILD_TESTS)
     add_executable(test_advanced_xpbd tests/test_advanced_xpbd.cpp)
     target_link_libraries(test_advanced_xpbd PRIVATE xpbd_core)
     add_test(NAME xpbd_advanced_softbody_ragdoll_tests COMMAND test_advanced_xpbd)
+
+    add_executable(test_structural_destruction tests/test_structural_destruction.cpp)
+    target_link_libraries(test_structural_destruction PRIVATE xpbd_core)
+    add_test(NAME xpbd_structural_destruction_tests COMMAND test_structural_destruction)
 
     add_executable(bench_steamdeck tests/bench_steamdeck.cpp)
     target_link_libraries(bench_steamdeck PRIVATE xpbd_core)

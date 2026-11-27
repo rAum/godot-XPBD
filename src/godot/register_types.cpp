@@ -2,6 +2,7 @@
 
 #include "xpbd_cloth_node.hpp"
 #include "xpbd_destructible_node.hpp"
+#include "xpbd_destruction_node.hpp"
 #include "xpbd_fluid_node.hpp"
 #include "xpbd_jiggle_node.hpp"
 #include "xpbd_ragdoll_node.hpp"
@@ -23,6 +24,8 @@ void initialize_xpbd_module(ModuleInitializationLevel p_level) {
     GDREGISTER_CLASS(xpbd::XPBDCloth3D);
     GDREGISTER_CLASS(xpbd::XPBDRope3D);
     GDREGISTER_CLASS(xpbd::XPBDDestructibleMesh3D);
+    GDREGISTER_CLASS(xpbd::XPBDDebrisPool3D);
+    GDREGISTER_CLASS(xpbd::XPBDDestructibleStructure3D);
     GDREGISTER_CLASS(xpbd::XPBDFluid3D);
     GDREGISTER_CLASS(xpbd::XPBDSkeletonJiggle3D);
     GDREGISTER_CLASS(xpbd::XPBDSoftBody3D);

@@ -1,6 +1,8 @@
+#include "core/debris_pool.hpp"
 #include "core/job_system.hpp"
 #include "core/mesh_generators.hpp"
 #include "core/pbf_fluid_solver.hpp"
+#include "core/structural_destruction.hpp"
 #include "core/vertex_packer.hpp"
 #include "core/xpbd_solver.hpp"
 
@@ -93,6 +95,50 @@ static double bench_cpu_fluid(JobSystem& jobs, uint32_t nx, uint32_t ny, uint32_
     return total_ms / frames;
 }
 
+static double bench_structural_building_collapse(JobSystem& jobs, int frames) {
+    StructuralDestructionSolver solver(&jobs);
+    solver.build_multi_story_building({0, 0, 0}, 2, 5.2f, 4.4f, 2.4f);
+
+    // Blast 3 ground columns so the building actively collapses during benchmark
+    solver.apply_blast({-2.36f, 1.1f, -1.96f}, 1.5f, 6.5f, 2.4f);
+    solver.apply_blast({ 2.36f, 1.1f, -1.96f}, 1.5f, 6.5f, 2.4f);
+    solver.apply_blast({-2.36f, 1.1f,  1.96f}, 1.5f, 6.5f, 2.4f);
+
+    std::vector<float> mm(solver.chunks().size() * 16u, 0.0f);
+    std::vector<DebrisSpawnRequest> scratch;
+    auto t0 = Clock::now();
+    for (int f = 0; f < frames; ++f) {
+        solver.step(1.0f / 60.0f);
+        solver.drain_debris_requests(scratch);
+        scratch.clear();
+        solver.pack_multimesh_buffer(mm.data(), true, false);
+    }
+    double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    return total_ms / frames;
+}
+
+static double bench_visual_debris_pool(JobSystem& jobs, uint32_t count, int frames) {
+    DebrisPoolSolver pool(&jobs);
+    pool.init(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        DebrisSpawnRequest req;
+        req.pos = {static_cast<float>(i % 32) * 0.2f - 3.2f, 1.2f + static_cast<float>(i % 16) * 0.15f, static_cast<float>((i / 32) % 32) * 0.2f - 3.2f};
+        req.vel = {2.0f, 3.5f, -1.5f};
+        req.ang_vel = {8.0f, -6.0f, 5.0f};
+        req.scale = {0.09f, 0.06f, 0.14f};
+        req.lifetime = 8.0f;
+        pool.spawn(req);
+    }
+    std::vector<float> mm(count * 16u, 0.0f);
+    auto t0 = Clock::now();
+    for (int f = 0; f < frames; ++f) {
+        pool.step(1.0f / 60.0f);
+        pool.pack_multimesh_buffer(mm.data(), true);
+    }
+    double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    return total_ms / frames;
+}
+
 int main() {
     auto profile = PerformanceProfile::from_tier(PerformanceTier::STEAM_DECK_60FPS);
     uint32_t threads = JobSystem::recommended_steamdeck_threads(profile.max_worker_threads);
@@ -117,6 +163,12 @@ int main() {
 
     double fluid4k = bench_cpu_fluid(jobs, 16, 16, 16, 40);
     std::printf(" CPU PBF Fluid Fallback (4,096 particles, 2 sub x 3 iters):     %.3f ms/frame\n", fluid4k);
+
+    double bldg = bench_structural_building_collapse(jobs, 120);
+    std::printf(" CPU Structural 2-Story Building Collapse + Load Flow + MM:     %.3f ms/frame\n", bldg);
+
+    double debris2k = bench_visual_debris_pool(jobs, 2048, 120);
+    std::printf(" CPU Visual Debris Pool Fallback (2,048 3D spinning + MM pack): %.3f ms/frame\n", debris2k);
 
     std::printf("-------------------------------------------------------------------\n");
     std::printf(" Note: On Steam Deck Vulkan (Forward+/Mobile), High-Res Cloth (128x128)\n");

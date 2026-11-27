@@ -229,6 +229,8 @@ struct PerformanceProfile {
     uint32_t max_cpu_fluid_particles = 2048; // Verified <= 3.5 ms on Steam Deck Zen 2 CPU fallback
     uint32_t max_gpu_cloth_resolution = 128; // 128x128 = 16,384 verts on RDNA 2
     uint32_t max_cpu_cloth_resolution = 48;  // 48x48 = 2,304 verts on Zen 2 CPU
+    uint32_t max_active_destruction_islands = 96; // Layer 1 physical rigid islands cap
+    uint32_t max_visual_debris = 2048;            // Layer 2 GPU/CPU ballistic visual debris pool
     bool enable_self_collision = false;
     float target_frame_budget_ms = 3.5f;
 
@@ -247,6 +249,8 @@ struct PerformanceProfile {
                 p.max_cpu_fluid_particles = 2048;
                 p.max_gpu_cloth_resolution = 128;
                 p.max_cpu_cloth_resolution = 48;
+                p.max_active_destruction_islands = 96;
+                p.max_visual_debris = 2048;
                 p.enable_self_collision = false;
                 p.target_frame_budget_ms = 3.5f;
                 break;
@@ -261,6 +265,8 @@ struct PerformanceProfile {
                 p.max_cpu_fluid_particles = 1024;
                 p.max_gpu_cloth_resolution = 96;
                 p.max_cpu_cloth_resolution = 36;
+                p.max_active_destruction_islands = 64;
+                p.max_visual_debris = 1024;
                 p.enable_self_collision = false;
                 p.target_frame_budget_ms = 2.2f;
                 break;
@@ -275,6 +281,8 @@ struct PerformanceProfile {
                 p.max_cpu_fluid_particles = 8192;
                 p.max_gpu_cloth_resolution = 256;
                 p.max_cpu_cloth_resolution = 80;
+                p.max_active_destruction_islands = 256;
+                p.max_visual_debris = 4096;
                 p.enable_self_collision = true;
                 p.target_frame_budget_ms = 5.0f;
                 break;

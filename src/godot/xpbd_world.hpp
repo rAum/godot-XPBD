@@ -74,6 +74,13 @@ public:
     const std::vector<Collider>& colliders() const { return combined_colliders_; }
     JobSystem* job_system() const { return jobs_.get(); }
 
+    // Inject transient per-frame moving OBB colliders (e.g. falling building roof islands)
+    // so they couple two-way with XPBDRagdoll3D, XPBDCloth3D, and XPBDFluid3D!
+    void push_transient_colliders(
+        const godot::Transform3D& node_to_world,
+        const std::vector<Collider>& local_colliders
+    );
+
     // Two-way impulse feedback from XPBD nodes back to synced Godot RigidBody3D nodes
     void apply_collider_feedback(
         const godot::Transform3D& node_to_world,
@@ -119,6 +126,8 @@ private:
 
     std::vector<Collider> manual_colliders_;
     std::vector<SyncedShapeEntry> synced_shapes_;
+    std::vector<Collider> transient_colliders_;
+    std::vector<Collider> next_transient_colliders_;
     std::vector<Collider> combined_colliders_;
 
     double frame_accum_ms_ = 0.0;
