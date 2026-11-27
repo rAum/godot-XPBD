@@ -8,10 +8,16 @@
 namespace xpbd {
 
 // -----------------------------------------------------------------------------
-// Müller et al. (2020) XPBD Rigid-Body & Active Ragdoll Core Solver
-// Supports articulated capsule rigid bodies, ball-and-socket joints,
-// swing-twist cone limits, compliant active-ragdoll angular motor drives,
-// self capsule-capsule collision, world collider friction, and world/chain pins.
+// Müller et al. (2020) XPBD Rigid-Body & Biomechanical Active Ragdoll Solver
+// Features:
+// - Articulated capsule rigid bodies with exact principal inertia tensors
+// - Ball-and-socket joints with configurable XPBD relaxation
+// - Asymmetric 3-DOF swing-twist anatomical limits with TWO-STAGE soft tissue
+//   cushion (soft_limit_ratio / soft_limit_compliance) + hard bone stop
+// - Passive Zero-Gravity Neutral Body Posture (NASA STD-3000) tendon relaxation
+// - Active Ragdoll compliant angular motor drive (0 = limp, 0.3..1.0 = Euphoria)
+// - Joint-relative synovial viscous angular damping + micro-jitter sleep
+// - Self capsule-capsule collision, world collider friction, and world/chain pins
 // -----------------------------------------------------------------------------
 struct RagdollBody {
     Vec3 pos{0, 0, 0};
@@ -52,33 +58,60 @@ struct RagdollJoint {
     Vec3 local_anchor_a{0, 0, 0};
     Vec3 local_anchor_b{0, 0, 0};
 
-    // Joint reference frames in each body's local space (local +Y is twist axis)
+    // Joint reference frames in each body's local space:
+    // Local +Y = axial twist axis; +X and +Z = orthogonal asymmetric swing axes
     Quat local_frame_a{0, 0, 0, 1};
     Quat local_frame_b{0, 0, 0, 1};
 
     float pos_compliance = 0.0f;
-    float swing_limit_rad = 1.05f; // Cone half-angle (rad)
-    float twist_min_rad = -0.6f;
-    float twist_max_rad = 0.6f;
-    float limit_compliance = 0.0f;
 
-    // Active ragdoll compliant angular drive toward animated relative orientation
+    // Asymmetric 3-DOF anatomical limits (radians, measured in local_frame_a)
+    float swing_x_min_rad = -1.05f;
+    float swing_x_max_rad =  1.05f;
+    float swing_z_min_rad = -1.05f;
+    float swing_z_max_rad =  1.05f;
+    float twist_min_rad   = -0.60f;
+    float twist_max_rad   =  0.60f;
+
+    // Legacy symmetric helper (sets both X and Z bounds when configured manually)
+    float swing_limit_rad = 0.0f; // > 0 overrides symmetric bounds if asymmetric bounds are left default
+
+    // Two-stage anatomical limit enforcement:
+    // Soft tissue/ligament cushion engages inside the outer (1 - soft_limit_ratio) band;
+    // Hard bone-on-bone stop engages strictly at the [min, max] bounds!
+    float soft_limit_ratio = 0.80f;        // 0.80 = soft cushion starts at 80% of range
+    float soft_limit_compliance = 0.004f;  // Compliant elastic ligament resistance
+    float hard_limit_compliance = 0.0f;    // 0.0 = strict bone-on-bone stop
+
+    // Passive Zero-Gravity Neutral Body Posture (NASA STD-3000) tendon equilibrium!
+    // Acts gently even when active_strength == 0 so limp/0G humans curl naturally instead of T-posing.
+    bool enable_passive_relaxation = true;
+    Quat neutral_rel_rot{0, 0, 0, 1};      // Desired passive rest orientation of body_b in body_a space
+    float passive_relaxation_compliance = 0.06f;
+
+    // Active Ragdoll compliant angular motor drive toward animated relative orientation
     Quat target_rel_rot{0, 0, 0, 1};
-    float motor_compliance = 0.002f; // Smaller = stiffer active tracking
+    float motor_compliance = 0.002f;       // Smaller = stiffer active muscle tracking
+
+    // Joint-relative synovial viscous damping (damps omega_b - omega_a without slowing 1G free-fall!)
+    float joint_damping = 5.5f;
 };
 
 struct RagdollConfig {
     Vec3 gravity{0.0f, -9.81f, 0.0f};
-    float linear_damping = 0.4f;
-    float angular_damping = 1.2f;
+    float linear_damping = 0.12f;      // Subtle air drag (joint damping handles internal settling!)
+    float angular_damping = 0.35f;
     uint32_t substeps = 8;
-    uint32_t iterations = 2;
-    float active_strength = 0.0f;      // 0 = pure limp ragdoll, 0.2..1.0 = active / hit-reaction ragdoll
+    uint32_t iterations = 3;
+    float relaxation = 0.85f;          // XPBD over-relaxation / smoothing factor (0.5..1.0)
+    float active_strength = 0.0f;      // 0 = pure passive/limp ragdoll, 0.2..1.0 = active ragdoll
     float root_drive_compliance = 0.01f;
     bool enable_self_collision = true;
     float max_linear_velocity = 25.0f;
     float max_angular_velocity = 30.0f;
-    float contact_friction = 0.55f;
+    float contact_friction = 0.60f;
+    float sleep_linear_threshold = 0.015f;
+    float sleep_angular_threshold = 0.03f;
 };
 
 class XPBDRigidRagdollSolver {
@@ -108,6 +141,9 @@ public:
 
     void step(float dt);
 
+    // Helper: extract current exact 3-DOF swing-twist angles (theta_x, theta_y_twist, theta_z) of a joint
+    Vec3 measure_joint_angles(uint32_t joint_idx) const;
+
     RagdollConfig& config() { return config_; }
     const RagdollConfig& config() const { return config_; }
     std::vector<RagdollBody>& bodies() { return bodies_; }
@@ -120,13 +156,21 @@ private:
     void apply_positional_correction(
         RagdollBody& a, const Vec3& r_a_world,
         RagdollBody* b, const Vec3& r_b_world,
-        const Vec3& corr_vec, float compliance, float inv_h2
+        const Vec3& corr_vec, float compliance, float inv_h2, float relax = 1.0f
     );
     void apply_angular_correction(
         RagdollBody& a, RagdollBody* b,
-        const Vec3& rot_vec, float compliance, float inv_h2
+        const Vec3& rot_vec, float compliance, float inv_h2, float relax = 1.0f
+    );
+    void solve_axis_soft_hard_limit(
+        RagdollBody& a, RagdollBody& b,
+        const Vec3& world_axis, float angle,
+        float lo, float hi,
+        float soft_ratio, float soft_comp, float hard_comp,
+        float inv_h2, float relax
     );
     void solve_joint(RagdollJoint& j, float inv_h2);
+    void solve_joint_damping(const RagdollJoint& j, float h);
     void solve_world_collisions(RagdollBody& body, float substep_alpha, float h, float inv_h2);
     void solve_self_collisions(float inv_h2);
 

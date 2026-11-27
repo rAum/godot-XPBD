@@ -25,6 +25,128 @@ inline Vector3 to_godot(const Vec3& v) { return Vector3(v.x, v.y, v.z); }
 inline Quat to_quat(const Quaternion& q) { return Quat{q.x, q.y, q.z, q.w}.normalized(); }
 inline Quaternion to_godot(const Quat& q) { return Quaternion(q.x, q.y, q.z, q.w).normalized(); }
 
+struct AnatomicalJointSpec {
+    float mass_fraction = 0.05f;
+    float radius_scale = 1.0f;
+    float sx_min_deg = -60.0f, sx_max_deg = 60.0f;
+    float sz_min_deg = -60.0f, sz_max_deg = 60.0f;
+    float tw_min_deg = -40.0f, tw_max_deg = 40.0f;
+    // NASA STD-3000 Zero-Gravity Neutral Body Posture target angles in anatomical joint frame (deg)
+    float neutral_x_deg = 0.0f;
+    float neutral_y_deg = 0.0f;
+    float neutral_z_deg = 0.0f;
+    bool is_arm_horizontal = false;
+};
+
+// Classify standard humanoid bone names into realistic NASA Neutral Body Posture & anatomical limits
+AnatomicalJointSpec classify_humanoid_bone(const String& raw_name, float fallback_swing, float fallback_twist) {
+    String n = raw_name.to_lower();
+    bool is_left = n.contains("left") || n.ends_with("_l") || n.ends_with(".l") || n.ends_with("l");
+    bool is_right = !is_left && (n.contains("right") || n.ends_with("_r") || n.ends_with(".r") || n.ends_with("r"));
+
+    AnatomicalJointSpec s;
+    s.sx_min_deg = -fallback_swing; s.sx_max_deg = fallback_swing;
+    s.sz_min_deg = -fallback_swing; s.sz_max_deg = fallback_swing;
+    s.tw_min_deg = -fallback_twist; s.tw_max_deg = fallback_twist;
+
+    if (n.contains("pelvis") || n.contains("hips") || n == "root") {
+        s.mass_fraction = 0.16f;
+        s.radius_scale = 1.45f;
+    } else if (n.contains("spine") || n.contains("chest") || n.contains("torso")) {
+        s.mass_fraction = 0.36f;
+        s.radius_scale = 1.50f;
+        // Spine curls forward (-X) in NASA zero-G posture (~14 deg)
+        s.sx_min_deg = -38.0f; s.sx_max_deg = 22.0f;
+        s.sz_min_deg = -25.0f; s.sz_max_deg = 25.0f;
+        s.tw_min_deg = -32.0f; s.tw_max_deg = 32.0f;
+        s.neutral_x_deg = -14.0f;
+    } else if (n.contains("neck") || n.contains("head")) {
+        s.mass_fraction = 0.08f;
+        s.radius_scale = 1.25f;
+        // Head pitches forward ~22 deg in NASA Neutral Body Posture
+        s.sx_min_deg = -48.0f; s.sx_max_deg = 35.0f;
+        s.sz_min_deg = -35.0f; s.sz_max_deg = 35.0f;
+        s.tw_min_deg = -65.0f; s.tw_max_deg = 65.0f;
+        s.neutral_x_deg = -22.0f;
+    } else if (n.contains("upperarm") || n.contains("shoulder") || (n.contains("arm") && !n.contains("fore") && !n.contains("lower"))) {
+        s.mass_fraction = 0.035f;
+        s.radius_scale = 0.85f;
+        s.is_arm_horizontal = true;
+        if (is_left) {
+            // Left arm (+Y along -X, +X up, +Z back): -X swings forward, +Z drops arm downward from T-pose!
+            s.sx_min_deg = -120.0f; s.sx_max_deg = 45.0f;
+            s.sz_min_deg = -60.0f;  s.sz_max_deg = 82.0f;
+            s.tw_min_deg = -65.0f;  s.tw_max_deg = 65.0f;
+            s.neutral_x_deg = -36.0f;
+            s.neutral_z_deg = 52.0f;
+        } else {
+            // Right arm (+Y along +X, +X up, +Z forward): +X swings forward, +Z drops arm downward!
+            s.sx_min_deg = -45.0f;  s.sx_max_deg = 120.0f;
+            s.sz_min_deg = -60.0f;  s.sz_max_deg = 82.0f;
+            s.tw_min_deg = -65.0f;  s.tw_max_deg = 65.0f;
+            s.neutral_x_deg = 36.0f;
+            s.neutral_z_deg = 52.0f;
+        }
+    } else if (n.contains("forearm") || n.contains("lowerarm") || n.contains("elbow") || n.contains("hand")) {
+        s.mass_fraction = 0.025f;
+        s.radius_scale = 0.72f;
+        s.is_arm_horizontal = true;
+        // Strict elbow hinge: 0 deg hard hyperextension stop, ~142 deg forward flexion, ~52 deg NASA curl!
+        if (is_left) {
+            s.sx_min_deg = -142.0f; s.sx_max_deg = 0.0f;
+            s.sz_min_deg = -5.0f;   s.sz_max_deg = 5.0f;
+            s.tw_min_deg = -75.0f;  s.tw_max_deg = 75.0f;
+            s.neutral_x_deg = -52.0f;
+        } else {
+            s.sx_min_deg = 0.0f;    s.sx_max_deg = 142.0f;
+            s.sz_min_deg = -5.0f;   s.sz_max_deg = 5.0f;
+            s.tw_min_deg = -75.0f;  s.tw_max_deg = 75.0f;
+            s.neutral_x_deg = 52.0f;
+        }
+    } else if (n.contains("thigh") || n.contains("upleg") || n.contains("hip")) {
+        s.mass_fraction = 0.105f;
+        s.radius_scale = 1.05f;
+        // Thigh (+Y down, +X right): +X flexes thigh forward toward chest! NASA neutral = +46 deg flexion!
+        s.sx_min_deg = -20.0f; s.sx_max_deg = 115.0f;
+        s.tw_min_deg = -35.0f; s.tw_max_deg = 35.0f;
+        s.neutral_x_deg = 46.0f;
+        if (is_left) {
+            s.sz_min_deg = -45.0f; s.sz_max_deg = 16.0f;
+            s.neutral_z_deg = -10.0f; // Slight outward abduction
+        } else if (is_right) {
+            s.sz_min_deg = -16.0f; s.sz_max_deg = 45.0f;
+            s.neutral_z_deg = 10.0f;
+        }
+    } else if (n.contains("shin") || n.contains("calf") || n.contains("lowerleg") || n.contains("knee") || n.contains("foot")) {
+        s.mass_fraction = 0.055f;
+        s.radius_scale = 0.85f;
+        // Strict knee hinge: 0 deg hard hyperextension stop, -135 deg backward flexion, -48 deg NASA bend!
+        s.sx_min_deg = -135.0f; s.sx_max_deg = 0.0f;
+        s.sz_min_deg = -4.0f;   s.sz_max_deg = 4.0f;
+        s.tw_min_deg = -8.0f;   s.tw_max_deg = 8.0f;
+        s.neutral_x_deg = -48.0f;
+    }
+
+    return s;
+}
+
+Quat build_basis_quat(const Vec3& axis_x, const Vec3& axis_y, const Vec3& axis_z) {
+    Basis b(
+        Vector3(axis_x.x, axis_x.y, axis_x.z),
+        Vector3(axis_y.x, axis_y.y, axis_y.z),
+        Vector3(axis_z.x, axis_z.y, axis_z.z)
+    );
+    b.orthonormalize();
+    return to_quat(b.get_rotation_quaternion());
+}
+
+Quat euler_xyz_quat_deg(float rx_deg, float ry_deg, float rz_deg) {
+    Quat qx = Quat::from_axis_angle({1, 0, 0}, rx_deg * kDegToRad);
+    Quat qy = Quat::from_axis_angle({0, 1, 0}, ry_deg * kDegToRad);
+    Quat qz = Quat::from_axis_angle({0, 0, 1}, rz_deg * kDegToRad);
+    return (qz * qx * qy).normalized();
+}
+
 } // namespace
 
 XPBDRagdoll3D::~XPBDRagdoll3D() {
@@ -65,6 +187,7 @@ void XPBDRagdoll3D::rebuild_ragdoll() {
     solver_.clear();
     bindings_.clear();
     bone_to_body_idx_.clear();
+    bone_to_joint_idx_.clear();
 
     Skeleton3D* skel = get_skeleton();
     if (!skel) return;
@@ -72,27 +195,41 @@ void XPBDRagdoll3D::rebuild_ragdoll() {
     if (bone_count <= 0) return;
 
     const Transform3D skel_xform = skel->get_global_transform();
+    const Vec3 char_right = to_vec3(skel_xform.basis.get_column(0).normalized());
+    const Vec3 char_up = to_vec3(skel_xform.basis.get_column(1).normalized());
+
+    std::vector<AnatomicalJointSpec> specs(bone_count);
 
     // 1. Create one articulated capsule rigid body per Skeleton3D bone
     for (int32_t b = 0; b < bone_count; ++b) {
+        String bname = skel->get_bone_name(b);
+        specs[b] = classify_humanoid_bone(bname, swing_limit_deg_, twist_limit_deg_);
+
         Transform3D bone_gp = skel->get_bone_global_pose(b);
         Transform3D bone_world = skel_xform * bone_gp;
 
         PackedInt32Array children = skel->get_bone_children(b);
         Vector3 local_seg_vec(0.0f, tip_length_, 0.0f);
         if (!children.is_empty()) {
-            // Aim capsule along primary child (or average if symmetric fork like Pelvis -> L/R legs + Spine)
+            // For Pelvis/Spine with multiple children, aim toward the primary axial child (Spine/Head) if present
             Vector3 avg(0, 0, 0);
+            bool found_axial = false;
             for (int64_t c = 0; c < children.size(); ++c) {
+                String cname = skel->get_bone_name(children[c]).to_lower();
                 Transform3D cgp = skel->get_bone_global_pose(children[c]);
-                avg += bone_gp.affine_inverse().xform(cgp.origin);
+                Vector3 off = bone_gp.affine_inverse().xform(cgp.origin);
+                if (cname.contains("spine") || cname.contains("chest") || cname.contains("head") || cname.contains("neck")) {
+                    local_seg_vec = off;
+                    found_axial = true;
+                    break;
+                }
+                avg += off;
             }
-            avg /= static_cast<float>(children.size());
-            if (avg.length() > 0.04f) {
-                local_seg_vec = avg;
+            if (!found_axial) {
+                avg /= static_cast<float>(children.size());
+                if (avg.length() > 0.04f) local_seg_vec = avg;
             }
         } else {
-            // Leaf bone (head, hands, feet): extend away from parent bone or along +Y
             int32_t pbone = skel->get_bone_parent(b);
             if (pbone >= 0) {
                 Transform3D pgp = skel->get_bone_global_pose(pbone);
@@ -109,9 +246,13 @@ void XPBDRagdoll3D::rebuild_ragdoll() {
         Transform3D bone_to_body(Basis(to_godot(align_q)), local_seg_vec * 0.5f);
         Transform3D body_world = bone_world * bone_to_body;
 
-        float half_h = std::max(0.03f, seg_len * 0.38f);
-        float rad = std::clamp(capsule_radius_ * (children.size() > 1 ? 1.35f : 1.0f), 0.03f, 0.35f);
-        float mass = limb_mass_ * (children.size() > 1 ? 2.2f : 1.0f);
+        float half_h = std::max(0.03f, seg_len * 0.40f);
+        float rad = use_anatomical_preset_
+            ? std::clamp(capsule_radius_ * specs[b].radius_scale, 0.03f, 0.35f)
+            : std::clamp(capsule_radius_ * (children.size() > 1 ? 1.35f : 1.0f), 0.03f, 0.35f);
+        float mass = use_anatomical_preset_
+            ? std::max(0.5f, total_body_mass_ * specs[b].mass_fraction)
+            : (limb_mass_ * (children.size() > 1 ? 2.2f : 1.0f));
 
         int32_t parent_bone = skel->get_bone_parent(b);
         int32_t parent_body = -1;
@@ -137,10 +278,7 @@ void XPBDRagdoll3D::rebuild_ragdoll() {
         bindings_.push_back(bind);
     }
 
-    // 2. Connect every child body to its parent body at the exact bone pivot with ball-socket + swing-twist joint
-    const float swing_rad = swing_limit_deg_ * kDegToRad;
-    const float twist_rad = twist_limit_deg_ * kDegToRad;
-
+    // 2. Connect every child body to its parent with anatomical swing-twist frames, soft+hard limits, and NASA neutral pose!
     for (const auto& bind : bindings_) {
         int32_t pbone = skel->get_bone_parent(bind.bone_idx);
         auto pit = bone_to_body_idx_.find(pbone);
@@ -150,28 +288,63 @@ void XPBDRagdoll3D::rebuild_ragdoll() {
         uint32_t body_b = bind.body_idx;
         const auto& ba = solver_.bodies()[body_a];
         const auto& bb = solver_.bodies()[body_b];
+        const AnatomicalJointSpec& spec = specs[bind.bone_idx];
 
         Transform3D bone_world = skel_xform * skel->get_bone_global_pose(bind.bone_idx);
         Vec3 pivot_w = to_vec3(bone_world.origin);
+
+        // Build clean anatomical world joint frame aligned to child's longitudinal axis (+Y)
+        Vec3 y_j = bb.rot.rotate({0, 1, 0}).normalized();
+        Vec3 ref_x = spec.is_arm_horizontal ? char_up : char_right;
+        Vec3 x_j = ref_x - y_j * ref_x.dot(y_j);
+        if (x_j.length_sq() < 1e-4f) {
+            x_j = char_up - y_j * char_up.dot(y_j);
+        }
+        x_j = x_j.normalized();
+        Vec3 z_j = x_j.cross(y_j).normalized();
+        Quat joint_world_rot = build_basis_quat(x_j, y_j, z_j);
 
         RagdollJoint j;
         j.body_a = body_a;
         j.body_b = body_b;
         j.local_anchor_a = ba.rot.inv_rotate(pivot_w - ba.pos);
         j.local_anchor_b = bb.rot.inv_rotate(pivot_w - bb.pos);
-
-        // Align joint reference frames in rest pose so swing = 0 and twist = 0 at rest!
-        Quat rel_rest = (ba.rot.conjugate() * bb.rot).normalized();
-        j.local_frame_a = rel_rest;
-        j.local_frame_b = {0, 0, 0, 1};
-        j.target_rel_rot = rel_rest;
+        j.local_frame_a = (ba.rot.conjugate() * joint_world_rot).normalized();
+        j.local_frame_b = (bb.rot.conjugate() * joint_world_rot).normalized();
         j.pos_compliance = 0.0f;
-        j.swing_limit_rad = swing_rad;
-        j.twist_min_rad = -twist_rad;
-        j.twist_max_rad = twist_rad;
-        j.limit_compliance = 0.0f;
+
+        Quat rel_rest = (ba.rot.conjugate() * bb.rot).normalized();
+        j.target_rel_rot = rel_rest;
+
+        if (use_anatomical_preset_) {
+            j.swing_limit_rad = 0.0f; // Use exact asymmetric bounds below
+            j.swing_x_min_rad = spec.sx_min_deg * kDegToRad;
+            j.swing_x_max_rad = spec.sx_max_deg * kDegToRad;
+            j.swing_z_min_rad = spec.sz_min_deg * kDegToRad;
+            j.swing_z_max_rad = spec.sz_max_deg * kDegToRad;
+            j.twist_min_rad = spec.tw_min_deg * kDegToRad;
+            j.twist_max_rad = spec.tw_max_deg * kDegToRad;
+
+            // NASA Neutral Body Posture target relative rotation in body_a space
+            Quat q_neutral_frame = euler_xyz_quat_deg(spec.neutral_x_deg, spec.neutral_y_deg, spec.neutral_z_deg);
+            j.neutral_rel_rot = (j.local_frame_a * q_neutral_frame * j.local_frame_b.conjugate()).normalized();
+        } else {
+            j.swing_limit_rad = swing_limit_deg_ * kDegToRad;
+            j.twist_min_rad = -twist_limit_deg_ * kDegToRad;
+            j.twist_max_rad =  twist_limit_deg_ * kDegToRad;
+            j.neutral_rel_rot = rel_rest;
+        }
+
+        j.soft_limit_ratio = soft_limit_ratio_;
+        j.soft_limit_compliance = soft_limit_compliance_;
+        j.hard_limit_compliance = hard_limit_compliance_;
+        j.enable_passive_relaxation = passive_relaxation_enabled_;
+        j.passive_relaxation_compliance = passive_relaxation_compliance_;
         j.motor_compliance = motor_compliance_;
-        solver_.add_joint(j);
+        j.joint_damping = joint_damping_;
+
+        uint32_t j_idx = solver_.add_joint(j);
+        bone_to_joint_idx_[bind.bone_idx] = j_idx;
     }
 
     if (render_capsules_) {
@@ -210,6 +383,40 @@ int32_t XPBDRagdoll3D::find_body_for_bone_name(const String& bone_name) const {
     if (bidx < 0) return -1;
     auto it = bone_to_body_idx_.find(bidx);
     return (it != bone_to_body_idx_.end()) ? static_cast<int32_t>(it->second) : -1;
+}
+
+int32_t XPBDRagdoll3D::find_joint_for_bone_name(const String& bone_name) const {
+    Skeleton3D* skel = get_skeleton();
+    if (!skel) return -1;
+    int32_t bidx = skel->find_bone(bone_name);
+    if (bidx < 0) return -1;
+    auto it = bone_to_joint_idx_.find(bidx);
+    return (it != bone_to_joint_idx_.end()) ? static_cast<int32_t>(it->second) : -1;
+}
+
+void XPBDRagdoll3D::configure_joint_limits(
+    const String& bone_name,
+    float swing_x_min_deg, float swing_x_max_deg,
+    float swing_z_min_deg, float swing_z_max_deg,
+    float twist_min_deg, float twist_max_deg
+) {
+    int32_t j_idx = find_joint_for_bone_name(bone_name);
+    if (j_idx < 0) return;
+    auto& j = solver_.joints()[j_idx];
+    j.swing_x_min_rad = swing_x_min_deg * kDegToRad;
+    j.swing_x_max_rad = swing_x_max_deg * kDegToRad;
+    j.swing_z_min_rad = swing_z_min_deg * kDegToRad;
+    j.swing_z_max_rad = swing_z_max_deg * kDegToRad;
+    j.twist_min_rad = twist_min_deg * kDegToRad;
+    j.twist_max_rad = twist_max_deg * kDegToRad;
+}
+
+void XPBDRagdoll3D::set_joint_neutral_euler(const String& bone_name, const Vector3& euler_deg) {
+    int32_t j_idx = find_joint_for_bone_name(bone_name);
+    if (j_idx < 0) return;
+    auto& j = solver_.joints()[j_idx];
+    Quat q_nf = euler_xyz_quat_deg(euler_deg.x, euler_deg.y, euler_deg.z);
+    j.neutral_rel_rot = (j.local_frame_a * q_nf * j.local_frame_b.conjugate()).normalized();
 }
 
 void XPBDRagdoll3D::apply_impulse_at_bone(const String& bone_name, const Vector3& world_impulse) {
@@ -255,7 +462,6 @@ void XPBDRagdoll3D::_process_modification_with_delta(double p_delta) {
     const Transform3D skel_xform = skel->get_global_transform();
     const Transform3D inv_skel = skel_xform.affine_inverse();
 
-    // Update animated target poses for active ragdoll angular drives
     std::vector<Quat> anim_body_rot(bindings_.size());
     for (size_t i = 0; i < bindings_.size(); ++i) {
         const auto& bind = bindings_[i];
@@ -265,18 +471,31 @@ void XPBDRagdoll3D::_process_modification_with_delta(double p_delta) {
         solver_.set_body_target_pose(bind.body_idx, to_vec3(body_world.origin), anim_body_rot[i]);
     }
     for (uint32_t j = 0; j < solver_.joints().size(); ++j) {
-        const auto& jnt = solver_.joints()[j];
+        auto& jnt = solver_.joints()[j];
         Quat rel = (anim_body_rot[jnt.body_a].conjugate() * anim_body_rot[jnt.body_b]).normalized();
-        solver_.set_joint_target_rotation(j, rel);
-        solver_.joints()[j].motor_compliance = motor_compliance_;
+        jnt.target_rel_rot = rel;
+        jnt.motor_compliance = motor_compliance_;
+        jnt.soft_limit_ratio = soft_limit_ratio_;
+        jnt.soft_limit_compliance = soft_limit_compliance_;
+        jnt.hard_limit_compliance = hard_limit_compliance_;
+        jnt.enable_passive_relaxation = passive_relaxation_enabled_;
+        jnt.passive_relaxation_compliance = passive_relaxation_compliance_;
+        jnt.joint_damping = joint_damping_;
     }
 
     XPBDWorld3D* world = XPBDWorld3D::find_world(this);
-    if (world) {
+    if (zero_gravity_) {
+        solver_.config().gravity = {0.0f, 0.0f, 0.0f};
+    } else if (world) {
         solver_.config().gravity = to_vec3(world->get_gravity());
+    } else {
+        solver_.config().gravity = {0.0f, -9.81f, 0.0f};
+    }
+    if (world) {
         solver_.set_colliders(world->colliders());
     }
     solver_.config().active_strength = active_strength_;
+    solver_.config().relaxation = relaxation_;
     solver_.config().enable_self_collision = enable_self_collision_;
 
     solver_.step(static_cast<float>(p_delta));
@@ -284,7 +503,6 @@ void XPBDRagdoll3D::_process_modification_with_delta(double p_delta) {
         world->report_node_step_ms(solver_.last_step_ms());
     }
 
-    // Write simulated rigid-body transforms back to Skeleton3D global bone poses blended by influence
     const float influence = std::clamp(get_influence(), 0.0f, 1.0f);
     for (const auto& bind : bindings_) {
         const auto& body = solver_.bodies()[bind.body_idx];
@@ -315,14 +533,14 @@ void XPBDRagdoll3D::create_capsule_visuals() {
 
     capsule_mesh_.instantiate();
     capsule_mesh_->set_radius(1.0f);
-    capsule_mesh_->set_height(2.0f); // Unit sphere-ends + cylinder; scaled per-limb via MultiMesh basis!
+    capsule_mesh_->set_height(2.0f);
     capsule_mesh_->set_radial_segments(14);
     capsule_mesh_->set_rings(4);
 
     if (material_.is_null()) {
         Ref<StandardMaterial3D> mat;
         mat.instantiate();
-        mat->set_albedo(Color(0.92f, 0.72f, 0.24f, 1.0f)); // Articulated crash-test mannequin gold
+        mat->set_albedo(Color(0.92f, 0.72f, 0.24f, 1.0f));
         mat->set_roughness(0.38f);
         mat->set_metallic(0.25f);
         material_ = mat;
@@ -382,6 +600,8 @@ Dictionary XPBDRagdoll3D::get_stats() const {
     Dictionary d;
     d["bodies"] = static_cast<int>(solver_.bodies().size());
     d["joints"] = static_cast<int>(solver_.joints().size());
+    d["anatomical_preset"] = use_anatomical_preset_;
+    d["zero_gravity"] = zero_gravity_;
     d["active_strength"] = active_strength_;
     d["total_ms"] = solver_.last_step_ms();
     return d;
@@ -394,12 +614,57 @@ void XPBDRagdoll3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("apply_blast", "world_center", "radius", "strength"), &XPBDRagdoll3D::apply_blast);
     ClassDB::bind_method(D_METHOD("pin_bone_to_world", "bone_name", "world_target", "compliance"), &XPBDRagdoll3D::pin_bone_to_world, DEFVAL(0.0f));
     ClassDB::bind_method(D_METHOD("unpin_bone", "bone_name"), &XPBDRagdoll3D::unpin_bone);
+    ClassDB::bind_method(
+        D_METHOD("configure_joint_limits", "bone_name", "swing_x_min_deg", "swing_x_max_deg", "swing_z_min_deg", "swing_z_max_deg", "twist_min_deg", "twist_max_deg"),
+        &XPBDRagdoll3D::configure_joint_limits
+    );
+    ClassDB::bind_method(D_METHOD("set_joint_neutral_euler", "bone_name", "euler_deg"), &XPBDRagdoll3D::set_joint_neutral_euler);
     ClassDB::bind_method(D_METHOD("get_bone_body_world_position", "bone_name"), &XPBDRagdoll3D::get_bone_body_world_position);
     ClassDB::bind_method(D_METHOD("get_stats"), &XPBDRagdoll3D::get_stats);
+
+    ClassDB::bind_method(D_METHOD("set_use_anatomical_humanoid_preset", "val"), &XPBDRagdoll3D::set_use_anatomical_humanoid_preset);
+    ClassDB::bind_method(D_METHOD("get_use_anatomical_humanoid_preset"), &XPBDRagdoll3D::get_use_anatomical_humanoid_preset);
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "use_anatomical_humanoid_preset"), "set_use_anatomical_humanoid_preset", "get_use_anatomical_humanoid_preset");
+
+    ClassDB::bind_method(D_METHOD("set_total_body_mass", "val"), &XPBDRagdoll3D::set_total_body_mass);
+    ClassDB::bind_method(D_METHOD("get_total_body_mass"), &XPBDRagdoll3D::get_total_body_mass);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "total_body_mass", PROPERTY_HINT_RANGE, "5.0,300.0,1.0"), "set_total_body_mass", "get_total_body_mass");
+
+    ClassDB::bind_method(D_METHOD("set_zero_gravity", "val"), &XPBDRagdoll3D::set_zero_gravity);
+    ClassDB::bind_method(D_METHOD("is_zero_gravity"), &XPBDRagdoll3D::is_zero_gravity);
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "zero_gravity"), "set_zero_gravity", "is_zero_gravity");
 
     ClassDB::bind_method(D_METHOD("set_active_strength", "val"), &XPBDRagdoll3D::set_active_strength);
     ClassDB::bind_method(D_METHOD("get_active_strength"), &XPBDRagdoll3D::get_active_strength);
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "active_strength", PROPERTY_HINT_RANGE, "0.0,1.0,0.02"), "set_active_strength", "get_active_strength");
+
+    ClassDB::bind_method(D_METHOD("set_passive_relaxation_enabled", "val"), &XPBDRagdoll3D::set_passive_relaxation_enabled);
+    ClassDB::bind_method(D_METHOD("is_passive_relaxation_enabled"), &XPBDRagdoll3D::is_passive_relaxation_enabled);
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "passive_relaxation_enabled"), "set_passive_relaxation_enabled", "is_passive_relaxation_enabled");
+
+    ClassDB::bind_method(D_METHOD("set_passive_relaxation_compliance", "val"), &XPBDRagdoll3D::set_passive_relaxation_compliance);
+    ClassDB::bind_method(D_METHOD("get_passive_relaxation_compliance"), &XPBDRagdoll3D::get_passive_relaxation_compliance);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "passive_relaxation_compliance", PROPERTY_HINT_RANGE, "0.0005,1.0,0.001"), "set_passive_relaxation_compliance", "get_passive_relaxation_compliance");
+
+    ClassDB::bind_method(D_METHOD("set_soft_limit_ratio", "val"), &XPBDRagdoll3D::set_soft_limit_ratio);
+    ClassDB::bind_method(D_METHOD("get_soft_limit_ratio"), &XPBDRagdoll3D::get_soft_limit_ratio);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "soft_limit_ratio", PROPERTY_HINT_RANGE, "0.3,1.0,0.02"), "set_soft_limit_ratio", "get_soft_limit_ratio");
+
+    ClassDB::bind_method(D_METHOD("set_soft_limit_compliance", "val"), &XPBDRagdoll3D::set_soft_limit_compliance);
+    ClassDB::bind_method(D_METHOD("get_soft_limit_compliance"), &XPBDRagdoll3D::get_soft_limit_compliance);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "soft_limit_compliance", PROPERTY_HINT_RANGE, "0.0,0.1,0.0005"), "set_soft_limit_compliance", "get_soft_limit_compliance");
+
+    ClassDB::bind_method(D_METHOD("set_hard_limit_compliance", "val"), &XPBDRagdoll3D::set_hard_limit_compliance);
+    ClassDB::bind_method(D_METHOD("get_hard_limit_compliance"), &XPBDRagdoll3D::get_hard_limit_compliance);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "hard_limit_compliance", PROPERTY_HINT_RANGE, "0.0,0.05,0.0001"), "set_hard_limit_compliance", "get_hard_limit_compliance");
+
+    ClassDB::bind_method(D_METHOD("set_joint_damping", "val"), &XPBDRagdoll3D::set_joint_damping);
+    ClassDB::bind_method(D_METHOD("get_joint_damping"), &XPBDRagdoll3D::get_joint_damping);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "joint_damping", PROPERTY_HINT_RANGE, "0.0,40.0,0.25"), "set_joint_damping", "get_joint_damping");
+
+    ClassDB::bind_method(D_METHOD("set_relaxation", "val"), &XPBDRagdoll3D::set_relaxation);
+    ClassDB::bind_method(D_METHOD("get_relaxation"), &XPBDRagdoll3D::get_relaxation);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "relaxation", PROPERTY_HINT_RANGE, "0.4,1.0,0.02"), "set_relaxation", "get_relaxation");
 
     ClassDB::bind_method(D_METHOD("set_swing_limit_deg", "val"), &XPBDRagdoll3D::set_swing_limit_deg);
     ClassDB::bind_method(D_METHOD("get_swing_limit_deg"), &XPBDRagdoll3D::get_swing_limit_deg);

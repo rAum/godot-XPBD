@@ -18,12 +18,13 @@
 
 namespace xpbd {
 
-// Production XPBD Rigid-Body Active Ragdoll node (Godot 4.7+ SkeletonModifier3D).
-// Implements Müller et al. (2020) XPBD-RB directly on any Skeleton3D:
-// - active_strength = 0.0: full limp ragdoll with anatomical swing-twist limits & floor friction
-// - active_strength = 0.3..0.8: Euphoria/Gang Beasts-style physics-driven active hit-reaction ragdoll
-// - Supports world/chain pinning (pin_bone_to_world) for unified XPBD rope/chain coupling
-// - Optional single-draw-call MultiMesh capsule visualization (render_capsules = true)
+// Production XPBD Rigid-Body Biomechanical Active Ragdoll node (Godot 4.7+ SkeletonModifier3D).
+// Implements Müller et al. (2020) XPBD-RB + NASA STD-3000 Zero-Gravity Neutral Body Posture:
+// - Automatic humanoid bone classification with anthropometric mass ratios & asymmetric 3-DOF limits
+// - Two-stage Soft Passive Tissue Cushion + Hard Bone-on-Bone Anatomical Stop (no knee/elbow hyperextension)
+// - Passive Zero-Gravity Neutral Body Posture tendon relaxation (realistic limp/0G curl instead of T-pose)
+// - Joint-relative synovial viscous damping + XPBD relaxation + micro-jitter sleep
+// - Active ragdoll muscular drive (active_strength 0.0 = limp/0G, 0.3..0.8 = Euphoria hit reaction)
 class XPBDRagdoll3D : public godot::SkeletonModifier3D {
     GDCLASS(XPBDRagdoll3D, godot::SkeletonModifier3D)
 
@@ -42,11 +43,48 @@ public:
     void apply_blast(const godot::Vector3& world_center, float radius, float strength);
     void pin_bone_to_world(const godot::String& bone_name, const godot::Vector3& world_target, float compliance = 0.0f);
     void unpin_bone(const godot::String& bone_name);
+    void configure_joint_limits(
+        const godot::String& bone_name,
+        float swing_x_min_deg, float swing_x_max_deg,
+        float swing_z_min_deg, float swing_z_max_deg,
+        float twist_min_deg, float twist_max_deg
+    );
+    void set_joint_neutral_euler(const godot::String& bone_name, const godot::Vector3& euler_deg);
     godot::Vector3 get_bone_body_world_position(const godot::String& bone_name) const;
     godot::Dictionary get_stats() const;
 
+    void set_use_anatomical_humanoid_preset(bool e) { use_anatomical_preset_ = e; needs_rebuild_ = true; }
+    bool get_use_anatomical_humanoid_preset() const { return use_anatomical_preset_; }
+
+    void set_total_body_mass(float m) { total_body_mass_ = std::clamp(m, 5.0f, 300.0f); }
+    float get_total_body_mass() const { return total_body_mass_; }
+
+    void set_zero_gravity(bool z) { zero_gravity_ = z; }
+    bool is_zero_gravity() const { return zero_gravity_; }
+
     void set_active_strength(float s) { active_strength_ = std::clamp(s, 0.0f, 1.0f); }
     float get_active_strength() const { return active_strength_; }
+
+    void set_passive_relaxation_enabled(bool e) { passive_relaxation_enabled_ = e; }
+    bool is_passive_relaxation_enabled() const { return passive_relaxation_enabled_; }
+
+    void set_passive_relaxation_compliance(float c) { passive_relaxation_compliance_ = std::max(0.0001f, c); }
+    float get_passive_relaxation_compliance() const { return passive_relaxation_compliance_; }
+
+    void set_soft_limit_ratio(float r) { soft_limit_ratio_ = std::clamp(r, 0.3f, 1.0f); }
+    float get_soft_limit_ratio() const { return soft_limit_ratio_; }
+
+    void set_soft_limit_compliance(float c) { soft_limit_compliance_ = std::max(0.0f, c); }
+    float get_soft_limit_compliance() const { return soft_limit_compliance_; }
+
+    void set_hard_limit_compliance(float c) { hard_limit_compliance_ = std::max(0.0f, c); }
+    float get_hard_limit_compliance() const { return hard_limit_compliance_; }
+
+    void set_joint_damping(float d) { joint_damping_ = std::clamp(d, 0.0f, 40.0f); }
+    float get_joint_damping() const { return joint_damping_; }
+
+    void set_relaxation(float r) { relaxation_ = std::clamp(r, 0.4f, 1.0f); }
+    float get_relaxation() const { return relaxation_; }
 
     void set_swing_limit_deg(float d) { swing_limit_deg_ = std::clamp(d, 5.0f, 175.0f); }
     float get_swing_limit_deg() const { return swing_limit_deg_; }
@@ -82,7 +120,6 @@ private:
     struct BoneBodyBinding {
         int32_t bone_idx = -1;
         uint32_t body_idx = 0;
-        // Transform from bone frame to capsule body center frame (body_xform = bone_xform * bone_to_body)
         godot::Transform3D bone_to_body;
         godot::Transform3D body_to_bone;
         float radius = 0.09f;
@@ -90,11 +127,23 @@ private:
     };
 
     int32_t find_body_for_bone_name(const godot::String& bone_name) const;
+    int32_t find_joint_for_bone_name(const godot::String& bone_name) const;
     void create_capsule_visuals();
     void update_capsule_visuals();
     void free_capsule_visuals();
 
-    float active_strength_ = 0.45f;
+    bool use_anatomical_preset_ = true;
+    float total_body_mass_ = 75.0f;
+    bool zero_gravity_ = false;
+    float active_strength_ = 0.0f;
+    bool passive_relaxation_enabled_ = true;
+    float passive_relaxation_compliance_ = 0.05f;
+    float soft_limit_ratio_ = 0.80f;
+    float soft_limit_compliance_ = 0.004f;
+    float hard_limit_compliance_ = 0.0f;
+    float joint_damping_ = 6.0f;
+    float relaxation_ = 0.85f;
+
     float swing_limit_deg_ = 65.0f;
     float twist_limit_deg_ = 40.0f;
     float motor_compliance_ = 0.002f;
@@ -107,6 +156,7 @@ private:
     XPBDRigidRagdollSolver solver_;
     std::vector<BoneBodyBinding> bindings_;
     std::unordered_map<int32_t, uint32_t> bone_to_body_idx_;
+    std::unordered_map<int32_t, uint32_t> bone_to_joint_idx_;
     bool needs_rebuild_ = true;
 
     godot::Ref<godot::CapsuleMesh> capsule_mesh_;

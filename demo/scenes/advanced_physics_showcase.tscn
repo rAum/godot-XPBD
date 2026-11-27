@@ -109,15 +109,21 @@ youngs_modulus = 5500.0
 poisson_ratio = 0.43
 
 [node name="RagdollSkeleton" type="Skeleton3D" parent="XPBDWorld3D"]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 3.15, 0.25, 0)
+transform = Transform3D(0.92, 0, -0.39, 0, 1, 0, 0.39, 0, 0.92, 3.15, 0.55, 0)
 
 [node name="XPBDRagdoll3D" type="XPBDRagdoll3D" parent="XPBDWorld3D/RagdollSkeleton"]
-active_strength = 0.55
-swing_limit_deg = 65.0
-twist_limit_deg = 40.0
-motor_compliance = 0.0025
+use_anatomical_humanoid_preset = true
+total_body_mass = 75.0
+zero_gravity = true
+active_strength = 0.0
+passive_relaxation_enabled = true
+passive_relaxation_compliance = 0.035
+soft_limit_ratio = 0.8
+soft_limit_compliance = 0.004
+hard_limit_compliance = 0.0
+joint_damping = 6.5
+relaxation = 0.85
 capsule_radius = 0.085
-limb_mass = 5.0
 tip_length = 0.22
 enable_self_collision = true
 render_capsules = true
@@ -127,17 +133,17 @@ render_capsules = true
 [node name="Panel" type="PanelContainer" parent="HUD"]
 offset_left = 14.0
 offset_top = 14.0
-offset_right = 620.0
-offset_bottom = 185.0
+offset_right = 660.0
+offset_bottom = 190.0
 
 [node name="VBox" type="VBoxContainer" parent="HUD/Panel"]
 layout_mode = 2
 
 [node name="StatsLabel" type="Label" parent="HUD/Panel/VBox"]
 layout_mode = 2
-text = "XPBD Advanced Showcase: Jiggle Bones | Pressure | Neo-Hookean Cage | Active Ragdoll"
+text = "XPBD Advanced Showcase: Jiggle Bones | Pressure | Neo-Hookean Cage | NASA 0G Ragdoll"
 
 [node name="HelpLabel" type="Label" parent="HUD/Panel/VBox"]
 layout_mode = 2
 text = "[P] Puncture & Deflate Pressure Ball   [B] Blast Ragdoll & Soft Bodies
-[L] Toggle Active / Limp Ragdoll       [H] Hang Ragdoll by Left Hand   [R] Reset"
+[G] Toggle Zero-G Neutral Posture / 1G   [L] Active/Limp   [H] Hang by Hand   [R] Reset"

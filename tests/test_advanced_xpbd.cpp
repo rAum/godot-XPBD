@@ -255,11 +255,82 @@ static void test_xpbd_active_ragdoll() {
                 max_joint_err, pin_err, max_ms);
 }
 
+// 4. Biomechanical Zero-G NASA Neutral Body Posture, Asymmetric Soft+Hard Knee Limits & Synovial Relaxation
+static void test_biomechanical_zero_g_neutral_posture_and_limits() {
+    XPBDRigidRagdollSolver rag;
+    rag.config().gravity = {0.0f, 0.0f, 0.0f}; // Pure Zero-Gravity astronaut test!
+    rag.config().substeps = 8;
+    rag.config().iterations = 3;
+    rag.config().relaxation = 0.85f;
+    rag.config().active_strength = 0.0f;       // Zero muscle activation — pure passive tendon equilibrium!
+
+    constexpr float kDeg = 3.14159265f / 180.0f;
+
+    // Pinned Thigh (hanging -Y) + Dynamic Shin (hanging -Y) joined by an anatomical Knee hinge:
+    // Knee hard stop at 0 deg (no forward hyperextension!), bends backward down to -135 deg,
+    // soft tissue cushion inside outer 20%, NASA Neutral Body Posture = -48 deg flexion!
+    uint32_t thigh = rag.add_body({0.0f, 1.0f, 0.0f}, {0, 0, 0, 1}, 0.0f, 0.08f, 0.20f, 0, -1); // Fixed reference
+    uint32_t shin  = rag.add_body({0.0f, 0.6f, 0.0f}, {0, 0, 0, 1}, 4.0f, 0.07f, 0.20f, 1, static_cast<int32_t>(thigh));
+
+    RagdollJoint knee;
+    knee.body_a = thigh;
+    knee.body_b = shin;
+    knee.local_anchor_a = {0.0f, -0.20f, 0.0f};
+    knee.local_anchor_b = {0.0f,  0.20f, 0.0f};
+    // Joint frame: +X = right, +Y = down (-Y), +Z = forward (-Z) -> rotating -X bends shin backward (+Z)!
+    Quat frame_down = Quat::from_axis_angle({1, 0, 0}, 3.14159265f);
+    knee.local_frame_a = frame_down;
+    knee.local_frame_b = frame_down;
+    knee.swing_limit_rad = 0.0f;
+    knee.swing_x_min_rad = -135.0f * kDeg;
+    knee.swing_x_max_rad = 0.0f; // HARD hyperextension stop!
+    knee.swing_z_min_rad = -4.0f * kDeg;
+    knee.swing_z_max_rad =  4.0f * kDeg;
+    knee.twist_min_rad   = -8.0f * kDeg;
+    knee.twist_max_rad   =  8.0f * kDeg;
+    knee.soft_limit_ratio = 0.80f;
+    knee.soft_limit_compliance = 0.004f;
+    knee.hard_limit_compliance = 0.0f;
+    knee.enable_passive_relaxation = true;
+    knee.passive_relaxation_compliance = 0.04f;
+    knee.joint_damping = 6.5f;
+    // NASA neutral knee bend = -48 deg in joint frame
+    Quat q_neutral_frame = Quat::from_axis_angle({1, 0, 0}, -48.0f * kDeg);
+    knee.neutral_rel_rot = (knee.local_frame_a * q_neutral_frame * knee.local_frame_b.conjugate()).normalized();
+    uint32_t knee_id = rag.add_joint(knee);
+
+    // Phase A: Kick shin violently FORWARD (+Z -> trying to hyperextend knee past 0 deg!)
+    rag.apply_impulse(shin, {0.0f, 0.0f, -45.0f}, {0.0f, 0.45f, 0.0f});
+    float worst_hyperextension_deg = -999.0f;
+    for (int f = 0; f < 30; ++f) {
+        rag.step(1.0f / 60.0f);
+        Vec3 ang = rag.measure_joint_angles(knee_id);
+        worst_hyperextension_deg = std::max(worst_hyperextension_deg, ang.x / kDeg);
+    }
+    EXPECT_TRUE(worst_hyperextension_deg < 3.5f, "Hard knee stop prevents forward hyperextension even under violent kick");
+
+    // Phase B: Let the zero-G knee relax passively for 3 seconds -> must converge to NASA Neutral Posture (~ -48 deg) with calm velocity!
+    for (int f = 0; f < 180; ++f) {
+        rag.step(1.0f / 60.0f);
+    }
+    Vec3 settled_ang = rag.measure_joint_angles(knee_id);
+    float settled_flex_deg = settled_ang.x / kDeg;
+    float settled_ang_speed = rag.bodies()[shin].ang_vel.length();
+
+    EXPECT_TRUE(settled_flex_deg < -38.0f && settled_flex_deg > -58.0f, "Zero-G passive tendon relaxation converges to NASA ~ -48 deg knee curl");
+    EXPECT_TRUE(std::abs(settled_ang.z / kDeg) < 5.0f, "Hinge lateral swing stays within +-4 deg anatomical bound");
+    EXPECT_TRUE(settled_ang_speed < 0.15f, "Synovial joint damping settles angular oscillation cleanly");
+
+    std::printf("[PASS] test_biomechanical_zero_g_neutral_posture_and_limits (max_hyperext=%.2f deg, zeroG_knee=%.2f deg, settled_w=%.4f rad/s)\n",
+                worst_hyperextension_deg, settled_flex_deg, settled_ang_speed);
+}
+
 int main() {
     std::printf("=== Running Advanced XPBD (Pressure, Neo-Hookean, Cage, Active Ragdoll) Tests ===\n");
     test_pressure_inflatable_and_puncture();
     test_neohookean_inversion_plasticity_and_cage();
     test_xpbd_active_ragdoll();
+    test_biomechanical_zero_g_neutral_posture_and_limits();
 
     if (g_failures == 0) {
         std::printf("\nALL ADVANCED XPBD TESTS PASSED!\n");

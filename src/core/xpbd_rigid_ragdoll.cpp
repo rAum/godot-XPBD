@@ -46,6 +46,40 @@ inline void apply_angular_delta(RagdollBody& body, const Vec3& world_imp) {
     }.normalized();
 }
 
+// Exact Swing-Twist decomposition of q_rel = qa_frame^* * qb_frame around local +Y twist axis.
+// Returns (theta_x, theta_y_twist, theta_z) in radians in joint frame A!
+Vec3 decompose_swing_twist_angles(const Quat& qa_frame, const Quat& qb_frame) {
+    Quat q_rel = (qa_frame.conjugate() * qb_frame).normalized();
+    if (q_rel.w < 0.0f) {
+        q_rel.x = -q_rel.x; q_rel.y = -q_rel.y; q_rel.z = -q_rel.z; q_rel.w = -q_rel.w;
+    }
+
+    // Project onto Y twist axis: q_twist = normalize(0, qy, 0, qw)
+    float tw_len2 = q_rel.y * q_rel.y + q_rel.w * q_rel.w;
+    Quat q_twist{0.0f, 0.0f, 0.0f, 1.0f};
+    if (tw_len2 > 1e-10f) {
+        float inv_tw = 1.0f / std::sqrt(tw_len2);
+        q_twist = {0.0f, q_rel.y * inv_tw, 0.0f, q_rel.w * inv_tw};
+    }
+    float theta_y = 2.0f * std::atan2(q_twist.y, q_twist.w);
+
+    // Pure swing in XZ plane: q_swing = q_rel * q_twist^*
+    Quat q_swing = (q_rel * q_twist.conjugate()).normalized();
+    if (q_swing.w < 0.0f) {
+        q_swing.x = -q_swing.x; q_swing.y = -q_swing.y; q_swing.z = -q_swing.z; q_swing.w = -q_swing.w;
+    }
+
+    float s = std::sqrt(q_swing.x * q_swing.x + q_swing.z * q_swing.z);
+    float theta_x = 0.0f;
+    float theta_z = 0.0f;
+    if (s > 1e-6f) {
+        float phi = 2.0f * std::atan2(s, q_swing.w);
+        theta_x = phi * (q_swing.x / s);
+        theta_z = phi * (q_swing.z / s);
+    }
+    return {theta_x, theta_y, theta_z};
+}
+
 // Closest points between two line segments P1-Q1 and P2-Q2
 void closest_points_segments(
     const Vec3& p1, const Vec3& q1,
@@ -139,8 +173,15 @@ uint32_t XPBDRigidRagdollSolver::add_body(
 }
 
 uint32_t XPBDRigidRagdollSolver::add_joint(const RagdollJoint& joint) {
+    RagdollJoint j = joint;
+    if (j.swing_limit_rad > 0.0f) {
+        j.swing_x_min_rad = -j.swing_limit_rad;
+        j.swing_x_max_rad =  j.swing_limit_rad;
+        j.swing_z_min_rad = -j.swing_limit_rad;
+        j.swing_z_max_rad =  j.swing_limit_rad;
+    }
     uint32_t id = static_cast<uint32_t>(joints_.size());
-    joints_.push_back(joint);
+    joints_.push_back(j);
     return id;
 }
 
@@ -206,10 +247,19 @@ void XPBDRigidRagdollSolver::teleport_offset(const Vec3& delta) {
     }
 }
 
+Vec3 XPBDRigidRagdollSolver::measure_joint_angles(uint32_t joint_idx) const {
+    if (joint_idx >= joints_.size()) return {0, 0, 0};
+    const auto& j = joints_[joint_idx];
+    if (j.body_a >= bodies_.size() || j.body_b >= bodies_.size()) return {0, 0, 0};
+    Quat qa_frame = (bodies_[j.body_a].rot * j.local_frame_a).normalized();
+    Quat qb_frame = (bodies_[j.body_b].rot * j.local_frame_b).normalized();
+    return decompose_swing_twist_angles(qa_frame, qb_frame);
+}
+
 void XPBDRigidRagdollSolver::apply_positional_correction(
     RagdollBody& a, const Vec3& r_a_world,
     RagdollBody* b, const Vec3& r_b_world,
-    const Vec3& corr_vec, float compliance, float inv_h2
+    const Vec3& corr_vec, float compliance, float inv_h2, float relax
 ) {
     float c = corr_vec.length();
     if (c < 1e-7f) return;
@@ -221,7 +271,7 @@ void XPBDRigidRagdollSolver::apply_positional_correction(
     float denom = w_a + w_b + alpha_tilde;
     if (denom < 1e-10f) return;
 
-    float dlambda = c / denom;
+    float dlambda = (c * relax) / denom;
     Vec3 p = n * dlambda;
 
     if (a.inv_mass > 0.0f) {
@@ -236,7 +286,7 @@ void XPBDRigidRagdollSolver::apply_positional_correction(
 
 void XPBDRigidRagdollSolver::apply_angular_correction(
     RagdollBody& a, RagdollBody* b,
-    const Vec3& rot_vec, float compliance, float inv_h2
+    const Vec3& rot_vec, float compliance, float inv_h2, float relax
 ) {
     float theta = rot_vec.length();
     if (theta < 1e-6f) return;
@@ -248,84 +298,156 @@ void XPBDRigidRagdollSolver::apply_angular_correction(
     float denom = w_a + w_b + alpha_tilde;
     if (denom < 1e-10f) return;
 
-    float dlambda = theta / denom;
+    float dlambda = (theta * relax) / denom;
     Vec3 p = n * dlambda;
 
     if (a.inv_mass > 0.0f) apply_angular_delta(a, p);
     if (b && b->inv_mass > 0.0f) apply_angular_delta(*b, -p);
 }
 
+void XPBDRigidRagdollSolver::solve_axis_soft_hard_limit(
+    RagdollBody& a, RagdollBody& b,
+    const Vec3& world_axis, float angle,
+    float lo, float hi,
+    float soft_ratio, float soft_comp, float hard_comp,
+    float inv_h2, float relax
+) {
+    if (hi < lo) std::swap(lo, hi);
+    const float span = hi - lo;
+
+    // 1. Soft passive tissue / ligament cushion inside the outer (1 - soft_ratio) margin
+    if (soft_ratio < 0.999f && span > 0.05f && soft_comp >= 0.0f) {
+        const float margin = std::min(span * 0.5f * (1.0f - clampf(soft_ratio, 0.2f, 0.99f)), 0.26f);
+        const float soft_lo = lo + margin;
+        const float soft_hi = hi - margin;
+        if (angle < soft_lo) {
+            float excess = soft_lo - angle;
+            apply_angular_correction(a, &b, -world_axis * excess, soft_comp, inv_h2, relax);
+        } else if (angle > soft_hi) {
+            float excess = angle - soft_hi;
+            apply_angular_correction(a, &b, world_axis * excess, soft_comp, inv_h2, relax);
+        }
+    }
+
+    // 2. Hard bone-on-bone anatomical stop strictly at [lo, hi]
+    if (angle < lo) {
+        float excess = lo - angle;
+        apply_angular_correction(a, &b, -world_axis * excess, hard_comp, inv_h2, 1.0f);
+    } else if (angle > hi) {
+        float excess = angle - hi;
+        apply_angular_correction(a, &b, world_axis * excess, hard_comp, inv_h2, 1.0f);
+    }
+}
+
 void XPBDRigidRagdollSolver::solve_joint(RagdollJoint& j, float inv_h2) {
     if (j.body_a >= bodies_.size() || j.body_b >= bodies_.size()) return;
     RagdollBody& a = bodies_[j.body_a];
     RagdollBody& b = bodies_[j.body_b];
+    const float relax = clampf(config_.relaxation, 0.4f, 1.0f);
 
-    // 1. Ball-and-socket positional constraint (p_b -> p_a)
+    // 1. Ball-and-socket positional constraint (zero separation!)
     Vec3 r_a = a.rot.rotate(j.local_anchor_a);
     Vec3 r_b = b.rot.rotate(j.local_anchor_b);
     Vec3 p_a = a.pos + r_a;
     Vec3 p_b = b.pos + r_b;
-    // Correction moves a toward p_b and b toward p_a
-    apply_positional_correction(a, r_a, &b, r_b, p_b - p_a, j.pos_compliance, inv_h2);
+    apply_positional_correction(a, r_a, &b, r_b, p_b - p_a, j.pos_compliance, inv_h2, 1.0f);
 
-    // 2. Swing-twist cone & twist angular limits (Müller et al. 2020)
-    Quat qa_frame = (a.rot * j.local_frame_a).normalized();
-    Quat qb_frame = (b.rot * j.local_frame_b).normalized();
-
-    // Swing: align local +Y twist axes within swing_limit_rad cone
-    Vec3 axis_a = qa_frame.rotate({0, 1, 0});
-    Vec3 axis_b = qb_frame.rotate({0, 1, 0});
-    float cos_swing = clampf(axis_a.dot(axis_b), -1.0f, 1.0f);
-    float swing_angle = std::acos(cos_swing);
-    if (swing_angle > j.swing_limit_rad) {
-        Vec3 swing_axis = axis_a.cross(axis_b);
-        float sl = swing_axis.length();
-        if (sl > 1e-5f) {
-            swing_axis = swing_axis / sl;
-            float excess = swing_angle - j.swing_limit_rad;
-            // Rotate a toward b (and b toward a) by excess
-            apply_angular_correction(a, &b, swing_axis * excess, j.limit_compliance, inv_h2);
-        }
-    }
-
-    // Twist: measure axial twist around axis_b after removing swing
-    qa_frame = (a.rot * j.local_frame_a).normalized();
-    qb_frame = (b.rot * j.local_frame_b).normalized();
-    axis_a = qa_frame.rotate({0, 1, 0});
-    axis_b = qb_frame.rotate({0, 1, 0});
-    Quat swing_q = Quat::from_to(axis_a, axis_b);
-    Vec3 ref_x_a = swing_q.rotate(qa_frame.rotate({1, 0, 0}));
-    Vec3 cur_x_b = qb_frame.rotate({1, 0, 0});
-    // Project orthogonal to axis_b
-    ref_x_a = (ref_x_a - axis_b * ref_x_a.dot(axis_b)).normalized();
-    cur_x_b = (cur_x_b - axis_b * cur_x_b.dot(axis_b)).normalized();
-    float sin_t = ref_x_a.cross(cur_x_b).dot(axis_b);
-    float cos_t = clampf(ref_x_a.dot(cur_x_b), -1.0f, 1.0f);
-    float twist = std::atan2(sin_t, cos_t);
-    if (twist < j.twist_min_rad) {
-        float excess = j.twist_min_rad - twist;
-        apply_angular_correction(a, &b, -axis_b * excess, j.limit_compliance, inv_h2);
-    } else if (twist > j.twist_max_rad) {
-        float excess = twist - j.twist_max_rad;
-        apply_angular_correction(a, &b, axis_b * excess, j.limit_compliance, inv_h2);
-    }
-
-    // 3. Active Ragdoll compliant angular motor drive toward animated relative orientation!
-    if (config_.active_strength > 1e-4f) {
-        Quat desired_b = (a.rot * j.target_rel_rot).normalized();
-        Quat q_err = desired_b * b.rot.conjugate(); // World-space rotation taking b.rot -> desired_b
+    // 2. Passive Zero-Gravity Neutral Body Posture tendon equilibrium (NASA STD-3000)
+    // Softly curls unconscious / 0G limbs into realistic neutral human flexion instead of T-pose!
+    if (j.enable_passive_relaxation && j.passive_relaxation_compliance > 0.0f) {
+        Quat desired_b = (a.rot * j.neutral_rel_rot).normalized();
+        Quat q_err = desired_b * b.rot.conjugate();
         if (q_err.w < 0.0f) { q_err.x = -q_err.x; q_err.y = -q_err.y; q_err.z = -q_err.z; q_err.w = -q_err.w; }
         Vec3 v{q_err.x, q_err.y, q_err.z};
         float vl = v.length();
         if (vl > 1e-5f) {
             float angle = 2.0f * std::atan2(vl, q_err.w);
             Vec3 rot_b = (v / vl) * angle;
-            // Scale compliance inversely by active_strength^2 so 0 -> limp, 1 -> crisp active posture!
+            apply_angular_correction(a, &b, -rot_b, j.passive_relaxation_compliance, inv_h2, relax);
+        }
+    }
+
+    // 3. Active Ragdoll compliant angular motor drive toward animated pose
+    if (config_.active_strength > 1e-4f) {
+        Quat desired_b = (a.rot * j.target_rel_rot).normalized();
+        Quat q_err = desired_b * b.rot.conjugate();
+        if (q_err.w < 0.0f) { q_err.x = -q_err.x; q_err.y = -q_err.y; q_err.z = -q_err.z; q_err.w = -q_err.w; }
+        Vec3 v{q_err.x, q_err.y, q_err.z};
+        float vl = v.length();
+        if (vl > 1e-5f) {
+            float angle = 2.0f * std::atan2(vl, q_err.w);
+            Vec3 rot_b = (v / vl) * angle;
             float s2 = config_.active_strength * config_.active_strength;
             float eff_comp = j.motor_compliance / std::max(s2, 1e-4f);
-            // Apply opposite to a, positive to b
-            apply_angular_correction(a, &b, -rot_b, eff_comp, inv_h2);
+            apply_angular_correction(a, &b, -rot_b, eff_comp, inv_h2, relax);
         }
+    }
+
+    // 4. Asymmetric 3-DOF Swing-Twist Two-Stage Limits (Soft Tissue Cushion + Hard Bone Stop)
+    {
+        Quat qa_frame = (a.rot * j.local_frame_a).normalized();
+        Quat qb_frame = (b.rot * j.local_frame_b).normalized();
+        Vec3 angles = decompose_swing_twist_angles(qa_frame, qb_frame);
+        Vec3 axis_x = qa_frame.rotate({1, 0, 0});
+        Vec3 axis_z = qa_frame.rotate({0, 0, 1});
+
+        solve_axis_soft_hard_limit(
+            a, b, axis_x, angles.x,
+            j.swing_x_min_rad, j.swing_x_max_rad,
+            j.soft_limit_ratio, j.soft_limit_compliance, j.hard_limit_compliance,
+            inv_h2, relax
+        );
+        solve_axis_soft_hard_limit(
+            a, b, axis_z, angles.z,
+            j.swing_z_min_rad, j.swing_z_max_rad,
+            j.soft_limit_ratio, j.soft_limit_compliance, j.hard_limit_compliance,
+            inv_h2, relax
+        );
+    }
+
+    // Re-evaluate twist after swing projection so twist stays exact
+    {
+        Quat qa_frame = (a.rot * j.local_frame_a).normalized();
+        Quat qb_frame = (b.rot * j.local_frame_b).normalized();
+        Vec3 angles = decompose_swing_twist_angles(qa_frame, qb_frame);
+        Vec3 axis_y = qb_frame.rotate({0, 1, 0});
+
+        solve_axis_soft_hard_limit(
+            a, b, axis_y, angles.y,
+            j.twist_min_rad, j.twist_max_rad,
+            j.soft_limit_ratio, j.soft_limit_compliance, j.hard_limit_compliance,
+            inv_h2, relax
+        );
+    }
+}
+
+void XPBDRigidRagdollSolver::solve_joint_damping(const RagdollJoint& j, float h) {
+    if (j.joint_damping <= 1e-5f || j.body_a >= bodies_.size() || j.body_b >= bodies_.size()) return;
+    RagdollBody& a = bodies_[j.body_a];
+    RagdollBody& b = bodies_[j.body_b];
+    if (a.inv_mass <= 0.0f && b.inv_mass <= 0.0f) return;
+
+    // Viscous relative angular velocity damping: dissipates joint buzzing while keeping 1G free-fall crisp!
+    Vec3 w_rel = b.ang_vel - a.ang_vel;
+    float wl = w_rel.length();
+    if (wl < 1e-6f) return;
+    Vec3 n = w_rel / wl;
+
+    float wa = angular_gen_inv_mass(a, n);
+    float wb = angular_gen_inv_mass(b, n);
+    float w_sum = wa + wb;
+    if (w_sum < 1e-10f) return;
+
+    float frac = clampf(j.joint_damping * h, 0.0f, 0.85f);
+    Vec3 imp = n * ((wl * frac) / w_sum);
+
+    if (a.inv_mass > 0.0f) {
+        Vec3 loc = a.rot.inv_rotate(imp);
+        a.ang_vel += a.rot.rotate(mul_elem(loc, a.inv_inertia_local));
+    }
+    if (b.inv_mass > 0.0f) {
+        Vec3 loc = b.rot.inv_rotate(-imp);
+        b.ang_vel += b.rot.rotate(mul_elem(loc, b.inv_inertia_local));
     }
 }
 
@@ -334,7 +456,6 @@ void XPBDRigidRagdollSolver::solve_world_collisions(
 ) {
     if (body.inv_mass <= 0.0f || interp_colliders_.empty()) return;
 
-    // Test both capsule endpoints + center against all scene colliders
     const float offsets[3] = {-body.half_height, 0.0f, body.half_height};
 
     for (const auto& col : interp_colliders_) {
@@ -400,9 +521,8 @@ void XPBDRigidRagdollSolver::solve_world_collisions(
 
             if (pen > 1e-6f) {
                 Vec3 contact_r = r_w - normal * body.radius;
-                apply_positional_correction(body, contact_r, nullptr, {0, 0, 0}, normal * pen, 0.0f, inv_h2);
+                apply_positional_correction(body, contact_r, nullptr, {0, 0, 0}, normal * pen, 0.0f, inv_h2, 1.0f);
 
-                // Position-based Coulomb contact friction at contact point
                 float frict = std::max(config_.contact_friction, col.friction);
                 if (frict > 0.0f) {
                     Vec3 p_now = body.pos + body.rot.rotate(r_loc) - normal * body.radius;
@@ -413,7 +533,7 @@ void XPBDRigidRagdollSolver::solve_world_collisions(
                     if (tl > 1e-7f) {
                         float max_t = frict * pen;
                         Vec3 f_corr = (tl <= max_t) ? (-tang) : (-tang * (max_t / tl));
-                        apply_positional_correction(body, contact_r, nullptr, {0, 0, 0}, f_corr, 0.0f, inv_h2);
+                        apply_positional_correction(body, contact_r, nullptr, {0, 0, 0}, f_corr, 0.0f, inv_h2, 1.0f);
                     }
                 }
             }
@@ -425,7 +545,6 @@ void XPBDRigidRagdollSolver::solve_self_collisions(float inv_h2) {
     const uint32_t n = static_cast<uint32_t>(bodies_.size());
     for (uint32_t i = 0; i < n; ++i) {
         for (uint32_t j = i + 1; j < n; ++j) {
-            // Skip direct parent-child pairs joined at a socket
             if (bodies_[i].parent_body == static_cast<int32_t>(j) ||
                 bodies_[j].parent_body == static_cast<int32_t>(i)) {
                 continue;
@@ -446,7 +565,7 @@ void XPBDRigidRagdollSolver::solve_self_collisions(float inv_h2) {
                 float dist = std::sqrt(dist_sq);
                 Vec3 nrm = diff / dist;
                 float pen = min_d - dist;
-                apply_positional_correction(a, c1 - a.pos, &b, c2 - b.pos, nrm * pen, 0.0f, inv_h2);
+                apply_positional_correction(a, c1 - a.pos, &b, c2 - b.pos, nrm * pen, 0.0f, inv_h2, 0.85f);
             }
         }
     }
@@ -489,26 +608,24 @@ void XPBDRigidRagdollSolver::step(float dt) {
             b.rot = Quat{b.rot.x + dq.x, b.rot.y + dq.y, b.rot.z + dq.z, b.rot.w + dq.w}.normalized();
         }
 
-        // 2. Solve world pins, root active-ragdoll drive, joints, and collisions
+        // 2. Solve pins, joints (Neutral Posture + Active Motors + Soft/Hard Limits), and collisions
         for (uint32_t it = 0; it < iters; ++it) {
             for (auto& b : bodies_) {
                 if (b.has_world_pin) {
                     Vec3 r_w = b.rot.rotate(b.world_pin_local);
                     Vec3 p_w = b.pos + r_w;
-                    apply_positional_correction(b, r_w, nullptr, {0, 0, 0}, b.world_pin_target - p_w, b.world_pin_compliance, inv_h2);
+                    apply_positional_correction(b, r_w, nullptr, {0, 0, 0}, b.world_pin_target - p_w, b.world_pin_compliance, inv_h2, 1.0f);
                 }
-                // Optional root stabilization for standing active ragdoll
                 if (b.parent_body < 0 && b.has_target_pose && config_.active_strength > 0.25f) {
                     float s2 = config_.active_strength * config_.active_strength;
                     float rc = config_.root_drive_compliance / std::max(s2, 1e-4f);
-                    // Gentle upright orientation stabilization on root pelvis
                     Quat q_err = b.target_rot * b.rot.conjugate();
                     if (q_err.w < 0.0f) { q_err.x = -q_err.x; q_err.y = -q_err.y; q_err.z = -q_err.z; q_err.w = -q_err.w; }
                     Vec3 v{q_err.x, q_err.y, q_err.z};
                     float vl = v.length();
                     if (vl > 1e-5f) {
                         float angle = 2.0f * std::atan2(vl, q_err.w);
-                        apply_angular_correction(b, nullptr, (v / vl) * angle, rc, inv_h2);
+                        apply_angular_correction(b, nullptr, (v / vl) * angle, rc, inv_h2, config_.relaxation);
                     }
                 }
             }
@@ -543,6 +660,8 @@ void XPBDRigidRagdollSolver::step(float dt) {
             float vl = b.vel.length();
             if (vl > config_.max_linear_velocity) {
                 b.vel *= (config_.max_linear_velocity / vl);
+            } else if (vl < config_.sleep_linear_threshold) {
+                b.vel *= 0.85f;
             }
 
             Quat dq = b.rot * b.prev_rot.conjugate();
@@ -551,7 +670,14 @@ void XPBDRigidRagdollSolver::step(float dt) {
             float al = b.ang_vel.length();
             if (al > config_.max_angular_velocity) {
                 b.ang_vel *= (config_.max_angular_velocity / al);
+            } else if (al < config_.sleep_angular_threshold) {
+                b.ang_vel *= 0.80f;
             }
+        }
+
+        // 4. Joint-relative synovial viscous angular damping (dissipates internal joint oscillation cleanly!)
+        for (const auto& j : joints_) {
+            solve_joint_damping(j, h);
         }
     }
 

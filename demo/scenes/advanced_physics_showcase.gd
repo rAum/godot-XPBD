@@ -132,6 +132,8 @@ func _unhandled_input(event: InputEvent) -> void:
 				_puncture_ball()
 			KEY_B:
 				_blast_all()
+			KEY_G:
+				ragdoll.zero_gravity = not ragdoll.zero_gravity
 			KEY_L:
 				ragdoll.active_strength = 0.0 if ragdoll.active_strength > 0.1 else 0.55
 			KEY_H:
@@ -186,8 +188,9 @@ func _process(delta: float) -> void:
 			int(js.get("nodes", 0)), float(js.get("total_ms", 0.0)),
 			float(ps.get("current_volume", 0.0)), float(ps.get("effective_pressure", 0.0)), float(ps.get("total_ms", 0.0))
 		]
-		+ "Neo-Hookean Cage Torus: %d tets (%.2f ms)  |  Active Ragdoll: %d bodies, str=%.2f (%.2f ms)" % [
+		+ "Neo-Hookean Cage Torus: %d tets (%.2f ms)  |  Ragdoll: %s, str=%.2f (%.2f ms)" % [
 			int(ns.get("neohookean_tets", 0)), float(ns.get("total_ms", 0.0)),
-			int(rs.get("bodies", 0)), float(rs.get("active_strength", 0.0)), float(rs.get("total_ms", 0.0))
+			"0G Neutral" if bool(rs.get("zero_gravity", false)) else "1G Anatomical",
+			float(rs.get("active_strength", 0.0)), float(rs.get("total_ms", 0.0))
 		]
 	)
