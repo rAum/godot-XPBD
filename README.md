@@ -9,9 +9,11 @@ Engineered from day one for **Steam Deck minspec** (AMD Zen 2 4C/8T + RDNA 2 8 C
   <img src="docs/media/banner_slash_and_chain.gif" alt="Surgical cloth tearing, 96x96 GPU cloth, interlocking steel chain, and destructible crate" width="48%" />
   <br>
   <img src="docs/media/gpu_pbf_fluid.gif" alt="4,096-particle zero-readback GPU Compute PBF fluid dam-break and OBB crate splash" width="48%" />
-  <img src="docs/media/jiggle_softbody_ragdoll.gif" alt="Jiggle bones, pressure inflatable soft body, Neo-Hookean cage-embedded torus, and XPBD-RB active ragdoll" width="48%" />
+  <img src="docs/media/jiggle_softbody_ragdoll.gif" alt="Jiggle bones, pressure inflatable soft body, Neo-Hookean cage-embedded torus, and NASA 0G ragdoll" width="48%" />
   <br>
-  <sub><b>Top-Left:</b> Rigged <code>Skeleton3D</code> normal-mapped cape + auto-synced capsule &nbsp;·&nbsp; <b>Top-Right:</b> Surgical cloth tearing + 96×96 GPU cloth + interlocking steel chain + destructible crate<br><b>Bottom-Left:</b> 4,096-particle zero-readback GPU PBF fluid + rotating OBB splash &nbsp;·&nbsp; <b>Bottom-Right:</b> <code>XPBDSkeletonJiggle3D</code> bones + puncturable pressure inflatable + Neo-Hookean cage torus + <code>XPBDRagdoll3D</code> active ragdoll. Captured live in Godot 4.7.2.</sub>
+  <img src="docs/media/ragdoll_hit_reaction.gif" alt="Biomechanical human active ragdoll taking impact hits, staggering, and collapsing with soft/hard anatomical limits" width="60%" />
+  <br>
+  <sub><b>Top:</b> Rigged <code>Skeleton3D</code> normal-mapped cape + auto-synced capsule &nbsp;·&nbsp; Surgical cloth tearing + 96×96 GPU cloth + interlocking steel chain + destructible crate<br><b>Middle:</b> 4,096-particle zero-readback GPU PBF fluid + OBB splash &nbsp;·&nbsp; <code>XPBDSkeletonJiggle3D</code> S-curve bones + puncturable pressure inflatable + Neo-Hookean cage torus + 0G NASA ragdoll<br><b>Bottom:</b> Biomechanical active human ragdoll (<code>XPBDRagdoll3D</code>) taking projectile impacts — stagger &amp; balance recovery followed by anatomical knockout collapse with zero hyperextension. Captured live in Godot 4.7.2.</sub>
 </p>
 
 ---

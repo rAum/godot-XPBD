@@ -105,7 +105,16 @@ struct RagdollConfig {
     uint32_t iterations = 3;
     float relaxation = 0.85f;          // XPBD over-relaxation / smoothing factor (0.5..1.0)
     float active_strength = 0.0f;      // 0 = pure passive/limp ragdoll, 0.2..1.0 = active ragdoll
-    float root_drive_compliance = 0.01f;
+    float root_drive_compliance = 0.008f;
+    // Standing balance controller: keeps active ragdoll upright on feet until knocked off-balance!
+    bool enable_standing_balance = false;
+    float balance_height = 0.98f;          // Target standing pelvis Y height
+    float balance_pos_compliance = 0.002f; // Vertical leg-support spring compliance
+    float balance_fall_tilt_rad = 0.95f;   // Auto-release standing support if torso tilts past ~54 deg
+    // Automatic Euphoria-style hit reaction when struck by fast RigidBody3D projectiles
+    float impact_stagger_speed = 3.0f;     // Collider speed (m/s) that triggers stagger dip
+    float impact_knockout_speed = 11.0f;   // Collider speed (m/s) that triggers full knockout collapse
+    float stagger_recovery_rate = 1.4f;    // Recovery speed (1/s) back to active_strength after stagger
     bool enable_self_collision = true;
     float max_linear_velocity = 25.0f;
     float max_angular_velocity = 30.0f;
@@ -136,7 +145,11 @@ public:
     void set_body_world_pin(uint32_t body_idx, bool enabled, const Vec3& local_anchor, const Vec3& world_target, float compliance = 0.0f);
 
     void apply_impulse(uint32_t body_idx, const Vec3& world_impulse, const Vec3& world_point);
+    void apply_hit_reaction(uint32_t body_idx, const Vec3& world_impulse, const Vec3& world_point, float stagger_amount = 0.65f, bool knockout = false);
     void apply_radial_blast(const Vec3& center, float radius, float strength);
+    void reset_knockout() { knocked_out_ = false; stagger_level_ = 0.0f; }
+    bool is_knocked_out() const { return knocked_out_; }
+    float effective_active_strength() const;
     void teleport_offset(const Vec3& delta);
 
     void step(float dt);
@@ -179,6 +192,8 @@ private:
     std::vector<Collider> colliders_;
     std::vector<Collider> interp_colliders_;
     RagdollConfig config_;
+    float stagger_level_ = 0.0f; // 0 = full active_strength, 1 = fully staggered
+    bool knocked_out_ = false;
     double last_step_ms_ = 0.0;
 };
 

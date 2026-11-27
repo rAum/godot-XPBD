@@ -40,7 +40,10 @@ public:
     void rebuild_ragdoll();
     void reset_pose();
     void apply_impulse_at_bone(const godot::String& bone_name, const godot::Vector3& world_impulse);
+    void apply_hit_reaction(const godot::String& bone_name, const godot::Vector3& world_impulse, float stagger_amount = 0.65f, bool knockout = false);
     void apply_blast(const godot::Vector3& world_center, float radius, float strength);
+    void recover_balance() { solver_.reset_knockout(); }
+    bool is_knocked_out() const { return solver_.is_knocked_out(); }
     void pin_bone_to_world(const godot::String& bone_name, const godot::Vector3& world_target, float compliance = 0.0f);
     void unpin_bone(const godot::String& bone_name);
     void configure_joint_limits(
@@ -64,6 +67,12 @@ public:
 
     void set_active_strength(float s) { active_strength_ = std::clamp(s, 0.0f, 1.0f); }
     float get_active_strength() const { return active_strength_; }
+
+    void set_enable_standing_balance(bool e) { enable_standing_balance_ = e; }
+    bool is_standing_balance_enabled() const { return enable_standing_balance_; }
+
+    void set_balance_height(float h) { balance_height_ = std::clamp(h, 0.1f, 3.0f); }
+    float get_balance_height() const { return balance_height_; }
 
     void set_passive_relaxation_enabled(bool e) { passive_relaxation_enabled_ = e; }
     bool is_passive_relaxation_enabled() const { return passive_relaxation_enabled_; }
@@ -136,6 +145,8 @@ private:
     float total_body_mass_ = 75.0f;
     bool zero_gravity_ = false;
     float active_strength_ = 0.0f;
+    bool enable_standing_balance_ = false;
+    float balance_height_ = 0.98f;
     bool passive_relaxation_enabled_ = true;
     float passive_relaxation_compliance_ = 0.05f;
     float soft_limit_ratio_ = 0.80f;

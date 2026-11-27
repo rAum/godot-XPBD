@@ -128,6 +128,8 @@ void XPBDRigidRagdollSolver::clear() {
     joints_.clear();
     colliders_.clear();
     interp_colliders_.clear();
+    stagger_level_ = 0.0f;
+    knocked_out_ = false;
     last_step_ms_ = 0.0;
 }
 
@@ -217,6 +219,31 @@ void XPBDRigidRagdollSolver::apply_impulse(uint32_t body_idx, const Vec3& world_
     Vec3 torque = r.cross(world_impulse);
     Vec3 loc_t = b.rot.inv_rotate(torque);
     b.ang_vel += b.rot.rotate(mul_elem(loc_t, b.inv_inertia_local));
+}
+
+void XPBDRigidRagdollSolver::apply_hit_reaction(
+    uint32_t body_idx, const Vec3& world_impulse, const Vec3& world_point,
+    float stagger_amount, bool knockout
+) {
+    apply_impulse(body_idx, world_impulse, world_point);
+    // Distribute a subtle secondary shockwave (25%) to parent/connected torso so hits feel weighty
+    if (body_idx < bodies_.size()) {
+        int32_t p = bodies_[body_idx].parent_body;
+        if (p >= 0 && static_cast<size_t>(p) < bodies_.size()) {
+            apply_impulse(static_cast<uint32_t>(p), world_impulse * 0.25f, world_point);
+        }
+    }
+    if (knockout) {
+        knocked_out_ = true;
+        stagger_level_ = 1.0f;
+    } else {
+        stagger_level_ = std::max(stagger_level_, clampf(stagger_amount, 0.0f, 0.95f));
+    }
+}
+
+float XPBDRigidRagdollSolver::effective_active_strength() const {
+    if (knocked_out_) return 0.0f;
+    return config_.active_strength * std::max(0.0f, 1.0f - stagger_level_);
 }
 
 void XPBDRigidRagdollSolver::apply_radial_blast(const Vec3& center, float radius, float strength) {
@@ -367,8 +394,9 @@ void XPBDRigidRagdollSolver::solve_joint(RagdollJoint& j, float inv_h2) {
         }
     }
 
-    // 3. Active Ragdoll compliant angular motor drive toward animated pose
-    if (config_.active_strength > 1e-4f) {
+    // 3. Active Ragdoll compliant angular motor drive toward animated pose (modulated by Euphoria stagger/knockout!)
+    const float eff_active = effective_active_strength();
+    if (eff_active > 1e-4f) {
         Quat desired_b = (a.rot * j.target_rel_rot).normalized();
         Quat q_err = desired_b * b.rot.conjugate();
         if (q_err.w < 0.0f) { q_err.x = -q_err.x; q_err.y = -q_err.y; q_err.z = -q_err.z; q_err.w = -q_err.w; }
@@ -377,7 +405,7 @@ void XPBDRigidRagdollSolver::solve_joint(RagdollJoint& j, float inv_h2) {
         if (vl > 1e-5f) {
             float angle = 2.0f * std::atan2(vl, q_err.w);
             Vec3 rot_b = (v / vl) * angle;
-            float s2 = config_.active_strength * config_.active_strength;
+            float s2 = eff_active * eff_active;
             float eff_comp = j.motor_compliance / std::max(s2, 1e-4f);
             apply_angular_correction(a, &b, -rot_b, eff_comp, inv_h2, relax);
         }
@@ -523,6 +551,22 @@ void XPBDRigidRagdollSolver::solve_world_collisions(
                 Vec3 contact_r = r_w - normal * body.radius;
                 apply_positional_correction(body, contact_r, nullptr, {0, 0, 0}, normal * pen, 0.0f, inv_h2, 1.0f);
 
+                // Automatic Euphoria-style stagger/knockout when struck by fast-moving projectile colliders!
+                float col_spd = col.velocity.length();
+                if (col_spd > config_.impact_stagger_speed) {
+                    if (col_spd >= config_.impact_knockout_speed) {
+                        knocked_out_ = true;
+                        stagger_level_ = 1.0f;
+                    } else {
+                        float t_stag = clampf(
+                            (col_spd - config_.impact_stagger_speed) /
+                            std::max(1.0f, config_.impact_knockout_speed - config_.impact_stagger_speed),
+                            0.25f, 0.85f
+                        );
+                        stagger_level_ = std::max(stagger_level_, t_stag);
+                    }
+                }
+
                 float frict = std::max(config_.contact_friction, col.friction);
                 if (frict > 0.0f) {
                     Vec3 p_now = body.pos + body.rot.rotate(r_loc) - normal * body.radius;
@@ -576,6 +620,9 @@ void XPBDRigidRagdollSolver::step(float dt) {
     if (bodies_.empty() || !std::isfinite(dt) || dt <= 1e-6f) return;
 
     dt = clampf(dt, 1e-5f, 1.0f / 20.0f);
+    if (!knocked_out_ && stagger_level_ > 0.0f) {
+        stagger_level_ = std::max(0.0f, stagger_level_ - config_.stagger_recovery_rate * dt);
+    }
     const uint32_t substeps = std::max(1u, config_.substeps);
     const uint32_t iters = std::max(1u, config_.iterations);
     const float h = dt / static_cast<float>(substeps);
@@ -616,16 +663,34 @@ void XPBDRigidRagdollSolver::step(float dt) {
                     Vec3 p_w = b.pos + r_w;
                     apply_positional_correction(b, r_w, nullptr, {0, 0, 0}, b.world_pin_target - p_w, b.world_pin_compliance, inv_h2, 1.0f);
                 }
-                if (b.parent_body < 0 && b.has_target_pose && config_.active_strength > 0.25f) {
-                    float s2 = config_.active_strength * config_.active_strength;
-                    float rc = config_.root_drive_compliance / std::max(s2, 1e-4f);
-                    Quat q_err = b.target_rot * b.rot.conjugate();
-                    if (q_err.w < 0.0f) { q_err.x = -q_err.x; q_err.y = -q_err.y; q_err.z = -q_err.z; q_err.w = -q_err.w; }
-                    Vec3 v{q_err.x, q_err.y, q_err.z};
-                    float vl = v.length();
-                    if (vl > 1e-5f) {
-                        float angle = 2.0f * std::atan2(vl, q_err.w);
-                        apply_angular_correction(b, nullptr, (v / vl) * angle, rc, inv_h2, config_.relaxation);
+                const float eff_active = effective_active_strength();
+                if (b.parent_body < 0 && b.has_target_pose && eff_active > 0.15f) {
+                    // Check if torso tilted past fall threshold -> natural fall transition!
+                    Vec3 cur_up = b.rot.rotate({0, 1, 0});
+                    float tilt = std::acos(clampf(cur_up.y, -1.0f, 1.0f));
+                    if (config_.enable_standing_balance && tilt > config_.balance_fall_tilt_rad) {
+                        knocked_out_ = true;
+                        stagger_level_ = 1.0f;
+                    } else {
+                        float s2 = eff_active * eff_active;
+                        float rc = config_.root_drive_compliance / std::max(s2, 1e-4f);
+                        // Compliant upright orientation support on root pelvis
+                        Quat q_err = b.target_rot * b.rot.conjugate();
+                        if (q_err.w < 0.0f) { q_err.x = -q_err.x; q_err.y = -q_err.y; q_err.z = -q_err.z; q_err.w = -q_err.w; }
+                        Vec3 v{q_err.x, q_err.y, q_err.z};
+                        float vl = v.length();
+                        if (vl > 1e-5f) {
+                            float angle = 2.0f * std::atan2(vl, q_err.w);
+                            apply_angular_correction(b, nullptr, (v / vl) * angle, rc, inv_h2, config_.relaxation);
+                        }
+                        // Compliant vertical leg-support height spring (allows realistic horizontal stagger & knee dip!)
+                        if (config_.enable_standing_balance) {
+                            float dy = config_.balance_height - b.pos.y;
+                            if (std::abs(dy) > 1e-4f) {
+                                float pc = config_.balance_pos_compliance / std::max(s2, 1e-4f);
+                                apply_positional_correction(b, {0, 0, 0}, nullptr, {0, 0, 0}, {0.0f, dy, 0.0f}, pc, inv_h2, config_.relaxation);
+                            }
+                        }
                     }
                 }
             }

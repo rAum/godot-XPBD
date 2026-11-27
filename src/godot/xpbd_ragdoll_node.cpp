@@ -373,6 +373,7 @@ void XPBDRagdoll3D::reset_pose() {
         body.prev_rot = body.rot;
         body.ang_vel = {0, 0, 0};
     }
+    solver_.reset_knockout();
     update_capsule_visuals();
 }
 
@@ -424,6 +425,15 @@ void XPBDRagdoll3D::apply_impulse_at_bone(const String& bone_name, const Vector3
     if (idx < 0) return;
     const auto& b = solver_.bodies()[idx];
     solver_.apply_impulse(static_cast<uint32_t>(idx), to_vec3(world_impulse), b.pos);
+}
+
+void XPBDRagdoll3D::apply_hit_reaction(
+    const String& bone_name, const Vector3& world_impulse, float stagger_amount, bool knockout
+) {
+    int32_t idx = find_body_for_bone_name(bone_name);
+    if (idx < 0) return;
+    const auto& b = solver_.bodies()[idx];
+    solver_.apply_hit_reaction(static_cast<uint32_t>(idx), to_vec3(world_impulse), b.pos, stagger_amount, knockout);
 }
 
 void XPBDRagdoll3D::apply_blast(const Vector3& world_center, float radius, float strength) {
@@ -495,6 +505,8 @@ void XPBDRagdoll3D::_process_modification_with_delta(double p_delta) {
         solver_.set_colliders(world->colliders());
     }
     solver_.config().active_strength = active_strength_;
+    solver_.config().enable_standing_balance = enable_standing_balance_;
+    solver_.config().balance_height = balance_height_;
     solver_.config().relaxation = relaxation_;
     solver_.config().enable_self_collision = enable_self_collision_;
 
@@ -603,6 +615,8 @@ Dictionary XPBDRagdoll3D::get_stats() const {
     d["anatomical_preset"] = use_anatomical_preset_;
     d["zero_gravity"] = zero_gravity_;
     d["active_strength"] = active_strength_;
+    d["effective_active"] = solver_.effective_active_strength();
+    d["knocked_out"] = solver_.is_knocked_out();
     d["total_ms"] = solver_.last_step_ms();
     return d;
 }
@@ -611,7 +625,10 @@ void XPBDRagdoll3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("rebuild_ragdoll"), &XPBDRagdoll3D::rebuild_ragdoll);
     ClassDB::bind_method(D_METHOD("reset_pose"), &XPBDRagdoll3D::reset_pose);
     ClassDB::bind_method(D_METHOD("apply_impulse_at_bone", "bone_name", "world_impulse"), &XPBDRagdoll3D::apply_impulse_at_bone);
+    ClassDB::bind_method(D_METHOD("apply_hit_reaction", "bone_name", "world_impulse", "stagger_amount", "knockout"), &XPBDRagdoll3D::apply_hit_reaction, DEFVAL(0.65f), DEFVAL(false));
     ClassDB::bind_method(D_METHOD("apply_blast", "world_center", "radius", "strength"), &XPBDRagdoll3D::apply_blast);
+    ClassDB::bind_method(D_METHOD("recover_balance"), &XPBDRagdoll3D::recover_balance);
+    ClassDB::bind_method(D_METHOD("is_knocked_out"), &XPBDRagdoll3D::is_knocked_out);
     ClassDB::bind_method(D_METHOD("pin_bone_to_world", "bone_name", "world_target", "compliance"), &XPBDRagdoll3D::pin_bone_to_world, DEFVAL(0.0f));
     ClassDB::bind_method(D_METHOD("unpin_bone", "bone_name"), &XPBDRagdoll3D::unpin_bone);
     ClassDB::bind_method(
@@ -637,6 +654,14 @@ void XPBDRagdoll3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_active_strength", "val"), &XPBDRagdoll3D::set_active_strength);
     ClassDB::bind_method(D_METHOD("get_active_strength"), &XPBDRagdoll3D::get_active_strength);
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "active_strength", PROPERTY_HINT_RANGE, "0.0,1.0,0.02"), "set_active_strength", "get_active_strength");
+
+    ClassDB::bind_method(D_METHOD("set_enable_standing_balance", "val"), &XPBDRagdoll3D::set_enable_standing_balance);
+    ClassDB::bind_method(D_METHOD("is_standing_balance_enabled"), &XPBDRagdoll3D::is_standing_balance_enabled);
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "enable_standing_balance"), "set_enable_standing_balance", "is_standing_balance_enabled");
+
+    ClassDB::bind_method(D_METHOD("set_balance_height", "val"), &XPBDRagdoll3D::set_balance_height);
+    ClassDB::bind_method(D_METHOD("get_balance_height"), &XPBDRagdoll3D::get_balance_height);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "balance_height", PROPERTY_HINT_RANGE, "0.1,3.0,0.02"), "set_balance_height", "get_balance_height");
 
     ClassDB::bind_method(D_METHOD("set_passive_relaxation_enabled", "val"), &XPBDRagdoll3D::set_passive_relaxation_enabled);
     ClassDB::bind_method(D_METHOD("is_passive_relaxation_enabled"), &XPBDRagdoll3D::is_passive_relaxation_enabled);

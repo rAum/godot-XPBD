@@ -1,0 +1,94 @@
+[gd_scene load_steps=7 format=3]
+
+[ext_resource type="Script" path="res://scenes/ragdoll_hit_reaction.gd" id="1_script"]
+
+[sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_1"]
+sky_top_color = Color(0.14, 0.28, 0.50, 1)
+sky_horizon_color = Color(0.60, 0.69, 0.80, 1)
+ground_bottom_color = Color(0.14, 0.16, 0.18, 1)
+ground_horizon_color = Color(0.32, 0.35, 0.38, 1)
+
+[sub_resource type="Sky" id="Sky_1"]
+sky_material = SubResource("ProceduralSkyMaterial_1")
+
+[sub_resource type="Environment" id="Environment_1"]
+background_mode = 2
+sky = SubResource("Sky_1")
+tonemap_mode = 2
+ssao_enabled = false
+
+[sub_resource type="PlaneMesh" id="PlaneMesh_floor"]
+size = Vector2(28, 28)
+
+[sub_resource type="WorldBoundaryShape3D" id="WorldBoundaryShape3D_floor"]
+
+[node name="RagdollHitReactionShowcase" type="Node3D"]
+script = ExtResource("1_script")
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("Environment_1")
+
+[node name="DirectionalLight3D" type="DirectionalLight3D" parent="."]
+transform = Transform3D(0.866025, -0.353553, 0.353553, 0, 0.707107, 0.707107, -0.5, -0.612372, 0.612372, 6, 10, 6)
+shadow_enabled = true
+directional_shadow_mode = 1
+
+[node name="Camera3D" type="Camera3D" parent="."]
+transform = Transform3D(0.965926, -0.066987, 0.250000, 0, 0.965926, 0.258819, -0.258819, -0.250000, 0.933013, 1.15, 1.85, 3.65)
+fov = 48.0
+
+[node name="Floor" type="StaticBody3D" parent="." groups=["xpbd_collider"]]
+
+[node name="FloorMesh" type="MeshInstance3D" parent="Floor"]
+mesh = SubResource("PlaneMesh_floor")
+
+[node name="FloorCollider" type="CollisionShape3D" parent="Floor"]
+shape = SubResource("WorldBoundaryShape3D_floor")
+
+[node name="XPBDWorld3D" type="XPBDWorld3D" parent="."]
+performance_profile = 0
+gravity = Vector3(0, -9.81, 0)
+auto_sync_group = &"xpbd_collider"
+
+[node name="HumanSkeleton" type="Skeleton3D" parent="XPBDWorld3D"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.02, 0)
+
+[node name="XPBDRagdoll3D" type="XPBDRagdoll3D" parent="XPBDWorld3D/HumanSkeleton"]
+use_anatomical_humanoid_preset = true
+total_body_mass = 75.0
+zero_gravity = false
+active_strength = 0.72
+enable_standing_balance = true
+balance_height = 0.96
+passive_relaxation_enabled = true
+passive_relaxation_compliance = 0.045
+soft_limit_ratio = 0.80
+soft_limit_compliance = 0.004
+hard_limit_compliance = 0.0
+joint_damping = 6.5
+relaxation = 0.85
+motor_compliance = 0.0025
+capsule_radius = 0.088
+tip_length = 0.24
+enable_self_collision = true
+render_capsules = false
+
+[node name="HUD" type="CanvasLayer" parent="."]
+
+[node name="Panel" type="PanelContainer" parent="HUD"]
+offset_left = 14.0
+offset_top = 14.0
+offset_right = 640.0
+offset_bottom = 170.0
+
+[node name="VBox" type="VBoxContainer" parent="HUD/Panel"]
+layout_mode = 2
+
+[node name="StatsLabel" type="Label" parent="HUD/Panel/VBox"]
+layout_mode = 2
+text = "XPBD Biomechanical Human Ragdoll — Ready Stance"
+
+[node name="HelpLabel" type="Label" parent="HUD/Panel/VBox"]
+layout_mode = 2
+text = "[1] Shoulder Stagger Shot   [2] Upper Chest Impact   [3] Heavy Knockout Ball
+[G] Toggle Zero-G Neutral Posture   [R] Reset Standing Human"
