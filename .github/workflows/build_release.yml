@@ -1,0 +1,182 @@
+name: Build & Package Godot 4.7+ XPBD Addon
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # Pinned godot-cpp master commit supporting Godot 4.7+ (extension_api-4-7.json)
+  GODOT_CPP_BRANCH: master
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Steam Deck (SteamOS 3 / Arch Linux x86_64) & Desktop Linux — built on Ubuntu 22.04 (glibc 2.35)
+          - name: linux-steamdeck-x86_64
+            os: ubuntu-22.04
+            debug_preset: linux-steamdeck-debug
+            release_preset: linux-steamdeck-release
+            test_dir: build/linux-steamdeck-release
+            artifact_pattern: "demo/addons/xpbd_physics/bin/*linux*.so"
+
+          # macOS Universal (Apple Silicon arm64 + Intel x86_64)
+          - name: macos-universal
+            os: macos-15
+            debug_preset: macos-universal-debug
+            release_preset: macos-universal-release
+            test_dir: build/macos-universal-debug
+            artifact_pattern: "demo/addons/xpbd_physics/bin/*macos*.dylib"
+
+          # Windows x86_64 (MSVC static CRT /MT)
+          - name: windows-x86_64
+            os: windows-2022
+            debug_preset: windows-x86_64-debug
+            release_preset: windows-x86_64-release
+            test_dir: build/windows-x86_64-debug
+            artifact_pattern: "demo/addons/xpbd_physics/bin/*windows*.dll"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Clone godot-cpp (Godot 4.7 API) if not vendored
+        shell: bash
+        run: |
+          if [ ! -f thirdparty/godot-cpp/CMakeLists.txt ]; then
+            git clone --depth 1 --branch "${GODOT_CPP_BRANCH}" https://github.com/godotengine/godot-cpp.git thirdparty/godot-cpp
+          fi
+
+      - name: Install Ninja (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build clang
+
+      - name: Install Ninja (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja
+
+      - name: Setup MSVC & Ninja (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Ninja (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install ninja -y
+
+      - name: Configure & Build Debug/Editor GDExtension
+        shell: bash
+        env:
+          CC: ${{ runner.os == 'Linux' && 'clang' || '' }}
+          CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
+        run: |
+          cmake --preset ${{ matrix.debug_preset }}
+          cmake --build --preset ${{ matrix.debug_preset }} -j
+
+      - name: Configure & Build Release GDExtension
+        shell: bash
+        env:
+          CC: ${{ runner.os == 'Linux' && 'clang' || '' }}
+          CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
+        run: |
+          cmake --preset ${{ matrix.release_preset }}
+          cmake --build --preset ${{ matrix.release_preset }} -j
+
+      - name: Run C++ Unit Tests, Stability Soak Tests & Steam Deck Benchmark
+        shell: bash
+        run: |
+          ctest --test-dir ${{ matrix.test_dir }} --output-on-failure
+          if [ -x "${{ matrix.test_dir }}/bench_steamdeck" ]; then
+            "./${{ matrix.test_dir }}/bench_steamdeck"
+          elif [ -f "${{ matrix.test_dir }}/bench_steamdeck.exe" ]; then
+            "./${{ matrix.test_dir }}/bench_steamdeck.exe"
+          fi
+
+      - name: Strip Release Binaries (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            strip --strip-unneeded demo/addons/xpbd_physics/bin/*template_release*.so
+          elif [ "${RUNNER_OS}" = "macOS" ]; then
+            strip -x demo/addons/xpbd_physics/bin/*template_release*.dylib
+          fi
+          ls -lh demo/addons/xpbd_physics/bin/
+
+      - name: Upload Platform Binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.name }}
+          path: ${{ matrix.artifact_pattern }}
+          if-no-files-found: error
+
+  package-addon:
+    name: Package Drop-In Godot 4.7+ Addon
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all platform binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: staging_bins
+          merge-multiple: true
+
+      - name: Assemble self-contained addons/xpbd_physics zip
+        run: |
+          mkdir -p dist/addons/xpbd_physics/bin
+          cp demo/addons/xpbd_physics/xpbd_physics.gdextension dist/addons/xpbd_physics/
+          cp demo/addons/xpbd_physics/plugin.cfg dist/addons/xpbd_physics/
+          cp demo/addons/xpbd_physics/plugin.gd dist/addons/xpbd_physics/
+          cp -r demo/addons/xpbd_physics/shaders dist/addons/xpbd_physics/
+          cp README.md dist/addons/xpbd_physics/
+          find staging_bins -type f \( -name "*.so" -o -name "*.dylib" -o -name "*.dll" \) -exec cp {} dist/addons/xpbd_physics/bin/ \;
+          echo "=== Packaged binaries ==="
+          ls -lh dist/addons/xpbd_physics/bin/
+
+          # Verify all 6 required libraries referenced by xpbd_physics.gdextension exist!
+          for f in \
+            libxpbd_physics.macos.template_debug.universal.dylib \
+            libxpbd_physics.macos.template_release.universal.dylib \
+            libxpbd_physics.linux.template_debug.x86_64.so \
+            libxpbd_physics.linux.template_release.x86_64.so \
+            libxpbd_physics.windows.template_debug.x86_64.dll \
+            libxpbd_physics.windows.template_release.x86_64.dll; do
+            test -f "dist/addons/xpbd_physics/bin/$f" || { echo "MISSING: $f"; exit 1; }
+          done
+
+          (cd dist && zip -r ../xpbd_physics-godot4.7-addon.zip addons)
+          ls -lh xpbd_physics-godot4.7-addon.zip
+
+      - name: Upload Drop-In Addon Zip Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xpbd_physics-godot4.7-addon
+          path: xpbd_physics-godot4.7-addon.zip
+
+      - name: Publish GitHub Release on Version Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: xpbd_physics-godot4.7-addon.zip
+          generate_release_notes: true

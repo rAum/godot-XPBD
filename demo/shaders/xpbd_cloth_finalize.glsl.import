@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://ctb4vct82aqh0"
+path="res://.godot/imported/xpbd_cloth_finalize.glsl-430f3d7c80e0ce100ded15e67f9653ce.res"
+
+[deps]
+
+source_file="res://shaders/xpbd_cloth_finalize.glsl"
+dest_files=["res://.godot/imported/xpbd_cloth_finalize.glsl-430f3d7c80e0ce100ded15e67f9653ce.res"]
+
+[params]
+

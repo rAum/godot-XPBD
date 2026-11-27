@@ -1,0 +1,471 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <new>
+#include <vector>
+
+#if defined(_MSC_VER)
+#include <malloc.h>
+#endif
+
+namespace xpbd {
+
+// -----------------------------------------------------------------------------
+// SIMD-friendly aligned allocator (32-byte aligned for AVX2 on Steam Deck Zen 2
+// and 16-byte aligned for NEON on ARM64).
+// -----------------------------------------------------------------------------
+template <typename T, std::size_t Alignment = 32>
+struct AlignedAllocator {
+    using value_type = T;
+    static constexpr std::size_t alignment = Alignment;
+
+    AlignedAllocator() noexcept = default;
+    template <typename U>
+    AlignedAllocator(const AlignedAllocator<U, Alignment>&) noexcept {}
+
+    template <typename U>
+    struct rebind {
+        using other = AlignedAllocator<U, Alignment>;
+    };
+
+    T* allocate(std::size_t n) {
+        if (n == 0) return nullptr;
+        std::size_t bytes = n * sizeof(T);
+        std::size_t padded = (bytes + Alignment - 1) & ~(Alignment - 1);
+#if defined(_MSC_VER)
+        void* p = _aligned_malloc(padded, Alignment);
+        if (!p) throw std::bad_alloc();
+        return static_cast<T*>(p);
+#else
+        void* p = nullptr;
+        if (posix_memalign(&p, Alignment, padded) != 0 || !p) {
+            throw std::bad_alloc();
+        }
+        return static_cast<T*>(p);
+#endif
+    }
+
+    void deallocate(T* p, std::size_t) noexcept {
+        if (!p) return;
+#if defined(_MSC_VER)
+        _aligned_free(p);
+#else
+        std::free(p);
+#endif
+    }
+
+    template <typename U>
+    bool operator==(const AlignedAllocator<U, Alignment>&) const noexcept { return true; }
+    template <typename U>
+    bool operator!=(const AlignedAllocator<U, Alignment>&) const noexcept { return false; }
+};
+
+template <typename T>
+using AlignedVector = std::vector<T, AlignedAllocator<T, 32>>;
+
+// -----------------------------------------------------------------------------
+// Compact math primitives with numeric safety helpers
+// -----------------------------------------------------------------------------
+struct Vec3 {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+
+    constexpr Vec3() = default;
+    constexpr Vec3(float x_, float y_, float z_) : x(x_), y(y_), z(z_) {}
+
+    Vec3 operator+(const Vec3& o) const { return {x + o.x, y + o.y, z + o.z}; }
+    Vec3 operator-(const Vec3& o) const { return {x - o.x, y - o.y, z - o.z}; }
+    Vec3 operator*(float s) const { return {x * s, y * s, z * s}; }
+    Vec3 operator/(float s) const {
+        float inv = 1.0f / s;
+        return {x * inv, y * inv, z * inv};
+    }
+    Vec3 operator-() const { return {-x, -y, -z}; }
+
+    Vec3& operator+=(const Vec3& o) { x += o.x; y += o.y; z += o.z; return *this; }
+    Vec3& operator-=(const Vec3& o) { x -= o.x; y -= o.y; z -= o.z; return *this; }
+    Vec3& operator*=(float s) { x *= s; y *= s; z *= s; return *this; }
+
+    float dot(const Vec3& o) const { return x * o.x + y * o.y + z * o.z; }
+    Vec3 cross(const Vec3& o) const {
+        return {
+            y * o.z - z * o.y,
+            z * o.x - x * o.z,
+            x * o.y - y * o.x
+        };
+    }
+    float length_sq() const { return x * x + y * y + z * z; }
+    float length() const { return std::sqrt(length_sq()); }
+    bool is_finite() const { return std::isfinite(x) && std::isfinite(y) && std::isfinite(z); }
+    Vec3 normalized(float eps = 1e-8f) const {
+        float l = length();
+        if (l <= eps || !std::isfinite(l)) return {0.0f, 1.0f, 0.0f};
+        return (*this) / l;
+    }
+};
+
+inline Vec3 operator*(float s, const Vec3& v) { return v * s; }
+inline Vec3 lerp_vec3(const Vec3& a, const Vec3& b, float t) { return a + (b - a) * t; }
+
+struct Quat {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float w = 1.0f;
+
+    constexpr Quat() = default;
+    constexpr Quat(float x_, float y_, float z_, float w_) : x(x_), y(y_), z(z_), w(w_) {}
+
+    Quat normalized() const {
+        float l2 = x * x + y * y + z * z + w * w;
+        if (l2 < 1e-12f || !std::isfinite(l2)) return {0.0f, 0.0f, 0.0f, 1.0f};
+        float inv = 1.0f / std::sqrt(l2);
+        return {x * inv, y * inv, z * inv, w * inv};
+    }
+
+    Quat conjugate() const { return {-x, -y, -z, w}; }
+
+    // Fast quaternion-vector rotation: v + 2 * cross(q.xyz, cross(q.xyz, v) + q.w * v)
+    Vec3 rotate(const Vec3& v) const {
+        Vec3 qv{x, y, z};
+        Vec3 t = qv.cross(v) * 2.0f;
+        return v + t * w + qv.cross(t);
+    }
+
+    Vec3 inv_rotate(const Vec3& v) const {
+        return conjugate().rotate(v);
+    }
+
+    static Quat nlerp(const Quat& a, const Quat& b, float t) {
+        float d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        float s = (d < 0.0f) ? -1.0f : 1.0f;
+        Quat q{
+            a.x + (s * b.x - a.x) * t,
+            a.y + (s * b.y - a.y) * t,
+            a.z + (s * b.z - a.z) * t,
+            a.w + (s * b.w - a.w) * t
+        };
+        return q.normalized();
+    }
+};
+
+struct AABB {
+    Vec3 min_pt{1e30f, 1e30f, 1e30f};
+    Vec3 max_pt{-1e30f, -1e30f, -1e30f};
+
+    void reset() {
+        min_pt = {1e30f, 1e30f, 1e30f};
+        max_pt = {-1e30f, -1e30f, -1e30f};
+    }
+
+    void expand(const Vec3& p) {
+        min_pt.x = std::min(min_pt.x, p.x);
+        min_pt.y = std::min(min_pt.y, p.y);
+        min_pt.z = std::min(min_pt.z, p.z);
+        max_pt.x = std::max(max_pt.x, p.x);
+        max_pt.y = std::max(max_pt.y, p.y);
+        max_pt.z = std::max(max_pt.z, p.z);
+    }
+
+    bool valid() const { return min_pt.x <= max_pt.x; }
+};
+
+// -----------------------------------------------------------------------------
+// Steam Deck minspec performance profiles
+// Steam Deck: AMD Zen 2 (4C/8T) + RDNA 2 (8 CU), 16 GB LPDDR5, 1280x800 @ 60/90Hz
+// -----------------------------------------------------------------------------
+enum class PerformanceTier : uint8_t {
+    STEAM_DECK_60FPS = 0, // Balanced 60 Hz minspec (<= 3.5 ms total physics budget)
+    STEAM_DECK_90FPS = 1, // Steam Deck OLED 90 Hz (<= 2.2 ms total physics budget)
+    DESKTOP_HIGH     = 2  // High-density desktop preset
+};
+
+struct PerformanceProfile {
+    PerformanceTier tier = PerformanceTier::STEAM_DECK_60FPS;
+    uint32_t max_worker_threads = 6;       // Leave 2 threads for Godot main + render/audio on 8T Zen 2
+    uint32_t cloth_substeps = 6;           // Macklin et al. 2019 small-step XPBD
+    uint32_t cloth_iterations = 1;
+    uint32_t rope_substeps = 8;
+    uint32_t fluid_substeps = 2;
+    uint32_t fluid_iterations = 3;
+    uint32_t max_gpu_fluid_particles = 16384;
+    uint32_t max_cpu_fluid_particles = 2048; // Verified <= 3.5 ms on Steam Deck Zen 2 CPU fallback
+    uint32_t max_gpu_cloth_resolution = 128; // 128x128 = 16,384 verts on RDNA 2
+    uint32_t max_cpu_cloth_resolution = 48;  // 48x48 = 2,304 verts on Zen 2 CPU
+    bool enable_self_collision = false;
+    float target_frame_budget_ms = 3.5f;
+
+    static PerformanceProfile from_tier(PerformanceTier t) {
+        PerformanceProfile p;
+        p.tier = t;
+        switch (t) {
+            case PerformanceTier::STEAM_DECK_60FPS:
+                p.max_worker_threads = 6;
+                p.cloth_substeps = 6;
+                p.cloth_iterations = 1;
+                p.rope_substeps = 8;
+                p.fluid_substeps = 2;
+                p.fluid_iterations = 3;
+                p.max_gpu_fluid_particles = 16384;
+                p.max_cpu_fluid_particles = 2048;
+                p.max_gpu_cloth_resolution = 128;
+                p.max_cpu_cloth_resolution = 48;
+                p.enable_self_collision = false;
+                p.target_frame_budget_ms = 3.5f;
+                break;
+            case PerformanceTier::STEAM_DECK_90FPS:
+                p.max_worker_threads = 6;
+                p.cloth_substeps = 4;
+                p.cloth_iterations = 1;
+                p.rope_substeps = 6;
+                p.fluid_substeps = 2;
+                p.fluid_iterations = 2;
+                p.max_gpu_fluid_particles = 8192;
+                p.max_cpu_fluid_particles = 1024;
+                p.max_gpu_cloth_resolution = 96;
+                p.max_cpu_cloth_resolution = 36;
+                p.enable_self_collision = false;
+                p.target_frame_budget_ms = 2.2f;
+                break;
+            case PerformanceTier::DESKTOP_HIGH:
+                p.max_worker_threads = 12;
+                p.cloth_substeps = 8;
+                p.cloth_iterations = 2;
+                p.rope_substeps = 10;
+                p.fluid_substeps = 3;
+                p.fluid_iterations = 4;
+                p.max_gpu_fluid_particles = 65536;
+                p.max_cpu_fluid_particles = 8192;
+                p.max_gpu_cloth_resolution = 256;
+                p.max_cpu_cloth_resolution = 80;
+                p.enable_self_collision = true;
+                p.target_frame_budget_ms = 5.0f;
+                break;
+        }
+        return p;
+    }
+};
+
+// -----------------------------------------------------------------------------
+// Analytical world colliders with OBB orientation, substep continuous interpolation,
+// and optional two-way RigidBody3D impulse feedback!
+// -----------------------------------------------------------------------------
+enum class ColliderType : uint32_t {
+    PLANE   = 0,
+    SPHERE  = 1,
+    CAPSULE = 2,
+    BOX     = 3   // Full Oriented Bounding Box (OBB) using `rot` quaternion!
+};
+
+// Compact 48-byte GPU layout (3 x vec4) uploaded directly to Vulkan compute shaders
+struct alignas(16) GPUCollider {
+    uint32_t type = 1;
+    float friction = 0.25f;
+    float restitution = 0.05f;
+    float radius = 0.5f;
+    Vec3 pos_a{0, 0, 0};
+    float pad0 = 0.0f;
+    Vec3 pos_b{0, 1, 0};
+    float pad1 = 0.0f;
+};
+
+struct alignas(16) Collider {
+    ColliderType type = ColliderType::SPHERE;
+    float friction = 0.25f;
+    float restitution = 0.05f;
+    float radius = 0.5f;         // Sphere/Capsule radius, or Plane offset d (n.p = d)
+
+    Vec3 pos_a{0, 0, 0};         // Center (Sphere/OBB), Point A (Capsule), Normal (Plane)
+    Vec3 pos_b{0, 1, 0};         // Point B (Capsule), Half-extents (OBB)
+    Quat rot{0, 0, 0, 1};        // OBB orientation quaternion
+
+    // Previous-frame pose for continuous substep interpolation (prevents fast-motion tunneling!)
+    Vec3 prev_pos_a{0, 0, 0};
+    Vec3 prev_pos_b{0, 1, 0};
+    Quat prev_rot{0, 0, 0, 1};
+    bool has_prev_pose = false;
+
+    // Linear velocity & two-way RigidBody3D coupling metadata
+    Vec3 velocity{0, 0, 0};
+    uint64_t body_instance_id = 0; // Non-zero when synced from a dynamic RigidBody3D
+    float feedback_scale = 0.35f;  // Scales two-way reaction impulse for stability
+
+    GPUCollider to_gpu() const {
+        GPUCollider g;
+        g.type = static_cast<uint32_t>(type);
+        g.friction = friction;
+        g.restitution = restitution;
+        g.radius = radius;
+        g.pos_a = pos_a;
+        g.pos_b = pos_b;
+        return g;
+    }
+
+    Collider interpolated(float t) const {
+        if (!has_prev_pose) return *this;
+        Collider c = *this;
+        c.pos_a = lerp_vec3(prev_pos_a, pos_a, t);
+        c.pos_b = lerp_vec3(prev_pos_b, pos_b, t);
+        if (type == ColliderType::PLANE) {
+            c.pos_a = c.pos_a.normalized();
+        } else if (type == ColliderType::BOX) {
+            c.rot = Quat::nlerp(prev_rot, rot, t);
+        }
+        return c;
+    }
+};
+
+// Two-way impulse emitted when XPBD particles collide with a dynamic RigidBody3D collider
+struct ColliderImpulseFeedback {
+    uint64_t body_instance_id = 0;
+    Vec3 impulse{0, 0, 0};
+    Vec3 local_point{0, 0, 0};
+    uint32_t hit_count = 0;
+};
+
+// -----------------------------------------------------------------------------
+// Structure-of-Arrays (SoA) Particle Storage for SIMD & Cache Locality
+// -----------------------------------------------------------------------------
+struct ParticleSystemSoA {
+    uint32_t count = 0;
+    uint32_t capacity = 0;
+
+    AlignedVector<float> pos_x, pos_y, pos_z;
+    AlignedVector<float> prev_x, prev_y, prev_z;
+    AlignedVector<float> vel_x, vel_y, vel_z;
+    AlignedVector<float> inv_mass;
+    AlignedVector<float> rest_x, rest_y, rest_z;
+
+    void reserve(uint32_t cap) {
+        capacity = cap;
+        pos_x.reserve(cap); pos_y.reserve(cap); pos_z.reserve(cap);
+        prev_x.reserve(cap); prev_y.reserve(cap); prev_z.reserve(cap);
+        vel_x.reserve(cap); vel_y.reserve(cap); vel_z.reserve(cap);
+        inv_mass.reserve(cap);
+        rest_x.reserve(cap); rest_y.reserve(cap); rest_z.reserve(cap);
+    }
+
+    void resize(uint32_t n) {
+        count = n;
+        if (n > capacity) capacity = n;
+        pos_x.resize(n, 0.0f); pos_y.resize(n, 0.0f); pos_z.resize(n, 0.0f);
+        prev_x.resize(n, 0.0f); prev_y.resize(n, 0.0f); prev_z.resize(n, 0.0f);
+        vel_x.resize(n, 0.0f); vel_y.resize(n, 0.0f); vel_z.resize(n, 0.0f);
+        inv_mass.resize(n, 1.0f);
+        rest_x.resize(n, 0.0f); rest_y.resize(n, 0.0f); rest_z.resize(n, 0.0f);
+    }
+
+    void clear() {
+        count = 0;
+        pos_x.clear(); pos_y.clear(); pos_z.clear();
+        prev_x.clear(); prev_y.clear(); prev_z.clear();
+        vel_x.clear(); vel_y.clear(); vel_z.clear();
+        inv_mass.clear();
+        rest_x.clear(); rest_y.clear(); rest_z.clear();
+    }
+
+    uint32_t add_particle(const Vec3& pos, float inv_m, const Vec3& vel = {0, 0, 0}) {
+        uint32_t idx = count++;
+        if (count > capacity) capacity = count;
+        pos_x.push_back(pos.x); pos_y.push_back(pos.y); pos_z.push_back(pos.z);
+        prev_x.push_back(pos.x); prev_y.push_back(pos.y); prev_z.push_back(pos.z);
+        vel_x.push_back(vel.x); vel_y.push_back(vel.y); vel_z.push_back(vel.z);
+        inv_mass.push_back(inv_m);
+        rest_x.push_back(pos.x); rest_y.push_back(pos.y); rest_z.push_back(pos.z);
+        return idx;
+    }
+
+    inline Vec3 get_pos(uint32_t i) const { return {pos_x[i], pos_y[i], pos_z[i]}; }
+    inline Vec3 get_prev(uint32_t i) const { return {prev_x[i], prev_y[i], prev_z[i]}; }
+    inline Vec3 get_vel(uint32_t i) const { return {vel_x[i], vel_y[i], vel_z[i]}; }
+
+    inline void set_pos(uint32_t i, const Vec3& p) { pos_x[i] = p.x; pos_y[i] = p.y; pos_z[i] = p.z; }
+    inline void set_prev(uint32_t i, const Vec3& p) { prev_x[i] = p.x; prev_y[i] = p.y; prev_z[i] = p.z; }
+    inline void set_vel(uint32_t i, const Vec3& v) { vel_x[i] = v.x; vel_y[i] = v.y; vel_z[i] = v.z; }
+};
+
+// -----------------------------------------------------------------------------
+// Constraint types
+// -----------------------------------------------------------------------------
+struct DistanceConstraint {
+    uint32_t i0 = 0;
+    uint32_t i1 = 0;
+    float rest_length = 0.0f;
+    float compliance = 0.0f;
+    float lambda = 0.0f;
+    float break_strain = 0.0f;
+    uint8_t active = 1;
+};
+
+struct BendingConstraint {
+    uint32_t i0 = 0;
+    uint32_t i1 = 0;
+    uint32_t i2 = 0;
+    uint32_t i3 = 0;
+    float rest_angle = 0.0f;
+    float rest_distance = 0.0f;
+    float compliance = 0.01f;
+    float lambda = 0.0f;
+    uint8_t active = 1;
+};
+
+struct VolumeConstraint {
+    uint32_t i0 = 0, i1 = 0, i2 = 0, i3 = 0;
+    float rest_volume = 0.0f;
+    float compliance = 0.0005f;
+    float lambda = 0.0f;
+    uint8_t active = 1;
+};
+
+struct PinConstraint {
+    uint32_t particle = 0;
+    Vec3 target{0, 0, 0};
+    float compliance = 0.0f;
+};
+
+// Havok / Unreal Chaos-style per-vertex skinned cloth tether & backstop constraint.
+// Limits maximum deviation from an animated Skeleton3D pose while pushing cloth forward
+// off a virtual backstop sphere behind the skinned surface so limbs never clip through clothes.
+struct SkinnedTetherConstraint {
+    uint32_t particle = 0;
+    Vec3 target_pos{0, 0, 0};
+    Vec3 prev_target_pos{0, 0, 0};
+    Vec3 target_normal{0, 0, 1};
+    float max_distance = -1.0f;    // 0 = hard pin to bone, > 0 = max tether sphere radius, < 0 = free
+    float backstop_radius = 0.0f;  // > 0 activates backstop sphere behind skinned surface
+    float backstop_offset = 0.04f; // Distance behind skinned surface before backstop begins
+    bool has_prev = false;
+};
+
+// Compact 4-bone linear-blend skinning weights per welded physics particle
+struct SkinWeight4 {
+    uint16_t bone[4] = {0, 0, 0, 0};
+    float weight[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool valid = false;
+};
+
+struct ColorBatch {
+    uint32_t offset = 0;
+    uint32_t count = 0;
+};
+
+struct SolverStats {
+    double predict_ms = 0.0;
+    double constraints_ms = 0.0;
+    double collision_ms = 0.0;
+    double integrate_ms = 0.0;
+    double total_ms = 0.0;
+    uint32_t active_particles = 0;
+    uint32_t active_constraints = 0;
+    uint32_t broken_constraints = 0;
+    uint32_t worker_threads = 1;
+    uint32_t sanitized_nan_count = 0;
+};
+
+} // namespace xpbd

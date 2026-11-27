@@ -1,0 +1,142 @@
+#pragma once
+
+#include "graph_coloring.hpp"
+#include "job_system.hpp"
+#include "spatial_hash.hpp"
+#include "xpbd_types.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <vector>
+
+namespace xpbd {
+
+struct SolverConfig {
+    Vec3 gravity{0.0f, -9.81f, 0.0f};
+    Vec3 wind_velocity{0.0f, 0.0f, 0.0f};
+    float wind_drag = 0.02f;
+    float wind_lift = 0.01f;
+    float linear_damping = 0.015f;     // Global velocity drag (0..1)
+    float constraint_damping = 0.05f;  // XPBD Rayleigh damping beta (eliminates stiff ringing!)
+    uint32_t substeps = 6;
+    uint32_t iterations = 1;
+    float particle_radius = 0.02f;
+    bool enable_self_collision = false;
+    bool enable_tearing = false;
+    bool use_dihedral_bending = false; // false = fast opposite-edge bending (Steam Deck default)
+    bool interpolate_colliders = true; // Substep collider interpolation (prevents fast-motion tunneling!)
+    float max_velocity = 35.0f;        // Stability velocity clamp (m/s)
+    float max_correction = 0.35f;      // Per-constraint position correction cap (prevents impulse blowups)
+    float sleep_velocity = 0.002f;     // Micro-jitter settling threshold (m/s)
+};
+
+// Multi-threaded, SIMD-accelerated, Graph-Colored XPBD Solver with:
+// - Explicit NEON (ARM64) & AVX2+FMA (Steam Deck Zen 2) predict/integrate kernels
+// - XPBD Rayleigh constraint damping & NaN/Inf sanitization
+// - Oriented Bounding Box (OBB), Capsule, Sphere & Plane colliders with substep interpolation
+// - Two-way RigidBody3D impulse feedback accumulation
+// - Tetrahedral inversion clamping & strain-based tearing/fracture
+class XPBDSolver {
+public:
+    explicit XPBDSolver(JobSystem* shared_jobs = nullptr);
+
+    void clear();
+
+    ParticleSystemSoA& particles() { return particles_; }
+    const ParticleSystemSoA& particles() const { return particles_; }
+
+    void add_distance_constraint(uint32_t i0, uint32_t i1, float compliance = 0.0f, float break_strain = 0.0f, float rest_len_override = -1.0f);
+    void add_bending_constraint(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t i3, float compliance = 0.02f);
+    void add_volume_constraint(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t i3, float compliance = 0.0005f);
+    void add_pin_constraint(uint32_t particle, const Vec3& target, float compliance = 0.0f);
+    void update_pin_target(uint32_t pin_index, const Vec3& target);
+    void clear_pins() { pins_.clear(); }
+
+    // Skinned cloth tether & backstop constraints (for Skeleton3D-driven character clothing)
+    void set_skinned_tethers(std::vector<SkinnedTetherConstraint> tethers);
+    void update_skinned_target(uint32_t tether_idx, const Vec3& target_pos, const Vec3& target_normal);
+    const std::vector<SkinnedTetherConstraint>& skinned_tethers() const { return skinned_tethers_; }
+    void clear_skinned_tethers() { skinned_tethers_.clear(); }
+
+    // Teleport & reset helpers (prevents cross-map cloth stretching on character respawn/cutscene)
+    void teleport_offset(const Vec3& delta);
+    void snap_to_skinned_targets();
+
+    void set_triangles(std::vector<uint32_t> indices);
+    const std::vector<uint32_t>& triangles() const { return triangles_; }
+    const std::vector<uint8_t>& triangle_active() const { return triangle_active_; }
+
+    void build_color_batches();
+
+    void set_colliders(const std::vector<Collider>& colliders);
+    const std::vector<Collider>& colliders() const { return colliders_; }
+
+    // Two-way impulse feedback emitted during last step() for synced dynamic RigidBody3D colliders
+    const std::vector<ColliderImpulseFeedback>& collider_feedback() const { return collider_feedback_; }
+
+    void apply_radial_impulse(const Vec3& center, float radius, float strength);
+    uint32_t tear_constraints_in_sphere(const Vec3& center, float radius);
+    uint32_t tear_constraints_along_segment(const Vec3& seg_a, const Vec3& seg_b, float radius);
+
+    void step(float dt);
+
+    SolverConfig& config() { return config_; }
+    const SolverConfig& config() const { return config_; }
+
+    const std::vector<DistanceConstraint>& distance_constraints() const { return dist_constraints_; }
+    const std::vector<BendingConstraint>& bending_constraints() const { return bend_constraints_; }
+    const std::vector<VolumeConstraint>& volume_constraints() const { return vol_constraints_; }
+    const std::vector<ColorBatch>& distance_batches() const { return dist_batches_; }
+    const std::vector<ColorBatch>& bending_batches() const { return bend_batches_; }
+
+    bool consume_topology_dirty();
+    AABB compute_aabb() const;
+    const SolverStats& stats() const { return stats_; }
+
+private:
+    void substep_predict(float h);
+    void substep_apply_aerodynamics(float h);
+    void substep_solve_constraints(float h);
+    void substep_solve_distance_batch(const ColorBatch& batch, float h, float inv_h2);
+    void substep_solve_bending_batch(const ColorBatch& batch, float h, float inv_h2);
+    void substep_solve_volume_batch(const ColorBatch& batch, float inv_h2);
+    void substep_solve_pins(float inv_h2);
+    void substep_solve_skinned_tethers(float substep_alpha);
+    void substep_solve_collisions(float substep_alpha, float h);
+    void substep_solve_self_collisions();
+    void substep_integrate(float h);
+    void prune_broken_triangles();
+
+    JobSystem* jobs_ = nullptr;
+    std::unique_ptr<JobSystem> owned_jobs_;
+
+    ParticleSystemSoA particles_;
+    SolverConfig config_;
+
+    std::vector<DistanceConstraint> dist_constraints_;
+    std::vector<BendingConstraint> bend_constraints_;
+    std::vector<VolumeConstraint> vol_constraints_;
+    std::vector<PinConstraint> pins_;
+    std::vector<SkinnedTetherConstraint> skinned_tethers_;
+
+    std::vector<ColorBatch> dist_batches_;
+    std::vector<ColorBatch> bend_batches_;
+    std::vector<ColorBatch> vol_batches_;
+
+    std::vector<uint32_t> triangles_;
+    std::vector<uint8_t> triangle_active_;
+
+    std::vector<Collider> colliders_;
+    std::vector<Collider> interp_colliders_;
+    std::vector<ColliderImpulseFeedback> collider_feedback_;
+    SpatialHashGrid self_collision_grid_;
+
+    bool batches_dirty_ = true;
+    bool last_colored_dihedral_ = false;
+    bool topology_dirty_ = false;
+    std::atomic<uint32_t> broken_count_{0};
+    std::atomic<uint32_t> sanitized_nan_count_{0};
+    SolverStats stats_{};
+};
+
+} // namespace xpbd

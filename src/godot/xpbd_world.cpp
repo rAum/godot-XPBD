@@ -1,0 +1,459 @@
+#include "xpbd_world.hpp"
+
+#include <godot_cpp/classes/box_shape3d.hpp>
+#include <godot_cpp/classes/capsule_shape3d.hpp>
+#include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/rigid_body3d.hpp>
+#include <godot_cpp/classes/scene_tree.hpp>
+#include <godot_cpp/classes/shape3d.hpp>
+#include <godot_cpp/classes/sphere_shape3d.hpp>
+#include <godot_cpp/classes/world_boundary_shape3d.hpp>
+#include <godot_cpp/core/class_db.hpp>
+#include <godot_cpp/core/object.hpp>
+#include <godot_cpp/variant/plane.hpp>
+#include <godot_cpp/variant/quaternion.hpp>
+#include <godot_cpp/variant/typed_array.hpp>
+
+#include <algorithm>
+#include <cmath>
+
+using namespace godot;
+
+namespace xpbd {
+
+XPBDWorld3D::XPBDWorld3D() {
+    rebuild_job_system(profile_.max_worker_threads);
+}
+
+XPBDWorld3D::~XPBDWorld3D() = default;
+
+void XPBDWorld3D::_ready() {
+    if (Engine::get_singleton()->is_editor_hint()) return;
+    // Process world collider sync BEFORE child XPBD nodes step!
+    set_physics_process_priority(-10);
+    if (!auto_sync_group_.is_empty()) {
+        scan_group_colliders(auto_sync_group_);
+    }
+    sync_all_colliders(1.0f / 60.0f);
+}
+
+void XPBDWorld3D::_physics_process(double delta) {
+    if (Engine::get_singleton()->is_editor_hint()) return;
+    sync_all_colliders(static_cast<float>(delta));
+}
+
+void XPBDWorld3D::rebuild_job_system(uint32_t thread_count) {
+    uint32_t actual = JobSystem::recommended_steamdeck_threads(thread_count);
+    jobs_ = std::make_unique<JobSystem>(actual);
+}
+
+void XPBDWorld3D::set_performance_profile(int preset) {
+    auto tier = static_cast<PerformanceTier>(std::clamp(preset, 0, 2));
+    profile_ = PerformanceProfile::from_tier(tier);
+    rebuild_job_system(profile_.max_worker_threads);
+}
+
+void XPBDWorld3D::set_worker_threads(int count) {
+    uint32_t capped = static_cast<uint32_t>(std::clamp(count, 1, 32));
+    profile_.max_worker_threads = capped;
+    jobs_ = std::make_unique<JobSystem>(capped);
+}
+
+int XPBDWorld3D::get_worker_threads() const {
+    return jobs_ ? static_cast<int>(jobs_->thread_count()) : 1;
+}
+
+int XPBDWorld3D::scan_group_colliders(const StringName& group_name) {
+    SceneTree* tree = get_tree();
+    if (!tree) return 0;
+    StringName target = group_name.is_empty() ? auto_sync_group_ : group_name;
+    if (target.is_empty()) return 0;
+
+    TypedArray<Node> nodes = tree->get_nodes_in_group(target);
+    int added = 0;
+    for (int i = 0; i < nodes.size(); ++i) {
+        Node* n = Object::cast_to<Node>(nodes[i]);
+        if (!n) continue;
+        if (auto* cs = Object::cast_to<CollisionShape3D>(n)) {
+            register_collision_shape(cs, 0.3f, two_way_coupling_);
+            added++;
+        } else {
+            // If a PhysicsBody3D/CharacterBody3D/RigidBody3D is in the group, register all its child CollisionShape3Ds!
+            int child_count = n->get_child_count();
+            for (int c = 0; c < child_count; ++c) {
+                if (auto* cs = Object::cast_to<CollisionShape3D>(n->get_child(c))) {
+                    register_collision_shape(cs, 0.3f, two_way_coupling_);
+                    added++;
+                }
+            }
+        }
+    }
+    return added;
+}
+
+void XPBDWorld3D::register_collision_shape(CollisionShape3D* shape, float friction, bool enable_two_way) {
+    if (!shape) return;
+    uint64_t sid = shape->get_instance_id();
+    for (const auto& e : synced_shapes_) {
+        if (e.shape_id == sid) return;
+    }
+
+    SyncedShapeEntry entry;
+    entry.shape_id = sid;
+    entry.friction = std::clamp(friction, 0.0f, 1.0f);
+    entry.enable_two_way = enable_two_way;
+
+    // Walk up parent chain to detect owning RigidBody3D for two-way impulse coupling
+    Node* parent = shape->get_parent();
+    if (auto* rb = Object::cast_to<RigidBody3D>(parent)) {
+        entry.rigid_body_id = rb->get_instance_id();
+    }
+
+    synced_shapes_.push_back(entry);
+}
+
+void XPBDWorld3D::unregister_collision_shape(CollisionShape3D* shape) {
+    if (!shape) return;
+    uint64_t sid = shape->get_instance_id();
+    synced_shapes_.erase(
+        std::remove_if(synced_shapes_.begin(), synced_shapes_.end(),
+                       [sid](const SyncedShapeEntry& e) { return e.shape_id == sid; }),
+        synced_shapes_.end()
+    );
+}
+
+bool XPBDWorld3D::extract_shape_collider(SyncedShapeEntry& entry, float dt) {
+    Object* obj = ObjectDB::get_instance(entry.shape_id);
+    auto* cs = Object::cast_to<CollisionShape3D>(obj);
+    if (!cs || !cs->is_inside_tree() || cs->is_disabled()) return false;
+
+    Ref<Shape3D> shape = cs->get_shape();
+    if (shape.is_null()) return false;
+
+    Transform3D gx = cs->get_global_transform();
+    Vector3 scale = gx.basis.get_scale();
+    float max_scale = std::max({std::abs(scale.x), std::abs(scale.y), std::abs(scale.z), 1e-4f});
+    Quaternion q = gx.basis.orthonormalized().get_rotation_quaternion();
+
+    Collider next = entry.cached_collider;
+    if (entry.initialized) {
+        next.prev_pos_a = entry.cached_collider.pos_a;
+        next.prev_pos_b = entry.cached_collider.pos_b;
+        next.prev_rot = entry.cached_collider.rot;
+        next.has_prev_pose = true;
+    } else {
+        next.has_prev_pose = false;
+    }
+
+    next.friction = entry.friction;
+    next.body_instance_id = (two_way_coupling_ && entry.enable_two_way) ? entry.rigid_body_id : 0;
+
+    if (auto* sph = Object::cast_to<SphereShape3D>(shape.ptr())) {
+        next.type = ColliderType::SPHERE;
+        next.pos_a = {gx.origin.x, gx.origin.y, gx.origin.z};
+        next.radius = std::max(0.01f, sph->get_radius() * max_scale);
+    } else if (auto* cap = Object::cast_to<CapsuleShape3D>(shape.ptr())) {
+        next.type = ColliderType::CAPSULE;
+        float r = std::max(0.01f, cap->get_radius() * std::max(std::abs(scale.x), std::abs(scale.z)));
+        float half_seg = std::max(0.0f, (cap->get_height() * std::abs(scale.y) * 0.5f) - r);
+        Vector3 up_axis = gx.basis.get_column(1).normalized();
+        Vector3 pa = gx.origin - up_axis * half_seg;
+        Vector3 pb = gx.origin + up_axis * half_seg;
+        next.pos_a = {pa.x, pa.y, pa.z};
+        next.pos_b = {pb.x, pb.y, pb.z};
+        next.radius = r;
+    } else if (auto* box = Object::cast_to<BoxShape3D>(shape.ptr())) {
+        next.type = ColliderType::BOX;
+        Vector3 sz = box->get_size();
+        next.pos_a = {gx.origin.x, gx.origin.y, gx.origin.z};
+        next.pos_b = {
+            std::max(0.01f, sz.x * std::abs(scale.x) * 0.5f),
+            std::max(0.01f, sz.y * std::abs(scale.y) * 0.5f),
+            std::max(0.01f, sz.z * std::abs(scale.z) * 0.5f)
+        };
+        next.rot = Quat{q.x, q.y, q.z, q.w}.normalized();
+    } else if (auto* wb = Object::cast_to<WorldBoundaryShape3D>(shape.ptr())) {
+        next.type = ColliderType::PLANE;
+        Plane pl = wb->get_plane();
+        Vector3 wn = gx.basis.xform(pl.normal).normalized();
+        Vector3 wpt = gx.xform(pl.normal * pl.d);
+        next.pos_a = {wn.x, wn.y, wn.z};
+        next.radius = wn.dot(wpt);
+    } else {
+        return false;
+    }
+
+    // Compute velocity from RigidBody3D or finite difference from previous frame
+    if (entry.rigid_body_id != 0) {
+        if (auto* rb = Object::cast_to<RigidBody3D>(ObjectDB::get_instance(entry.rigid_body_id))) {
+            Vector3 lv = rb->get_linear_velocity();
+            next.velocity = {lv.x, lv.y, lv.z};
+        }
+    } else if (next.has_prev_pose && dt > 1e-5f) {
+        next.velocity = (next.pos_a - next.prev_pos_a) / dt;
+    } else {
+        next.velocity = {0, 0, 0};
+    }
+
+    if (!entry.initialized) {
+        next.prev_pos_a = next.pos_a;
+        next.prev_pos_b = next.pos_b;
+        next.prev_rot = next.rot;
+        entry.initialized = true;
+    }
+
+    entry.cached_collider = next;
+    return true;
+}
+
+void XPBDWorld3D::sync_all_colliders(float dt) {
+    combined_colliders_.clear();
+    combined_colliders_.reserve(manual_colliders_.size() + synced_shapes_.size());
+
+    for (const auto& mc : manual_colliders_) {
+        combined_colliders_.push_back(mc);
+    }
+
+    // Prune freed shapes and append active synced CollisionShape3Ds
+    for (auto it = synced_shapes_.begin(); it != synced_shapes_.end(); ) {
+        if (!ObjectDB::get_instance(it->shape_id)) {
+            it = synced_shapes_.erase(it);
+            continue;
+        }
+        if (extract_shape_collider(*it, dt)) {
+            combined_colliders_.push_back(it->cached_collider);
+        }
+        ++it;
+    }
+}
+
+void XPBDWorld3D::apply_collider_feedback(
+    const Transform3D& node_to_world,
+    const std::vector<ColliderImpulseFeedback>& feedback
+) {
+    if (!two_way_coupling_ || feedback.empty()) return;
+
+    for (const auto& fb : feedback) {
+        if (fb.body_instance_id == 0 || fb.hit_count == 0) continue;
+        auto* rb = Object::cast_to<RigidBody3D>(ObjectDB::get_instance(fb.body_instance_id));
+        if (!rb || !rb->is_inside_tree()) continue;
+
+        Vector3 w_imp = node_to_world.basis.xform(Vector3(fb.impulse.x, fb.impulse.y, fb.impulse.z));
+        // Clamp aggregate reaction impulse per step so soft cloth never launches a heavy rigid body
+        float mag = w_imp.length();
+        if (!std::isfinite(mag) || mag < 1e-5f) continue;
+        if (mag > 12.0f) w_imp *= (12.0f / mag);
+
+        Vector3 w_pt = node_to_world.xform(Vector3(fb.local_point.x, fb.local_point.y, fb.local_point.z));
+        Vector3 offset = w_pt - rb->get_global_position();
+        rb->apply_impulse(w_imp, offset);
+        total_feedback_impulses_++;
+    }
+}
+
+void XPBDWorld3D::transform_colliders_to_local(
+    const Transform3D& inv_xform,
+    const std::vector<Collider>& world_cols,
+    std::vector<Collider>& out_local
+) {
+    Quaternion inv_q = inv_xform.basis.orthonormalized().get_rotation_quaternion();
+    Quat iq{inv_q.x, inv_q.y, inv_q.z, inv_q.w};
+
+    auto mul_quat = [](const Quat& a, const Quat& b) -> Quat {
+        return Quat{
+            a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+            a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+        }.normalized();
+    };
+
+    out_local.resize(world_cols.size());
+    for (size_t i = 0; i < world_cols.size(); ++i) {
+        Collider c = world_cols[i];
+        Vector3 lv = inv_xform.basis.xform(Vector3(c.velocity.x, c.velocity.y, c.velocity.z));
+        c.velocity = {lv.x, lv.y, lv.z};
+
+        if (c.type == ColliderType::PLANE) {
+            Vector3 n(c.pos_a.x, c.pos_a.y, c.pos_a.z);
+            Vector3 ln = inv_xform.basis.xform(n).normalized();
+            Vector3 lpt = inv_xform.xform(n * c.radius);
+            c.pos_a = {ln.x, ln.y, ln.z};
+            c.radius = ln.dot(lpt);
+            c.prev_pos_a = c.pos_a;
+        } else if (c.type == ColliderType::SPHERE) {
+            Vector3 lp = inv_xform.xform(Vector3(c.pos_a.x, c.pos_a.y, c.pos_a.z));
+            Vector3 lpp = inv_xform.xform(Vector3(c.prev_pos_a.x, c.prev_pos_a.y, c.prev_pos_a.z));
+            c.pos_a = {lp.x, lp.y, lp.z};
+            c.prev_pos_a = {lpp.x, lpp.y, lpp.z};
+        } else if (c.type == ColliderType::CAPSULE) {
+            Vector3 la = inv_xform.xform(Vector3(c.pos_a.x, c.pos_a.y, c.pos_a.z));
+            Vector3 lb = inv_xform.xform(Vector3(c.pos_b.x, c.pos_b.y, c.pos_b.z));
+            Vector3 lpa = inv_xform.xform(Vector3(c.prev_pos_a.x, c.prev_pos_a.y, c.prev_pos_a.z));
+            Vector3 lpb = inv_xform.xform(Vector3(c.prev_pos_b.x, c.prev_pos_b.y, c.prev_pos_b.z));
+            c.pos_a = {la.x, la.y, la.z};
+            c.pos_b = {lb.x, lb.y, lb.z};
+            c.prev_pos_a = {lpa.x, lpa.y, lpa.z};
+            c.prev_pos_b = {lpb.x, lpb.y, lpb.z};
+        } else if (c.type == ColliderType::BOX) {
+            Vector3 lp = inv_xform.xform(Vector3(c.pos_a.x, c.pos_a.y, c.pos_a.z));
+            Vector3 lpp = inv_xform.xform(Vector3(c.prev_pos_a.x, c.prev_pos_a.y, c.prev_pos_a.z));
+            c.pos_a = {lp.x, lp.y, lp.z};
+            c.prev_pos_a = {lpp.x, lpp.y, lpp.z};
+            c.rot = mul_quat(iq, c.rot);
+            c.prev_rot = mul_quat(iq, c.prev_rot);
+        }
+        out_local[i] = c;
+    }
+}
+
+int XPBDWorld3D::add_plane_collider(const Vector3& normal, float offset, float friction) {
+    Vector3 n = normal.normalized();
+    Collider c;
+    c.type = ColliderType::PLANE;
+    c.pos_a = {n.x, n.y, n.z};
+    c.prev_pos_a = c.pos_a;
+    c.radius = offset;
+    c.friction = friction;
+    manual_colliders_.push_back(c);
+    sync_all_colliders(1.0f / 60.0f);
+    return static_cast<int>(manual_colliders_.size() - 1);
+}
+
+int XPBDWorld3D::add_sphere_collider(const Vector3& center, float radius, float friction) {
+    Collider c;
+    c.type = ColliderType::SPHERE;
+    c.pos_a = {center.x, center.y, center.z};
+    c.prev_pos_a = c.pos_a;
+    c.radius = std::max(0.01f, radius);
+    c.friction = friction;
+    manual_colliders_.push_back(c);
+    sync_all_colliders(1.0f / 60.0f);
+    return static_cast<int>(manual_colliders_.size() - 1);
+}
+
+int XPBDWorld3D::add_capsule_collider(const Vector3& point_a, const Vector3& point_b, float radius, float friction) {
+    Collider c;
+    c.type = ColliderType::CAPSULE;
+    c.pos_a = {point_a.x, point_a.y, point_a.z};
+    c.pos_b = {point_b.x, point_b.y, point_b.z};
+    c.prev_pos_a = c.pos_a;
+    c.prev_pos_b = c.pos_b;
+    c.radius = std::max(0.01f, radius);
+    c.friction = friction;
+    manual_colliders_.push_back(c);
+    sync_all_colliders(1.0f / 60.0f);
+    return static_cast<int>(manual_colliders_.size() - 1);
+}
+
+int XPBDWorld3D::add_box_collider(const Vector3& center, const Vector3& half_extents, float friction) {
+    Collider c;
+    c.type = ColliderType::BOX;
+    c.pos_a = {center.x, center.y, center.z};
+    c.pos_b = {std::abs(half_extents.x), std::abs(half_extents.y), std::abs(half_extents.z)};
+    c.prev_pos_a = c.pos_a;
+    c.prev_pos_b = c.pos_b;
+    c.friction = friction;
+    manual_colliders_.push_back(c);
+    sync_all_colliders(1.0f / 60.0f);
+    return static_cast<int>(manual_colliders_.size() - 1);
+}
+
+void XPBDWorld3D::update_sphere_collider(int index, const Vector3& center, float radius) {
+    if (index < 0 || static_cast<size_t>(index) >= manual_colliders_.size()) return;
+    Collider& c = manual_colliders_[index];
+    c.prev_pos_a = c.pos_a;
+    c.has_prev_pose = true;
+    c.type = ColliderType::SPHERE;
+    c.pos_a = {center.x, center.y, center.z};
+    c.velocity = (c.pos_a - c.prev_pos_a) * 60.0f;
+    c.radius = std::max(0.01f, radius);
+    if (static_cast<size_t>(index) < combined_colliders_.size()) {
+        combined_colliders_[index] = c;
+    }
+}
+
+void XPBDWorld3D::report_node_step_ms(double ms) {
+    frame_accum_ms_ += ms;
+}
+
+void XPBDWorld3D::_process(double /*delta*/) {
+    last_frame_ms_ = frame_accum_ms_;
+    ema_ms_ = (ema_ms_ <= 0.0) ? last_frame_ms_ : (ema_ms_ * 0.9 + last_frame_ms_ * 0.1);
+    frame_accum_ms_ = 0.0;
+}
+
+Dictionary XPBDWorld3D::get_telemetry() const {
+    Dictionary d;
+    d["last_frame_ms"] = last_frame_ms_;
+    d["ema_ms"] = ema_ms_;
+    d["budget_ms"] = profile_.target_frame_budget_ms;
+    d["within_steamdeck_budget"] = (ema_ms_ <= profile_.target_frame_budget_ms);
+    d["worker_threads"] = get_worker_threads();
+    d["collider_count"] = get_collider_count();
+    d["synced_shapes"] = get_synced_shape_count();
+    d["two_way_impulses"] = total_feedback_impulses_;
+    d["profile_tier"] = static_cast<int>(profile_.tier);
+    return d;
+}
+
+XPBDWorld3D* XPBDWorld3D::find_world(Node* node) {
+    Node* cur = node ? node->get_parent() : nullptr;
+    while (cur) {
+        if (auto* w = Object::cast_to<XPBDWorld3D>(cur)) {
+            return w;
+        }
+        cur = cur->get_parent();
+    }
+    return nullptr;
+}
+
+void XPBDWorld3D::_bind_methods() {
+    BIND_ENUM_CONSTANT(PROFILE_STEAM_DECK_60FPS);
+    BIND_ENUM_CONSTANT(PROFILE_STEAM_DECK_90FPS);
+    BIND_ENUM_CONSTANT(PROFILE_DESKTOP_HIGH);
+
+    ClassDB::bind_method(D_METHOD("set_performance_profile", "preset"), &XPBDWorld3D::set_performance_profile);
+    ClassDB::bind_method(D_METHOD("get_performance_profile"), &XPBDWorld3D::get_performance_profile);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "performance_profile", PROPERTY_HINT_ENUM, "SteamDeck60FPS,SteamDeck90FPS,DesktopHigh"),
+                 "set_performance_profile", "get_performance_profile");
+
+    ClassDB::bind_method(D_METHOD("set_worker_threads", "count"), &XPBDWorld3D::set_worker_threads);
+    ClassDB::bind_method(D_METHOD("get_worker_threads"), &XPBDWorld3D::get_worker_threads);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "worker_threads", PROPERTY_HINT_RANGE, "1,32,1"),
+                 "set_worker_threads", "get_worker_threads");
+
+    ClassDB::bind_method(D_METHOD("set_gravity", "gravity"), &XPBDWorld3D::set_gravity);
+    ClassDB::bind_method(D_METHOD("get_gravity"), &XPBDWorld3D::get_gravity);
+    ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "gravity"), "set_gravity", "get_gravity");
+
+    ClassDB::bind_method(D_METHOD("set_wind", "wind"), &XPBDWorld3D::set_wind);
+    ClassDB::bind_method(D_METHOD("get_wind"), &XPBDWorld3D::get_wind);
+    ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "wind"), "set_wind", "get_wind");
+
+    ClassDB::bind_method(D_METHOD("set_auto_sync_group", "group_name"), &XPBDWorld3D::set_auto_sync_group);
+    ClassDB::bind_method(D_METHOD("get_auto_sync_group"), &XPBDWorld3D::get_auto_sync_group);
+    ADD_PROPERTY(PropertyInfo(Variant::STRING_NAME, "auto_sync_group"), "set_auto_sync_group", "get_auto_sync_group");
+
+    ClassDB::bind_method(D_METHOD("set_two_way_coupling_enabled", "enabled"), &XPBDWorld3D::set_two_way_coupling_enabled);
+    ClassDB::bind_method(D_METHOD("get_two_way_coupling_enabled"), &XPBDWorld3D::get_two_way_coupling_enabled);
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "two_way_coupling_enabled"), "set_two_way_coupling_enabled", "get_two_way_coupling_enabled");
+
+    ClassDB::bind_method(D_METHOD("scan_group_colliders", "group_name"), &XPBDWorld3D::scan_group_colliders, DEFVAL(StringName()));
+    ClassDB::bind_method(D_METHOD("register_collision_shape", "shape", "friction", "enable_two_way"),
+                         &XPBDWorld3D::register_collision_shape, DEFVAL(0.3f), DEFVAL(true));
+    ClassDB::bind_method(D_METHOD("unregister_collision_shape", "shape"), &XPBDWorld3D::unregister_collision_shape);
+    ClassDB::bind_method(D_METHOD("clear_synced_shapes"), &XPBDWorld3D::clear_synced_shapes);
+
+    ClassDB::bind_method(D_METHOD("clear_colliders"), &XPBDWorld3D::clear_colliders);
+    ClassDB::bind_method(D_METHOD("add_plane_collider", "normal", "offset", "friction"), &XPBDWorld3D::add_plane_collider, DEFVAL(0.35f));
+    ClassDB::bind_method(D_METHOD("add_sphere_collider", "center", "radius", "friction"), &XPBDWorld3D::add_sphere_collider, DEFVAL(0.25f));
+    ClassDB::bind_method(D_METHOD("add_capsule_collider", "point_a", "point_b", "radius", "friction"), &XPBDWorld3D::add_capsule_collider, DEFVAL(0.25f));
+    ClassDB::bind_method(D_METHOD("add_box_collider", "center", "half_extents", "friction"), &XPBDWorld3D::add_box_collider, DEFVAL(0.3f));
+    ClassDB::bind_method(D_METHOD("update_sphere_collider", "index", "center", "radius"), &XPBDWorld3D::update_sphere_collider);
+    ClassDB::bind_method(D_METHOD("get_collider_count"), &XPBDWorld3D::get_collider_count);
+    ClassDB::bind_method(D_METHOD("get_synced_shape_count"), &XPBDWorld3D::get_synced_shape_count);
+    ClassDB::bind_method(D_METHOD("get_telemetry"), &XPBDWorld3D::get_telemetry);
+}
+
+} // namespace xpbd

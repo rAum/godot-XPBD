@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://denv6748br1x0"
+path="res://.godot/imported/xpbd_fluid_delta.glsl-00765ae5cdb45b844c6b626f6981b80c.res"
+
+[deps]
+
+source_file="res://shaders/xpbd_fluid_delta.glsl"
+dest_files=["res://.godot/imported/xpbd_fluid_delta.glsl-00765ae5cdb45b844c6b626f6981b80c.res"]
+
+[params]
+

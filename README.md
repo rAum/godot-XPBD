@@ -1,0 +1,129 @@
+# Godot 4.7+ Hybrid XPBD Physics GDExtension (Steam Deck Minspec)
+
+A high-performance, hybrid **multi-threaded C++20 + Vulkan Compute (`RenderingDevice`)** Extended Position Based Dynamics (XPBD) solver built as a **Godot 4.7+ GDExtension**. Simulates realistic **cloth**, **ropes/cables**, **destructible/tearable tetrahedral meshes**, and **Position Based Fluids (PBF)** while updating GPU geometry directly via `RenderingServer` and zero-readback `RenderingDevice` compute buffers.
+
+Engineered from day one for **Steam Deck minspec** (AMD Zen 2 4C/8T + RDNA 2 8 CU, 16 GB unified LPDDR5, SteamOS Linux `x86_64`, 1280×800 @ 60–90 Hz).
+
+---
+
+## Architecture Overview
+
+| Simulation | Primary Path (Steam Deck Vulkan) | Fallback / Interactive Path | GPU Upload Strategy |
+|---|---|---|---|
+| **Cloth (`XPBDCloth3D`)** | **GPU Compute** (`RDClothCompute`) up to 128×128 verts | **CPU MT XPBD** (`XPBDSolver`) up to 48×48 verts with interactive tearing | **Zero-readback `Texture2DRD`** (GPU) / `RenderingServer::mesh_surface_update_vertex_region` + octahedral `uint16` normals (CPU) |
+| **Ropes (`XPBDRope3D`)** | **CPU MT XPBD** with Bishop parallel-transport tubular mesh | Same | `RenderingServer::mesh_surface_update_vertex_region` |
+| **Destructible Meshes (`XPBDDestructibleMesh3D`)** | **CPU MT XPBD** (5-tet volume + breakable structural edges) | Same | `mesh_surface_update_vertex_region` + dynamic degenerate triangle pruning via `mesh_surface_update_index_region` (zero GPU realloc) |
+| **Fluids (`XPBDFluid3D`)** | **GPU Compute PBF** (`RDFluidCompute`) up to 16,384 particles | **CPU MT PBF** (`PBFFluidSolver`) up to 4,096 particles | **Zero-readback direct write to `RenderingServer::multimesh_get_buffer_rd_rid`** (GPU) / `multimesh_set_buffer` (CPU) |
+
+### Steam Deck Minspec Engineering
+1. **Zen 2 Core-Budget Threading (`JobSystem`)**: Persistent zero-alloc thread pool defaulting to `clamp(hw_threads - 2, 1, 6)` threads — reserving 2 logical threads for Godot's main/render/audio threads so frame pacing stays rock-solid at 60/90 Hz.
+2. **32-Byte Aligned SoA Layout**: Structure-of-Arrays particle buffers (`pos_x/y/z`, `prev_x/y/z`, `vel_x/y/z`, `inv_mass`) maximize AVX2+FMA auto-vectorization (`-march=x86-64-v3 -mtune=znver2`) and fit cleanly inside Zen 2's 4 MB L3 cache.
+3. **Graph-Colored Lock-Free Gauss-Seidel**: Constraints are greedy-colored at build time into independent batches — parallel CPU threads and GPU compute invocations solve every batch with **zero atomics and deterministic convergence**.
+4. **RDNA 2 Wave-64 Compute Shaders**: All GLSL 450 compute shaders use `local_size_x = 64` (1 full Wave64 / 2 Wave32s on RDNA 2) and bounded atomic linked-list spatial hashing (`max_steps = 48`) so particle pileups can never stall the GPU.
+5. **Zero CPU↔GPU Readback**: Both GPU Cloth (`Texture2DRD`) and GPU Fluid (`multimesh_get_buffer_rd_rid`) keep simulation and rendering 100% resident on the GPU — essential for Steam Deck's shared LPDDR5 bandwidth.
+6. **Runtime Presets (`XPBDWorld3D.performance_profile`)**:
+   - `PROFILE_STEAM_DECK_60FPS` (≤ 3.5 ms physics budget, 16k GPU fluid / 128×128 GPU cloth / 48×48 CPU cloth)
+   - `PROFILE_STEAM_DECK_90FPS` (≤ 2.2 ms OLED 90 Hz budget, 8k GPU fluid / 96×96 GPU cloth / 36×36 CPU cloth)
+   - `PROFILE_DESKTOP_HIGH` (65k GPU fluid / 256×256 GPU cloth / self-collision enabled)
+
+---
+
+## Project Layout
+
+```text
+├── CMakeLists.txt & CMakePresets.json     # Builds xpbd_core, xpbd_physics GDExtension, tests, benchmarks
+├── docker/Dockerfile.steamdeck            # Reproducible Ubuntu 22.04 / glibc 2.35 x86_64 Zen 2 builder
+├── scripts/build_steamdeck.sh             # One-command Steam Deck Linux x86_64 build script
+├── src/
+│   ├── core/                              # Pure C++20 XPBD + PBF engine (zero Godot dependency)
+│   ├── gpu/                               # Godot 4.7 RenderingDevice Vulkan compute pipelines
+│   └── godot/                             # GDExtension nodes & RenderingServer buffer synchronization
+├── tests/
+│   ├── test_xpbd_core.cpp                 # Unit tests (coloring, constraints, tearing, fluids, oct-normals)
+│   └── bench_steamdeck.cpp                # Steam Deck minspec workload benchmark
+└── demo/                                  # Ready-to-run Godot 4.7+ showcase project (1280x800)
+    ├── bin/xpbd_physics.gdextension
+    ├── shaders/                           # GLSL 450 compute shaders + Texture2DRD Spatial shader
+    └── scenes/main_showcase.tscn & .gd    # Interactive scene + live Steam Deck budget HUD
+```
+
+---
+
+## Building
+
+### Prerequisites
+- CMake 3.21+, Ninja, Clang/GCC (C++20), Python 3
+- `godot-cpp` (branch `master` with Godot 4.7 API) cloned into `thirdparty/godot-cpp`:
+  ```bash
+  git clone --depth 1 --branch master https://github.com/godotengine/godot-cpp.git thirdparty/godot-cpp
+  ```
+
+### Build on macOS ARM64 (Local Dev + Tests + Benchmark)
+```bash
+cmake --preset macos-arm64-release
+cmake --build --preset macos-arm64-release -j
+ctest --test-dir build/macos-arm64-release --output-on-failure
+./build/macos-arm64-release/bench_steamdeck
+```
+
+### Build for Steam Deck (Linux `x86_64` Zen 2 / SteamOS 3)
+On Linux `x86_64` directly, or from macOS via Docker (`--platform linux/amd64`):
+```bash
+chmod +x scripts/build_steamdeck.sh
+./scripts/build_steamdeck.sh
+```
+This emits `demo/bin/libxpbd_physics.linux.template_release.x86_64.so` and `template_debug.x86_64.so` compiled with `-O3 -march=x86-64-v3 -mtune=znver2`.
+
+---
+
+## Automated Multi-Platform Builds (GitHub Actions) & Easy Godot Install
+
+[`.github/workflows/build_release.yml`](.github/workflows/build_release.yml) automatically builds and tests **all 6 Godot 4.7+ binaries** on every push/PR and publishes a drop-in zip on version tags (`v*`):
+- **Linux `x86_64` (Steam Deck Zen 2 AVX2+FMA / SteamOS 3 glibc 2.35)**: `template_debug` + `template_release`
+- **macOS Universal (`arm64` + `x86_64`)**: `template_debug` + `template_release`
+- **Windows `x86_64` (MSVC static CRT `/MT`)**: `template_debug` + `template_release`
+
+### Installing Into Your Own Godot 4.7+ Game (30 Seconds)
+1. Download `xpbd_physics-godot4.7-addon.zip` from **GitHub Actions → Artifacts** (or **GitHub Releases** on any `v*` tag).
+2. Extract it into your Godot project root so `res://addons/xpbd_physics/` exists.
+3. Enable **XPBD Physics** in **Project → Project Settings → Plugins** (and reload the project once).
+4. Add an **`XPBDWorld3D`** node to your scene, put your character/environment `CollisionShape3D`s or `PhysicsBody3D`s into group **`xpbd_collider`**, and add **`XPBDCloth3D`** / **`XPBDRope3D`** children!
+
+## Drop-In Godot 4.7+ Addon (`demo/addons/xpbd_physics/`)
+
+Copy the self-contained folder `demo/addons/xpbd_physics/` into any Godot 4.7+ project's `addons/` directory and enable **XPBD Physics** in **Project → Project Settings → Plugins**:
+
+- **Automatic `CollisionShape3D` / `PhysicsBody3D` Sync**: Add any `StaticBody3D`, `CharacterBody3D`, `RigidBody3D`, or `CollisionShape3D` (`SphereShape3D`, `CapsuleShape3D`, `BoxShape3D` with full OBB rotation, `WorldBoundaryShape3D`) to the `"xpbd_collider"` group — `XPBDWorld3D` syncs poses every tick with **continuous substep interpolation** and **two-way `RigidBody3D` impulse feedback**.
+- **Arbitrary `ArrayMesh` / GLTF & `Skeleton3D` Skinned Cloth**: Assign any `Mesh` to `XPBDCloth3D.source_mesh` and a `Skeleton3D` to `skeleton_path`. Automatically welds UV seams, packs normal-map octahedral tangents (`ARRAY_TANGENT`), pins vertex-color Red vertices, drives Havok/Chaos-style **max-distance tether & backstop sphere constraints** from vertex-color Green (`max_distance_scale`, `backstop_radius`), auto-handles teleports (`teleport_threshold`), and freezes/scales substeps by camera distance (`lod_medium_distance`, `lod_freeze_distance`).
+- **Production Ropes & Interlocking Metal Chains (`XPBDRope3D`)**: Switch `render_mode` between smooth Bishop-frame **TubeMesh** and single-draw-call instanced **ChainLinks (`MultiMesh`)** with alternating 90° interlocking links. Bind `start_anchor` / `end_anchor` `NodePath`s to any moving `Node3D` / `RigidBody3D` with optional two-way taut-rope tension coupling (`two_way_anchor_tension`).
+
+## Running the Real-Game Use-Case Demo
+1. Open `demo/project.godot` in **Godot 4.7+** (Forward+ or Mobile Vulkan).
+2. Run the default scene `res://scenes/real_use_case_game.tscn` (playable third-person Hero with custom `ArrayMesh` cape, auto-synced capsule/OBB colliders, two-way `RigidBody3D` crates, tearable banners, destructible crate, swinging rope, and GPU PBF water basin) — or `res://scenes/main_showcase.tscn`.
+3. Controls:
+   - `WASD` / Left Stick: Move Hero (`Shift`: 12 m/s Dash, `Space`: Jump)
+   - `E` / Left Click: Slash-tear banners & blast destructible crate
+   - `Q`: Toss a dynamic rotating OBB `RigidBody3D` crate into the courtyard
+   - `1` / `2` / `3`: Switch between **Steam Deck 60 FPS**, **Steam Deck 90 FPS**, and **Desktop High** profiles
+   - `F`: Toggle PBF Fluid between **GPU Compute (Zero-Readback MultiMesh RD)** and **CPU Multi-Threaded**
+   - `R`: Reset all simulations
+
+---
+
+## Disclaimer
+
+`godot-XPBD` is a personal, open-source project developed in the author's
+spare time, on personal equipment. It is not affiliated with, sponsored or
+endorsed by, and does not represent any current or former employer of the
+author; the views and code here are the author's own. Names of
+third-party projects and platforms (Godot Engine, `godot-cpp`, Vulkan,
+Metal, Steam Deck / SteamOS) are used only to identify the components and
+targets this project supports and do not imply endorsement by their owners.
+
+Generative AI tools were used in developing this project, including code
+and documentation.
+
+`godot-XPBD` is provided "as is", without warranty of any kind (see the
+[license](LICENSE)). To the maximum extent permitted by applicable law, the author
+accepts no liability for any damages or losses arising from its use. You are responsible for
+validating it for your use case and target hardware.

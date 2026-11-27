@@ -1,0 +1,31 @@
+; Engine configuration file.
+; Configured for Godot 4.7+ with Steam Deck minspec defaults (1280x800, Vulkan Forward+/Mobile).
+
+config_version=5
+
+[application]
+
+config/name="XPBD Physics — Real Game Use Case (Steam Deck Minspec)"
+run/main_scene="res://scenes/real_use_case_game.tscn"
+config/features=PackedStringArray("4.7", "Forward Plus")
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=800
+window/stretch/mode="canvas_items"
+
+[editor_plugins]
+
+enabled=PackedStringArray("res://addons/xpbd_physics/plugin.cfg")
+
+[physics]
+
+common/physics_ticks_per_second=60
+common/max_physics_steps_per_frame=4
+
+[rendering]
+
+renderer/rendering_method="forward_plus"
+renderer/rendering_method.mobile="mobile"
+anti_aliasing/quality/msaa_3d=1

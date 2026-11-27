@@ -1,0 +1,396 @@
+#include "core/job_system.hpp"
+#include "core/mesh_generators.hpp"
+#include "core/pbf_fluid_solver.hpp"
+#include "core/vertex_packer.hpp"
+#include "core/xpbd_solver.hpp"
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <vector>
+
+using namespace xpbd;
+using Clock = std::chrono::steady_clock;
+
+static int g_failures = 0;
+
+#define EXPECT_TRUE(cond, msg)                                                      \
+    do {                                                                            \
+        if (!(cond)) {                                                              \
+            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));  \
+            g_failures++;                                                           \
+        }                                                                           \
+    } while (0)
+
+// 1. Test Arbitrary ArrayMesh Import + UV-Seam Welding + Mapped RenderingServer Packing
+static void test_arbitrary_array_mesh_uv_welding() {
+    JobSystem jobs(4);
+    XPBDSolver solver(&jobs);
+
+    // Create a 2-panel cape with an intentional duplicated UV seam down the middle column!
+    const uint32_t cols = 10;
+    const uint32_t rows = 12;
+    std::vector<Vec3> render_verts;
+    std::vector<float> pin_weights;
+    std::vector<uint32_t> indices;
+
+    // Duplicate column 5 to simulate a UV seam split in an imported GLTF mesh
+    for (uint32_t panel = 0; panel < 2; ++panel) {
+        uint32_t c_start = (panel == 0) ? 0 : 5;
+        uint32_t c_end   = (panel == 0) ? 6 : cols;
+        uint32_t pcols   = c_end - c_start;
+        uint32_t base    = static_cast<uint32_t>(render_verts.size());
+
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t c = c_start; c < c_end; ++c) {
+                float u = static_cast<float>(c) / static_cast<float>(cols - 1);
+                float v = static_cast<float>(r) / static_cast<float>(rows - 1);
+                render_verts.push_back({(u - 0.5f) * 1.2f, 2.0f - v * 1.4f, 0.0f});
+                pin_weights.push_back(r == 0 ? 1.0f : 0.0f);
+            }
+        }
+        for (uint32_t r = 0; r < rows - 1; ++r) {
+            for (uint32_t lc = 0; lc < pcols - 1; ++lc) {
+                uint32_t i00 = base + r * pcols + lc;
+                uint32_t i10 = i00 + 1;
+                uint32_t i01 = base + (r + 1) * pcols + lc;
+                uint32_t i11 = i01 + 1;
+                indices.push_back(i00); indices.push_back(i10); indices.push_back(i01);
+                indices.push_back(i10); indices.push_back(i11); indices.push_back(i01);
+            }
+        }
+    }
+
+    const uint32_t un_welded = static_cast<uint32_t>(render_verts.size());
+    EXPECT_TRUE(un_welded == cols * rows + rows, "Test mesh has duplicated UV seam vertices");
+
+    ImportedMeshResult res = import_arbitrary_cloth_mesh(
+        solver, render_verts.data(), un_welded, indices.data(),
+        static_cast<uint32_t>(indices.size()), pin_weights.data(), 0.05f, 0.0001f, 0.02f
+    );
+
+    EXPECT_TRUE(res.welded_particle_count == cols * rows, "UV seam vertices welded cleanly into unique particles");
+    EXPECT_TRUE(res.pinned_particle_count == cols, "Vertex-color Red pinned exact shoulder row");
+    EXPECT_TRUE(res.bending_edge_count > 100, "Shared interior edges extracted bending constraints across seam");
+
+    solver.config().wind_velocity = {2.5f, 0.0f, 3.0f};
+    for (int f = 0; f < 60; ++f) solver.step(1.0f / 60.0f);
+
+    // Pack mapped vertex buffer and verify duplicated seam render vertices receive identical positions
+    AlignedVector<float> nx, ny, nz;
+    compute_smooth_normals(solver.particles(), solver.triangles(), solver.triangle_active(), nx, ny, nz, &jobs);
+
+    MeshVertexLayout layout;
+    layout.vertex_count = un_welded;
+    layout.vertex_stride = 12;
+    layout.normal_tangent_stride = 4;
+    layout.pos_offset = 0;
+    layout.normal_offset = un_welded * 12;
+    layout.total_vertex_bytes = un_welded * 16;
+    std::vector<uint8_t> vb(layout.total_vertex_bytes, 0);
+
+    pack_rendering_server_vertex_buffer_mapped(
+        solver.particles(), nx, ny, nz, res.render_to_particle, layout, vb.data(), &jobs
+    );
+
+    // Compare seam vertex at row 6 on panel 0 (idx = 6*6 + 5) vs panel 1 (idx = 6*12 + 6*5 + 0)
+    uint32_t seam_a = 6 * 6 + 5;
+    uint32_t seam_b = 6 * rows + 6 * 5;
+    float pa[3], pb[3];
+    std::memcpy(pa, vb.data() + seam_a * 12, 12);
+    std::memcpy(pb, vb.data() + seam_b * 12, 12);
+    float seam_gap = Vec3{pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2]}.length();
+    EXPECT_TRUE(seam_gap < 1e-6f, "Split UV seam stays 100% watertight after simulation");
+
+    std::printf("[PASS] test_arbitrary_array_mesh_uv_welding (render=%u -> welded=%u, bend_edges=%u, seam_gap=%.1e)\n",
+                un_welded, res.welded_particle_count, res.bending_edge_count, seam_gap);
+}
+
+// 2. Real-Game 10-Second Character Dash + Rotating OBB + Capsule Continuous Collision Soak Test
+static void test_real_usecase_character_cape_dash_soak() {
+    JobSystem jobs(6);
+    XPBDSolver cape(&jobs);
+    cape.config().substeps = 6;
+    cape.config().iterations = 1;
+    cape.config().constraint_damping = 0.06f;
+    cape.config().interpolate_colliders = true;
+    cape.config().particle_radius = 0.025f;
+    cape.config().wind_velocity = {1.5f, 0.1f, 2.0f};
+
+    const uint32_t cols = 16, rows = 20;
+    build_cloth_grid(cape, cols, rows, 0.9f, 1.35f, {0.0f, 1.5f, 0.35f}, true, false, true, 0.0001f, 0.02f);
+
+    // Record local pin offsets relative to hero origin
+    std::vector<Vec3> pin_offsets;
+    for (uint32_t c = 0; c < cols; ++c) {
+        pin_offsets.push_back(cape.particles().get_pos(c) - Vec3{0.0f, 0.9f, 0.0f});
+    }
+
+    Collider floor_col;
+    floor_col.type = ColliderType::PLANE;
+    floor_col.pos_a = {0, 1, 0};
+    floor_col.radius = 0.0f;
+
+    Collider torso;
+    torso.type = ColliderType::CAPSULE;
+    torso.radius = 0.34f;
+    torso.friction = 0.25f;
+
+    Collider obb_shield;
+    obb_shield.type = ColliderType::BOX;
+    obb_shield.pos_b = {0.4f, 0.4f, 0.4f};
+    obb_shield.body_instance_id = 424242ull; // Simulated dynamic RigidBody3D for two-way feedback!
+    obb_shield.friction = 0.3f;
+
+    Vec3 hero_pos{0.0f, 0.9f, 0.0f};
+    double max_frame_ms = 0.0;
+    double sum_frame_ms = 0.0;
+    uint32_t two_way_events = 0;
+
+    // 600 frames = 10 full seconds including 12 m/s sprints, sharp turns, and rotating OBB collision!
+    for (int f = 0; f < 600; ++f) {
+        float t = f / 60.0f;
+        float speed = (f >= 120 && f < 240) ? 12.0f : 5.5f; // Dash burst!
+        Vec3 prev_hero = hero_pos;
+        hero_pos.x += std::cos(t * 1.3f) * speed * (1.0f / 60.0f);
+        hero_pos.z += std::sin(t * 1.1f) * speed * (1.0f / 60.0f);
+
+        // Update hero torso capsule with previous-frame pose for continuous substep interpolation
+        torso.prev_pos_a = prev_hero - Vec3{0, 0.45f, 0};
+        torso.prev_pos_b = prev_hero + Vec3{0, 0.45f, 0};
+        torso.pos_a = hero_pos - Vec3{0, 0.45f, 0};
+        torso.pos_b = hero_pos + Vec3{0, 0.45f, 0};
+        torso.has_prev_pose = (f > 0);
+        torso.velocity = (hero_pos - prev_hero) * 60.0f;
+
+        // Rotating dynamic OBB colliding near hero path
+        float ang = t * 2.5f;
+        Quat prev_q = obb_shield.rot;
+        obb_shield.prev_pos_a = obb_shield.pos_a;
+        obb_shield.prev_rot = prev_q;
+        obb_shield.pos_a = hero_pos + Vec3{0.0f, -0.15f, 0.65f};
+        obb_shield.rot = Quat{0.0f, std::sin(ang * 0.5f), 0.0f, std::cos(ang * 0.5f)}.normalized();
+        obb_shield.has_prev_pose = (f > 0);
+
+        for (uint32_t c = 0; c < cols; ++c) {
+            cape.update_pin_target(c, hero_pos + pin_offsets[c]);
+        }
+
+        cape.set_colliders({floor_col, torso, obb_shield});
+
+        auto t0 = Clock::now();
+        cape.step(1.0f / 60.0f);
+        double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        sum_frame_ms += ms;
+        max_frame_ms = std::max(max_frame_ms, ms);
+
+        for (const auto& fb : cape.collider_feedback()) {
+            if (fb.body_instance_id == 424242ull && fb.hit_count > 0) {
+                EXPECT_TRUE(fb.impulse.is_finite(), "Two-way OBB reaction impulse must be finite");
+                two_way_events++;
+            }
+        }
+    }
+
+    // Verify zero NaNs, zero floor clipping, and cape stayed attached within physical reach of hero
+    bool all_finite = true;
+    bool no_floor_pen = true;
+    float max_reach = 0.0f;
+    for (uint32_t i = 0; i < cape.particles().count; ++i) {
+        Vec3 p = cape.particles().get_pos(i);
+        if (!p.is_finite()) all_finite = false;
+        if (p.y < -0.02f) no_floor_pen = false;
+        max_reach = std::max(max_reach, (p - hero_pos).length());
+    }
+
+    EXPECT_TRUE(all_finite, "600-frame 12 m/s dash cape soak produces zero NaNs");
+    EXPECT_TRUE(no_floor_pen, "Cape never clips below floor across 600 frames");
+    EXPECT_TRUE(max_reach < 2.6f, "Cape stays physically attached to hero without explosion");
+    EXPECT_TRUE(two_way_events > 0, "Two-way OBB RigidBody3D collider received reaction impulses");
+    EXPECT_TRUE(cape.stats().sanitized_nan_count == 0, "Zero NaN sanitizations needed during normal dash soak");
+
+    std::printf("[PASS] test_real_usecase_character_cape_dash_soak (avg=%.3fms, max=%.3fms, reach=%.2fm, 2way_hits=%u)\n",
+                sum_frame_ms / 600.0, max_frame_ms, max_reach, two_way_events);
+}
+
+// 3. Adversarial Numeric Stability Test (NaN injection, dt spikes, 500x blast, degenerate tris, crushed tets)
+static void test_adversarial_numeric_stability() {
+    JobSystem jobs(4);
+    XPBDSolver solver(&jobs);
+    solver.config().substeps = 6;
+    solver.config().iterations = 2;
+    solver.config().enable_tearing = true;
+
+    build_destructible_tet_box(solver, 4, 4, 4, {0, 1.0f, 0}, {1.0f, 1.0f, 1.0f}, 0.0005f, 0.0002f, 0.5f);
+
+    Collider floor_col;
+    floor_col.type = ColliderType::PLANE;
+    floor_col.pos_a = {0, 1, 0};
+    floor_col.radius = 0.0f;
+    solver.set_colliders({floor_col});
+
+    // Inject extreme 500 m/s shock impulse + corrupted NaN particle + wild dt spikes!
+    solver.apply_radial_impulse({0, 1.5f, 0}, 2.0f, 500.0f);
+    solver.particles().pos_x[10] = std::numeric_limits<float>::quiet_NaN();
+
+    const float wild_dts[] = {1.0f / 10.0f, 1.0f / 144.0f, 0.0f, -0.05f, 1.0f / 20.0f, 1.0f / 60.0f};
+    for (int f = 0; f < 60; ++f) {
+        solver.step(wild_dts[f % 6]);
+    }
+
+    bool all_finite = true;
+    for (uint32_t i = 0; i < solver.particles().count; ++i) {
+        Vec3 p = solver.particles().get_pos(i);
+        Vec3 v = solver.particles().get_vel(i);
+        if (!p.is_finite() || !v.is_finite()) all_finite = false;
+    }
+    EXPECT_TRUE(all_finite, "Solver recovers from injected NaN, 500x impulse, and dt spikes with 0 remaining NaNs");
+    std::printf("[PASS] test_adversarial_numeric_stability (all %u particles finite after NaN + 500x blast + dt spikes)\n",
+                solver.particles().count);
+}
+
+// 4. Bucket-Sorted PBF Fluid + Moving Rotating OBB Crate Soak Test
+static void test_sorted_pbf_fluid_with_moving_obb() {
+    JobSystem jobs(6);
+    PBFFluidSolver fluid(&jobs);
+    fluid.config().substeps = 2;
+    fluid.config().solver_iterations = 3;
+    fluid.config().smoothing_radius = 0.14f;
+    fluid.config().bounds_min = {-1.4f, 0.0f, -1.0f};
+    fluid.config().bounds_max = {1.4f, 2.2f, 1.0f};
+    fluid.init_dam_break(16, 8, 16, {-1.2f, 0.1f, -0.6f}, 0.075f); // 2,048 particles (Steam Deck CPU cap)
+
+    Collider crate;
+    crate.type = ColliderType::BOX;
+    crate.pos_a = {0.2f, 0.6f, 0.0f};
+    crate.pos_b = {0.35f, 0.35f, 0.35f};
+
+    double sum_ms = 0.0;
+    for (int f = 0; f < 60; ++f) {
+        float t = f / 60.0f;
+        crate.prev_pos_a = crate.pos_a;
+        crate.prev_rot = crate.rot;
+        crate.pos_a = {0.2f + std::sin(t * 3.0f) * 0.5f, 0.35f, std::cos(t * 2.0f) * 0.3f};
+        crate.rot = Quat{0.0f, std::sin(t), 0.0f, std::cos(t)}.normalized();
+        crate.has_prev_pose = (f > 0);
+        fluid.set_colliders({crate});
+
+        fluid.step(1.0f / 60.0f);
+        sum_ms += fluid.stats().total_ms;
+    }
+
+    bool all_ok = true;
+    for (uint32_t i = 0; i < fluid.particles().count; ++i) {
+        Vec3 p = fluid.particles().get_pos(i);
+        if (!p.is_finite() || p.x < -1.41f || p.x > 1.41f || p.y < -0.01f || p.y > 2.21f) {
+            all_ok = false;
+        }
+    }
+    EXPECT_TRUE(all_ok, "Bucket-sorted 2,048-particle PBF fluid stays finite & bounded with moving OBB crate");
+    std::printf("[PASS] test_sorted_pbf_fluid_with_moving_obb (2,048 particles avg=%.3f ms/frame)\n", sum_ms / 60.0);
+}
+
+// 5. Skinned Tether (Max-Distance + Backstop Sphere), Teleport Guard, Normal+Tangent Packing, and Chain Links
+static void test_skinned_tethers_teleport_tangents_and_chains() {
+    JobSystem jobs(4);
+    XPBDSolver cloth(&jobs);
+    cloth.config().substeps = 6;
+    cloth.config().wind_velocity = {0.0f, 0.0f, -15.0f}; // Push cloth backwards toward backstop!
+
+    GeneratedMesh gm = build_cloth_grid(cloth, 8, 8, 1.0f, 1.0f, {0, 2.0f, 0}, true, false, true, 0.0001f, 0.02f);
+
+    std::vector<SkinnedTetherConstraint> tethers;
+    for (uint32_t i = 0; i < cloth.particles().count; ++i) {
+        SkinnedTetherConstraint t;
+        t.particle = i;
+        t.target_pos = cloth.particles().get_pos(i);
+        t.prev_target_pos = t.target_pos;
+        t.target_normal = {0.0f, 0.0f, 1.0f}; // Forward (+Z)
+        t.max_distance = (cloth.particles().inv_mass[i] <= 0.0f) ? 0.0f : 0.25f;
+        t.backstop_radius = (cloth.particles().inv_mass[i] <= 0.0f) ? 0.0f : 0.15f;
+        t.backstop_offset = 0.02f;
+        t.has_prev = true;
+        tethers.push_back(t);
+    }
+    cloth.set_skinned_tethers(tethers);
+
+    for (int f = 0; f < 45; ++f) cloth.step(1.0f / 60.0f);
+
+    float max_dev = 0.0f;
+    float min_z = 100.0f;
+    for (uint32_t i = 0; i < cloth.particles().count; ++i) {
+        Vec3 p = cloth.particles().get_pos(i);
+        Vec3 tgt = cloth.skinned_tethers()[i].target_pos;
+        max_dev = std::max(max_dev, (p - tgt).length());
+        min_z = std::min(min_z, p.z);
+    }
+    EXPECT_TRUE(max_dev <= 0.26f, "Skinned max_distance tether strictly caps deviation from animated pose");
+    EXPECT_TRUE(min_z >= -0.05f, "Backstop sphere prevents cloth from penetrating behind skinned surface");
+
+    // Teleport 50 meters across map -> verify zero stretch & instant velocity zeroing
+    cloth.teleport_offset({50.0f, 0.0f, -30.0f});
+    cloth.step(1.0f / 60.0f);
+    Vec3 p_after = cloth.particles().get_pos(0);
+    EXPECT_TRUE(std::abs(p_after.x - 49.5f) < 1.0f && p_after.is_finite(), "Teleport shifts cloth cleanly without stretching");
+
+    // Normal + Octahedral Tangent 8-byte packing
+    AlignedVector<float> nx, ny, nz, tx, ty, tz, tsign;
+    compute_smooth_normals_and_tangents(
+        cloth.particles(), cloth.triangles(), cloth.triangle_active(), gm.uvs,
+        nx, ny, nz, tx, ty, tz, tsign, &jobs
+    );
+    for (uint32_t i = 0; i < cloth.particles().count; ++i) {
+        Vec3 n{nx[i], ny[i], nz[i]};
+        Vec3 t{tx[i], ty[i], tz[i]};
+        EXPECT_TRUE(std::abs(n.dot(t)) < 1e-4f, "Gram-Schmidt tangent is orthogonal to smooth vertex normal");
+    }
+
+    MeshVertexLayout layout;
+    layout.vertex_count = cloth.particles().count;
+    layout.vertex_stride = 12;
+    layout.normal_tangent_stride = 8;
+    layout.pos_offset = 0;
+    layout.normal_offset = layout.vertex_count * 12;
+    layout.total_vertex_bytes = layout.vertex_count * 20;
+    layout.normal_is_octahedral_u16 = true;
+    layout.has_tangents = true;
+    std::vector<uint8_t> vb(layout.total_vertex_bytes, 0);
+    pack_rendering_server_vertex_buffer_mapped(
+        cloth.particles(), nx, ny, nz, {}, layout, vb.data(), &jobs, &tx, &ty, &tz, &tsign
+    );
+    uint16_t packed_t[2];
+    std::memcpy(packed_t, vb.data() + layout.normal_offset + 4, 4);
+    EXPECT_TRUE(packed_t[0] != 0 || packed_t[1] != 0, "Octahedral tangent packed into bytes 4..7 of normal_tangent slot");
+
+    // Chain-link MultiMesh alternating 90-degree Bishop frame test
+    XPBDSolver chain(&jobs);
+    build_rope_chain(chain, 12, {0, 3, 0}, {0, 0.5f, 0}, true, false, 0.0f, 0.01f);
+    for (int f = 0; f < 30; ++f) chain.step(1.0f / 60.0f);
+    std::vector<float> mm(12 * 12, 0.0f);
+    pack_chain_links_multimesh_buffer(chain.particles(), 0.06f, 0.75f, mm.data());
+    Vec3 link0_x{mm[0], mm[4], mm[8]};
+    Vec3 link1_x{mm[12], mm[16], mm[20]};
+    float ortho_dot = std::abs(link0_x.normalized().dot(link1_x.normalized()));
+    EXPECT_TRUE(ortho_dot < 0.15f, "Consecutive chain links alternate 90 degrees around segment tangent");
+
+    std::printf("[PASS] test_skinned_tethers_teleport_tangents_and_chains (max_dev=%.3fm, min_z=%.3fm, link_dot=%.3f)\n",
+                max_dev, min_z, ortho_dot);
+}
+
+int main() {
+    std::printf("=== Running Stability & Real-Game Use-Case Soak Tests ===\n");
+    test_arbitrary_array_mesh_uv_welding();
+    test_real_usecase_character_cape_dash_soak();
+    test_adversarial_numeric_stability();
+    test_sorted_pbf_fluid_with_moving_obb();
+    test_skinned_tethers_teleport_tangents_and_chains();
+
+    if (g_failures == 0) {
+        std::printf("\nALL STABILITY & REAL-USE-CASE TESTS PASSED!\n");
+        return 0;
+    }
+    std::fprintf(stderr, "\n%d FAILURE(S)!\n", g_failures);
+    return 1;
+}

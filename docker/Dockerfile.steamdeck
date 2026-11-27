@@ -1,0 +1,22 @@
+# Steam Deck (SteamOS 3 / Linux x86_64) reproducible GDExtension build image.
+# Uses Ubuntu 22.04 (glibc 2.35) so binaries run cleanly on SteamOS 3 (Arch Linux / Steam Runtime 3 Sniper).
+FROM --platform=linux/amd64 ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    clang \
+    lld \
+    cmake \
+    ninja-build \
+    python3 \
+    git \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV CC=clang
+ENV CXX=clang++
+
+WORKDIR /workspace
+CMD ["bash", "scripts/build_steamdeck.sh", "--native"]
