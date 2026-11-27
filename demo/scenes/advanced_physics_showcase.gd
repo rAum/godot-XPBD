@@ -61,21 +61,40 @@ func _build_jiggle_skeleton() -> void:
 
 	plume_skel.reset_bone_poses()
 
-	# Visual capsules attached to each jiggle bone so you can see the secondary bone dynamics live!
+	# Visual capsules attached to each jiggle bone, updated via skeleton_updated (right AFTER SkeletonModifier3D runs!)
 	var plume_mat := StandardMaterial3D.new()
 	plume_mat.albedo_color = Color(0.95, 0.26, 0.34)
-	plume_mat.roughness = 0.42
+	plume_mat.roughness = 0.38
 	for b_idx in _plume_bone_indices:
 		var mi := MeshInstance3D.new()
 		var cm := CapsuleMesh.new()
-		cm.radius = 0.075
-		cm.height = 0.28
+		cm.radius = 0.068
+		cm.height = 0.32
 		mi.mesh = cm
 		mi.material_override = plume_mat
 		plume_skel.add_child(mi)
 		_plume_visuals.append(mi)
 
+	plume_skel.skeleton_updated.connect(_sync_plume_visuals)
 	jiggle_mod.rebuild_chains()
+	_sync_plume_visuals()
+
+func _sync_plume_visuals() -> void:
+	for i in range(_plume_bone_indices.size()):
+		var b_idx: int = _plume_bone_indices[i]
+		var gp: Transform3D = plume_skel.get_bone_global_pose(b_idx)
+		var children: PackedInt32Array = plume_skel.get_bone_children(b_idx)
+		if not children.is_empty():
+			var c_origin: Vector3 = plume_skel.get_bone_global_pose(children[0]).origin
+			var seg: Vector3 = c_origin - gp.origin
+			if seg.length_squared() > 0.0001:
+				var y_axis: Vector3 = seg.normalized()
+				var ref_x: Vector3 = Vector3.RIGHT if absf(y_axis.dot(Vector3.RIGHT)) < 0.9 else Vector3.FORWARD
+				var z_axis: Vector3 = ref_x.cross(y_axis).normalized()
+				var x_axis: Vector3 = y_axis.cross(z_axis).normalized()
+				_plume_visuals[i].transform = Transform3D(Basis(x_axis, y_axis, z_axis), gp.origin + seg * 0.5)
+				continue
+		_plume_visuals[i].transform = gp * Transform3D(Basis.IDENTITY, Vector3(0.0, 0.14, 0.0))
 
 func _build_ragdoll_skeleton() -> void:
 	# 10-bone articulated humanoid rig (Pelvis -> Spine -> Head + Arms + Legs)
@@ -165,15 +184,9 @@ func _reset_all() -> void:
 func _process(delta: float) -> void:
 	_time += delta
 
-	# Animate the Jiggle Rig head bobbing & swaying cleanly so secondary bones whip behind it!
-	jiggle_root.position = Vector3(-3.1 + sin(_time * 3.1) * 0.65, 1.55 + absf(sin(_time * 6.2)) * 0.18, cos(_time * 2.1) * 0.25)
-	jiggle_root.rotation = Vector3(sin(_time * 2.4) * 0.15, sin(_time * 3.1) * 0.55, cos(_time * 3.1) * 0.22)
-
-	# Sync visual capsules to the modified Skeleton3D bone global poses
-	for i in range(_plume_bone_indices.size()):
-		var b_idx: int = _plume_bone_indices[i]
-		var gp: Transform3D = plume_skel.get_bone_global_pose(b_idx)
-		_plume_visuals[i].transform = gp * Transform3D(Basis.IDENTITY, Vector3(0.0, 0.11, 0.0))
+	# Animate the Jiggle Rig head bobbing & swaying briskly so secondary bones whip in juicy S-curves!
+	jiggle_root.position = Vector3(-3.1 + sin(_time * 4.2) * 0.72, 1.55 + absf(sin(_time * 8.4)) * 0.22, cos(_time * 2.6) * 0.28)
+	jiggle_root.rotation = Vector3(sin(_time * 3.0) * 0.18, sin(_time * 4.2) * 0.55, cos(_time * 4.2) * 0.26)
 
 	var tel: Dictionary = world.get_telemetry()
 	var js: Dictionary = jiggle_mod.get_stats()

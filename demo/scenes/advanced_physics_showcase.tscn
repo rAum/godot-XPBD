@@ -79,11 +79,11 @@ shape = SubResource("SphereShape3D_head")
 
 [node name="XPBDSkeletonJiggle3D" type="XPBDSkeletonJiggle3D" parent="XPBDWorld3D/JiggleRigRoot/PlumeSkeleton"]
 root_bones = PackedStringArray("Plume_0", "EarL_0", "EarR_0")
-stiffness = 0.28
-damping = 0.45
+stiffness = 0.22
+damping = 0.35
 gravity_scale = 0.85
-wind_scale = 1.2
-max_angle_deg = 60.0
+wind_scale = 1.4
+max_angle_deg = 42.0
 tip_length = 0.28
 
 [node name="PressureBall" type="XPBDSoftBody3D" parent="XPBDWorld3D"]

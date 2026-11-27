@@ -107,6 +107,7 @@ void XPBDSkeletonJiggle3D::rebuild_chains() {
     nodes_.clear();
     Skeleton3D* skel = get_skeleton();
     if (!skel) return;
+    skel->force_update_all_bone_transforms();
 
     XPBDWorld3D* world = XPBDWorld3D::find_world(this);
     solver_ = std::make_unique<XPBDSolver>(world ? world->job_system() : nullptr);
@@ -210,17 +211,24 @@ void XPBDSkeletonJiggle3D::_process_modification_with_delta(double p_delta) {
         }
     }
 
-    // Update pin constraints: root = hard pin (0), children = pose-matching compliance controlled by stiffness
+    // Update pin constraints: root = hard pin (0), children = tapered pose-matching compliance (stiffer near root, whippy toward tip!)
     solver_->clear_pins();
-    const float child_comp = (stiffness_ > 1e-4f)
-        ? (0.0004f / std::max(stiffness_ * stiffness_, 1e-4f))
+    const float base_comp = (stiffness_ > 1e-4f)
+        ? (0.00025f / std::max(stiffness_ * stiffness_, 1e-4f))
         : 1e6f;
+    std::vector<int> node_depth(nodes_.size(), 0);
     for (size_t i = 0; i < nodes_.size(); ++i) {
         const auto& n = nodes_[i];
         if (n.parent_node < 0) {
+            node_depth[i] = 0;
             solver_->add_pin_constraint(n.particle_idx, to_vec3(anim_world_pos[i]), 0.0f);
-        } else if (stiffness_ > 1e-4f) {
-            solver_->add_pin_constraint(n.particle_idx, to_vec3(anim_world_pos[i]), child_comp);
+        } else {
+            node_depth[i] = node_depth[n.parent_node] + 1;
+            if (stiffness_ > 1e-4f) {
+                // Smoothly loosen stiffness toward chain tips for natural S-curve follow-through!
+                float depth_scale = 1.0f + 0.65f * static_cast<float>(node_depth[i] - 1);
+                solver_->add_pin_constraint(n.particle_idx, to_vec3(anim_world_pos[i]), base_comp * depth_scale);
+            }
         }
     }
 
@@ -230,32 +238,13 @@ void XPBDSkeletonJiggle3D::_process_modification_with_delta(double p_delta) {
         world->report_node_step_ms(last_step_ms_);
     }
 
-    // Enforce per-bone cone angle limit & exact rest length top-down, then write rotations back to Skeleton3D
+    // Enforce per-bone cone angle limit relative to parent's simulated frame & exact rest length top-down,
+    // then aim each parent bone toward its simulated child particle!
     const float max_rad = max_angle_deg_ * kDegToRad;
     const float influence = std::clamp(get_influence(), 0.0f, 1.0f);
 
-    // Track simulated global poses in Skeleton3D space so multi-link chains propagate cleanly
     std::vector<Transform3D> sim_bone_gp = anim_bone_gp;
 
-    // First, clamp each non-root particle to its parent's cone around the animated bone direction
-    for (size_t i = 0; i < nodes_.size(); ++i) {
-        const auto& n = nodes_[i];
-        if (n.parent_node < 0) continue;
-
-        Vec3 p_parent = solver_->particles().get_pos(nodes_[n.parent_node].particle_idx);
-        Vec3 p_cur = solver_->particles().get_pos(n.particle_idx);
-        Vec3 diff = p_cur - p_parent;
-        float dist = diff.length();
-        if (dist < 1e-5f) continue;
-
-        Vector3 anim_dir_w = (anim_world_pos[i] - anim_world_pos[n.parent_node]).normalized();
-        Vec3 clamped_dir = clamp_to_cone(diff / dist, to_vec3(anim_dir_w), max_rad);
-        float target_len = (stretch_compliance_ <= 1e-6f) ? n.rest_length : dist;
-        Vec3 fixed_p = p_parent + clamped_dir * target_len;
-        solver_->particles().set_pos(n.particle_idx, fixed_p);
-    }
-
-    // Second, aim each parent bone toward its simulated child particle using shortest-arc quaternion rotation
     for (size_t i = 0; i < nodes_.size(); ++i) {
         const auto& child = nodes_[i];
         if (child.parent_node < 0) continue;
@@ -264,15 +253,28 @@ void XPBDSkeletonJiggle3D::_process_modification_with_delta(double p_delta) {
         int32_t pbone = nodes_[pi].bone_idx;
         if (pbone < 0) continue;
 
+        // 1. Clamp child particle into cone around parent's CURRENT simulated rest direction (enables smooth multi-bone S-curves!)
         Transform3D parent_gp = sim_bone_gp[pi];
+        Vec3 p_parent = to_vec3(skel_xform.xform(parent_gp.origin));
+        Vec3 p_cur = solver_->particles().get_pos(child.particle_idx);
+        Vec3 diff = p_cur - p_parent;
+        float dist = diff.length();
+        if (dist < 1e-5f) continue;
+
+        Vector3 parent_rest_dir_skel = parent_gp.basis.xform(child.rest_dir_in_parent).normalized();
+        Vec3 cone_axis_w = to_vec3(skel_xform.basis.xform(parent_rest_dir_skel)).normalized();
+        Vec3 clamped_dir_w = clamp_to_cone(diff / dist, cone_axis_w, max_rad);
+        float target_len = (stretch_compliance_ <= 1e-6f) ? child.rest_length : dist;
+        Vec3 fixed_p = p_parent + clamped_dir_w * target_len;
+        solver_->particles().set_pos(child.particle_idx, fixed_p);
+
+        // 2. Aim parent bone toward simulated child particle using shortest-arc quaternion rotation
         Vector3 parent_pos_skel = parent_gp.origin;
-        Vector3 child_pos_skel = inv_skel.xform(to_godot(solver_->particles().get_pos(child.particle_idx)));
-
-        Vector3 anim_dir_skel = parent_gp.basis.xform(child.rest_dir_in_parent).normalized();
+        Vector3 child_pos_skel = inv_skel.xform(to_godot(fixed_p));
         Vector3 sim_dir_skel = (child_pos_skel - parent_pos_skel).normalized();
-        if (anim_dir_skel.length_squared() < 1e-6f || sim_dir_skel.length_squared() < 1e-6f) continue;
+        if (parent_rest_dir_skel.length_squared() < 1e-6f || sim_dir_skel.length_squared() < 1e-6f) continue;
 
-        Quat q_delta = Quat::from_to(to_vec3(anim_dir_skel), to_vec3(sim_dir_skel));
+        Quat q_delta = Quat::from_to(to_vec3(parent_rest_dir_skel), to_vec3(sim_dir_skel));
         Quaternion g_delta(q_delta.x, q_delta.y, q_delta.z, q_delta.w);
         Quaternion orig_q = parent_gp.basis.get_rotation_quaternion();
         Quaternion new_q = (g_delta * orig_q).normalized();
@@ -282,11 +284,12 @@ void XPBDSkeletonJiggle3D::_process_modification_with_delta(double p_delta) {
         sim_bone_gp[pi] = final_gp;
         skel->set_bone_global_pose(pbone, final_gp);
 
-        // Update child bone origin to stay attached to rotated parent
+        // 3. Propagate attached origin & rotation down to child bone so the whole chain flows continuously
         if (child.bone_idx >= 0) {
             Vector3 attached_child_origin = final_gp.xform(child.local_offset_from_parent);
-            Quaternion child_rot = (g_delta * anim_bone_gp[i].basis.get_rotation_quaternion()).normalized();
-            sim_bone_gp[i] = Transform3D(Basis(anim_bone_gp[i].basis.get_rotation_quaternion().slerp(child_rot, influence)), attached_child_origin);
+            Quaternion child_orig_q = anim_bone_gp[i].basis.get_rotation_quaternion();
+            Quaternion child_rot = (g_delta * child_orig_q).normalized();
+            sim_bone_gp[i] = Transform3D(Basis(child_orig_q.slerp(child_rot, influence)), attached_child_origin);
             skel->set_bone_global_pose(child.bone_idx, sim_bone_gp[i]);
         }
     }
