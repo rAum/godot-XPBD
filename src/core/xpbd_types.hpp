@@ -231,6 +231,7 @@ struct DestructionQualitySettings {
     bool enable_dynamic_static_crushing = true; // Falling roofs crush intact lower floors/walls via SAT
     bool enable_walkable_rubble_colliders = true; // Bake settled heavy rubble into PhysicsServer3D static cover
     bool enable_rebar_spawning = true;
+    bool use_convex_physics_shapes = true;        // Tight Voronoi convex hulls in PhysicsServer3D (boxes on LOW_END)
     uint32_t max_kinematic_physics_bodies = 16;   // Active falling islands mirrored into PhysicsServer3D for players/enemies
     uint32_t equilibrium_iterations = 18;
     uint32_t max_active_physical_islands = 88;
@@ -247,6 +248,7 @@ struct DestructionQualitySettings {
                 s.enable_dynamic_static_crushing = false;
                 s.enable_walkable_rubble_colliders = false;
                 s.enable_rebar_spawning = false;
+                s.use_convex_physics_shapes = false;
                 s.max_kinematic_physics_bodies = 4;
                 s.equilibrium_iterations = 10;
                 s.max_active_physical_islands = 40;
@@ -259,6 +261,7 @@ struct DestructionQualitySettings {
                 s.enable_dynamic_static_crushing = true;
                 s.enable_walkable_rubble_colliders = true;
                 s.enable_rebar_spawning = true;
+                s.use_convex_physics_shapes = true;
                 s.max_kinematic_physics_bodies = 16;
                 s.equilibrium_iterations = 18;
                 s.max_active_physical_islands = 88;
@@ -271,6 +274,7 @@ struct DestructionQualitySettings {
                 s.enable_dynamic_static_crushing = true;
                 s.enable_walkable_rubble_colliders = true;
                 s.enable_rebar_spawning = true;
+                s.use_convex_physics_shapes = true;
                 s.max_kinematic_physics_bodies = 32;
                 s.equilibrium_iterations = 24;
                 s.max_active_physical_islands = 192;

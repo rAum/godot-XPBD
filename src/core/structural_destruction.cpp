@@ -1101,14 +1101,99 @@ uint32_t StructuralDestructionSolver::process_dynamic_collider_impacts(
     return total_broken;
 }
 
+float damage_multiplier(DestructionMaterialType mat, DamageType dmg) {
+    switch (dmg) {
+        case DamageType::GENERIC:
+            return 1.0f;
+        case DamageType::EXPLOSIVE:
+            switch (mat) {
+                case DestructionMaterialType::GLASS:
+                case DestructionMaterialType::ICE:
+                case DestructionMaterialType::CRYSTAL:     return 1.65f;
+                case DestructionMaterialType::WOOD:
+                case DestructionMaterialType::COBBLESTONE: return 1.25f;
+                case DestructionMaterialType::STEEL:       return 0.45f;
+                default:                                   return 1.0f;
+            }
+        case DamageType::BLUNT:
+            switch (mat) {
+                case DestructionMaterialType::CRYSTAL:
+                case DestructionMaterialType::ICE:
+                case DestructionMaterialType::GLASS:       return 1.85f;
+                case DestructionMaterialType::STONE:
+                case DestructionMaterialType::BRICK:
+                case DestructionMaterialType::COBBLESTONE:
+                case DestructionMaterialType::CONCRETE:    return 1.35f;
+                case DestructionMaterialType::WOOD:
+                case DestructionMaterialType::TIMBER_LOG:  return 0.90f;
+                case DestructionMaterialType::STEEL:       return 0.45f;
+                default:                                   return 1.0f;
+            }
+        case DamageType::SLASH:
+            switch (mat) {
+                case DestructionMaterialType::WOOD:        return 1.55f;
+                case DestructionMaterialType::TIMBER_LOG:  return 1.25f;
+                case DestructionMaterialType::ICE:
+                case DestructionMaterialType::GLASS:       return 1.20f;
+                case DestructionMaterialType::CRYSTAL:     return 0.70f;
+                case DestructionMaterialType::BRICK:
+                case DestructionMaterialType::COBBLESTONE: return 0.22f;
+                case DestructionMaterialType::STONE:
+                case DestructionMaterialType::CONCRETE:
+                case DestructionMaterialType::STEEL:       return 0.10f;
+                default:                                   return 0.5f;
+            }
+        case DamageType::PIERCE:
+            switch (mat) {
+                case DestructionMaterialType::GLASS:
+                case DestructionMaterialType::ICE:         return 1.45f;
+                case DestructionMaterialType::WOOD:        return 0.85f;
+                case DestructionMaterialType::TIMBER_LOG:  return 0.55f;
+                case DestructionMaterialType::CRYSTAL:     return 0.95f;
+                default:                                   return 0.12f;
+            }
+        case DamageType::FIRE:
+            switch (mat) {
+                case DestructionMaterialType::ICE:         return 2.25f; // Melts ice fast!
+                case DestructionMaterialType::WOOD:        return 1.25f;
+                case DestructionMaterialType::TIMBER_LOG:  return 1.05f;
+                case DestructionMaterialType::GLASS:       return 0.65f;
+                default:                                   return 0.25f;
+            }
+        case DamageType::FROST:
+            switch (mat) {
+                case DestructionMaterialType::ICE:         return 0.12f; // Frost spares ice!
+                case DestructionMaterialType::GLASS:
+                case DestructionMaterialType::CRYSTAL:     return 1.15f;
+                case DestructionMaterialType::STONE:
+                case DestructionMaterialType::BRICK:       return 0.65f;
+                default:                                   return 0.45f;
+            }
+        case DamageType::ARCANE:
+            switch (mat) {
+                case DestructionMaterialType::CRYSTAL:     return 2.30f; // Shatters mana crystals!
+                case DestructionMaterialType::ICE:
+                case DestructionMaterialType::GLASS:       return 1.45f;
+                case DestructionMaterialType::STEEL:       return 0.85f;
+                default:                                   return 1.15f;
+            }
+    }
+    return 1.0f;
+}
+
 uint32_t StructuralDestructionSolver::apply_blast(
     const Vec3& local_center,
     float radius,
     float impulse_strength,
-    float damage
+    float damage,
+    DamageType damage_type
 ) {
     if (chunks_.empty() || radius <= 0.001f) return 0;
     if (adjacency_dirty_) rebuild_adjacency();
+
+    if (damage_type == DamageType::FIRE) {
+        ignite_at(local_center, radius * 1.15f, std::clamp(0.45f + damage * 0.25f, 0.5f, 1.0f));
+    }
 
     uint32_t newly_broken = 0;
     const float inv_r = 1.0f / radius;
@@ -1120,7 +1205,9 @@ uint32_t StructuralDestructionSolver::apply_blast(
         if (dist > radius) continue;
 
         float falloff = 1.0f - (dist * inv_r);
-        float dmg = damage * (0.45f + 0.55f * falloff);
+        float mult = 0.5f * (damage_multiplier(chunks_[b.chunk_a].material, damage_type) +
+                             damage_multiplier(chunks_[b.chunk_b].material, damage_type));
+        float dmg = damage * mult * (0.45f + 0.55f * falloff);
         b.health -= dmg;
         if (b.health <= 0.0f) {
             b.health = 0.0f;
@@ -1226,10 +1313,11 @@ uint32_t StructuralDestructionSolver::apply_impact(
     const Vec3& local_point,
     const Vec3& impulse_vec,
     float radius,
-    float damage
+    float damage,
+    DamageType damage_type
 ) {
     float mag = impulse_vec.length();
-    uint32_t broken = apply_blast(local_point, radius, mag * 0.65f, damage);
+    uint32_t broken = apply_blast(local_point, radius, mag * 0.65f, damage, damage_type);
     Vec3 dir = impulse_vec.normalized();
     for (auto& isl : islands_) {
         if (!isl.alive) continue;
@@ -1243,6 +1331,101 @@ uint32_t StructuralDestructionSolver::apply_impact(
         }
     }
     return broken;
+}
+
+uint32_t StructuralDestructionSolver::ignite_at(const Vec3& local_center, float radius, float intensity) {
+    if (chunks_.empty() || radius <= 0.001f) return 0;
+    uint32_t ignited = 0;
+    const float r2 = radius * radius;
+    const float clamped_i = std::clamp(intensity, 0.15f, 1.0f);
+    for (auto& ch : chunks_) {
+        if (ch.flags & (CHUNK_DEMOTED | CHUNK_DESTROYED)) continue;
+        if (!is_flammable_material(ch.material)) continue;
+        float d2 = (ch.pos - local_center).length_sq();
+        if (d2 <= r2) {
+            float falloff = 1.0f - std::sqrt(d2) / radius;
+            float new_b = std::clamp(clamped_i * (0.55f + 0.45f * falloff), 0.25f, 1.0f);
+            if (new_b > ch.burn_intensity) {
+                ch.burn_intensity = new_b;
+                ++ignited;
+            }
+        }
+    }
+    if (ignited > 0) {
+        refresh_stats_counts();
+    }
+    return ignited;
+}
+
+int32_t StructuralDestructionSolver::find_nearest_chunk(const Vec3& local_pos, float max_dist) const {
+    int32_t best = -1;
+    float best_d2 = max_dist * max_dist;
+    for (uint32_t i = 0; i < chunks_.size(); ++i) {
+        const auto& ch = chunks_[i];
+        if (ch.role == ChunkRole::VISUAL_ONLY || (ch.flags & (CHUNK_DEMOTED | CHUNK_DESTROYED))) continue;
+        float d2 = (ch.pos - local_pos).length_sq();
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best = static_cast<int32_t>(i);
+        }
+    }
+    return best;
+}
+
+std::vector<uint8_t> StructuralDestructionSolver::serialize_state() const {
+    const uint32_t nc = static_cast<uint32_t>(chunks_.size());
+    const uint32_t nb = static_cast<uint32_t>(bonds_.size());
+    const size_t bitset_bytes = (nb + 7u) / 8u;
+    std::vector<uint8_t> out(12u + bitset_bytes + nc, 0u);
+    out[0] = 'X'; out[1] = 'D'; out[2] = 'S'; out[3] = '1';
+    std::memcpy(out.data() + 4, &nc, 4);
+    std::memcpy(out.data() + 8, &nb, 4);
+
+    uint8_t* bits = out.data() + 12;
+    for (uint32_t i = 0; i < nb; ++i) {
+        if (bonds_[i].broken) {
+            bits[i >> 3] |= static_cast<uint8_t>(1u << (i & 7u));
+        }
+    }
+    uint8_t* burns = bits + bitset_bytes;
+    for (uint32_t i = 0; i < nc; ++i) {
+        burns[i] = static_cast<uint8_t>(std::clamp(chunks_[i].burn_intensity * 255.0f, 0.0f, 255.0f));
+    }
+    return out;
+}
+
+bool StructuralDestructionSolver::deserialize_state(const uint8_t* data, size_t len) {
+    if (!data || len < 12u) return false;
+    if (data[0] != 'X' || data[1] != 'D' || data[2] != 'S' || data[3] != '1') return false;
+    uint32_t nc = 0, nb = 0;
+    std::memcpy(&nc, data + 4, 4);
+    std::memcpy(&nb, data + 8, 4);
+    if (nc != chunks_.size() || nb != bonds_.size()) return false;
+    const size_t bitset_bytes = (nb + 7u) / 8u;
+    if (len < 12u + bitset_bytes + nc) return false;
+
+    const uint8_t* bits = data + 12;
+    uint32_t broken_any = 0;
+    for (uint32_t i = 0; i < nb; ++i) {
+        bool br = (bits[i >> 3] & static_cast<uint8_t>(1u << (i & 7u))) != 0;
+        bonds_[i].broken = br;
+        if (br) {
+            bonds_[i].health = 0.0f;
+            ++broken_any;
+        }
+    }
+    const uint8_t* burns = bits + bitset_bytes;
+    for (uint32_t i = 0; i < nc; ++i) {
+        chunks_[i].burn_intensity = static_cast<float>(burns[i]) / 255.0f;
+    }
+    if (broken_any > 0) {
+        intact_ = false;
+        graph_dirty_ = true;
+        analyze_structure();
+    } else {
+        refresh_stats_counts();
+    }
+    return true;
 }
 
 uint32_t StructuralDestructionSolver::active_physical_island_count() const {
@@ -1398,6 +1581,13 @@ void StructuralDestructionSolver::refresh_stats_counts() {
     stats_.active_physical_islands = active_i;
     stats_.sleeping_islands = sleep_i;
     stats_.active_hinge_joints = active_h;
+    uint32_t burning = 0;
+    for (const auto& ch : chunks_) {
+        if (!(ch.flags & (CHUNK_DEMOTED | CHUNK_DESTROYED)) && ch.burn_intensity > 0.05f) {
+            ++burning;
+        }
+    }
+    stats_.burning_chunks = burning;
     stats_.demoted_visual_chunks = demoted_c;
     stats_.rebar_stubs = static_cast<uint32_t>(rebar_stubs_.size());
 }
@@ -1855,6 +2045,71 @@ void StructuralDestructionSolver::solve_6dof_equilibrium(
     }
 }
 
+void StructuralDestructionSolver::step_fire_propagation(float dt) {
+    if (chunks_.empty() || dt <= 0.0f) return;
+    if (adjacency_dirty_) rebuild_adjacency();
+
+    bool any_burning = false;
+    for (const auto& ch : chunks_) {
+        if (ch.burn_intensity > 0.05f && !(ch.flags & (CHUNK_DEMOTED | CHUNK_DESTROYED))) {
+            any_burning = true;
+            break;
+        }
+    }
+    if (!any_burning) return;
+
+    // 1. Grow active flames & spread across bonds to adjacent flammable (WOOD / TIMBER_LOG) chunks!
+    for (auto& b : bonds_) {
+        if (b.broken) continue;
+        auto& ca = chunks_[b.chunk_a];
+        auto& cb = chunks_[b.chunk_b];
+        float max_b = std::max(ca.burn_intensity, cb.burn_intensity);
+        if (max_b <= 0.05f) continue;
+
+        if (is_flammable_material(ca.material) && cb.burn_intensity > 0.25f) {
+            ca.burn_intensity = std::min(1.0f, ca.burn_intensity + 0.42f * cb.burn_intensity * dt);
+        }
+        if (is_flammable_material(cb.material) && ca.burn_intensity > 0.25f) {
+            cb.burn_intensity = std::min(1.0f, cb.burn_intensity + 0.42f * ca.burn_intensity * dt);
+        }
+
+        // Fire steadily weakens wooden bonds until the burning structure groans & collapses under gravity!
+        if (is_flammable_material(ca.material) || is_flammable_material(cb.material)) {
+            b.health -= max_b * 0.58f * dt;
+            if (b.health <= 0.0f) {
+                b.health = 0.0f;
+                b.broken = true;
+                intact_ = false;
+                graph_dirty_ = true;
+                emit_bond_break_debris(b, {0.0f, 0.85f, 0.0f});
+            }
+        }
+    }
+
+    // 2. Ramp active flames and emit rising glowing embers into Layer-2 debris pool
+    for (uint32_t i = 0; i < chunks_.size(); ++i) {
+        auto& ch = chunks_[i];
+        if (ch.burn_intensity <= 0.05f || (ch.flags & (CHUNK_DEMOTED | CHUNK_DESTROYED))) continue;
+        if (!(ch.flags & CHUNK_DYNAMIC)) {
+            ch.burn_intensity = std::min(1.0f, ch.burn_intensity + 0.16f * dt);
+        } else {
+            // Detached burning rubble slowly dies down after falling
+            ch.burn_intensity = std::max(0.0f, ch.burn_intensity - 0.12f * dt);
+        }
+        if (ch.burn_intensity > 0.35f && next_rand_signed() > 0.94f) {
+            DebrisSpawnRequest ember;
+            ember.pos = ch.pos + Vec3{next_rand_signed() * ch.half_extents.x, ch.half_extents.y * 0.6f, next_rand_signed() * ch.half_extents.z};
+            ember.vel = {next_rand_signed() * 0.9f, 2.2f + std::abs(next_rand_signed()) * 2.2f, next_rand_signed() * 0.9f};
+            ember.ang_vel = {next_rand_signed() * 12.0f, next_rand_signed() * 12.0f, next_rand_signed() * 12.0f};
+            ember.scale = {0.03f, 0.03f, 0.06f};
+            ember.color[0] = 1.0f; ember.color[1] = 0.52f; ember.color[2] = 0.10f; ember.color[3] = 1.0f;
+            ember.lifetime = 0.95f;
+            ember.material = DestructionMaterialType::WOOD;
+            pending_debris_.push_back(ember);
+        }
+    }
+}
+
 void StructuralDestructionSolver::step_stress_cascade(float dt) {
     if (!config_.enable_stress_analysis || intact_) return;
 
@@ -1965,7 +2220,7 @@ void StructuralDestructionSolver::resolve_island_world_collisions(
     float& out_max_impulse,
     Vec3& out_hit_point
 ) {
-    auto resolve_point = [&](const Vec3& pt, const Vec3& normal, float pen, float col_fric, float col_rest) {
+    auto resolve_point = [&](const Vec3& pt, const Vec3& normal, float pen, float col_fric, float col_rest, const Vec3& col_vel) {
         if (pen <= 0.0f) return;
         Vec3 r = pt - isl.pos;
         Vec3 r_cross_n = r.cross(normal);
@@ -1983,7 +2238,7 @@ void StructuralDestructionSolver::resolve_island_world_collisions(
             isl.rot = isl.rot.normalized();
         }
 
-        Vec3 v_pt = isl.vel + isl.ang_vel.cross(r);
+        Vec3 v_pt = (isl.vel + isl.ang_vel.cross(r)) - col_vel;
         float vn = v_pt.dot(normal);
         if (vn < 0.0f) {
             float e = (vn < -1.2f) ? std::max(isl.restitution, col_rest) : 0.0f;
@@ -2021,17 +2276,27 @@ void StructuralDestructionSolver::resolve_island_world_collisions(
 
     auto test_vertex = [&](const Vec3& pt) {
         if (!has_plane_collider && pt.y < config_.ground_y) {
-            resolve_point(pt, {0, 1, 0}, config_.ground_y - pt.y, 0.76f, 0.07f);
+            resolve_point(pt, {0, 1, 0}, config_.ground_y - pt.y, 0.76f, 0.07f, {0, 0, 0});
         }
         for (const auto& col : colliders_) {
             if (col.type == ColliderType::PLANE) {
                 float d = pt.dot(col.pos_a) - col.radius;
-                if (d < 0.0f) resolve_point(pt, col.pos_a, -d, col.friction, col.restitution);
+                if (d < 0.0f) resolve_point(pt, col.pos_a, -d, col.friction, col.restitution, col.velocity);
             } else if (col.type == ColliderType::SPHERE) {
                 Vec3 diff = pt - col.pos_a;
                 float dist = diff.length();
                 if (dist < col.radius && dist > 1e-5f) {
-                    resolve_point(pt, diff / dist, col.radius - dist, col.friction, col.restitution);
+                    resolve_point(pt, diff / dist, col.radius - dist, col.friction, col.restitution, col.velocity);
+                }
+            } else if (col.type == ColliderType::CAPSULE) {
+                Vec3 ab = col.pos_b - col.pos_a;
+                float ab2 = ab.length_sq();
+                float t = (ab2 > 1e-6f) ? std::clamp((pt - col.pos_a).dot(ab) / ab2, 0.0f, 1.0f) : 0.0f;
+                Vec3 closest = col.pos_a + ab * t;
+                Vec3 diff = pt - closest;
+                float dist = diff.length();
+                if (dist < col.radius && dist > 1e-5f) {
+                    resolve_point(pt, diff / dist, col.radius - dist, col.friction, col.restitution, col.velocity);
                 }
             } else if (col.type == ColliderType::BOX) {
                 Vec3 lp = col.rot.inv_rotate(pt - col.pos_a);
@@ -2044,7 +2309,7 @@ void StructuralDestructionSolver::resolve_island_world_collisions(
                     float pen = dy;
                     if (dx <= dy && dx <= dz) { ln = {lp.x >= 0 ? 1.0f : -1.0f, 0, 0}; pen = dx; }
                     else if (dz <= dx && dz <= dy) { ln = {0, 0, lp.z >= 0 ? 1.0f : -1.0f}; pen = dz; }
-                    resolve_point(pt, col.rot.rotate(ln), pen, col.friction, col.restitution);
+                    resolve_point(pt, col.rot.rotate(ln), pen, col.friction, col.restitution, col.velocity);
                 }
             }
         }
@@ -2447,6 +2712,39 @@ void StructuralDestructionSolver::step_island_physics(float dt) {
     }
 }
 
+void StructuralDestructionSolver::wake_islands_touched_by_colliders() {
+    if (islands_.empty() || colliders_.empty()) return;
+    for (const auto& col : colliders_) {
+        if (col.type == ColliderType::PLANE) continue;
+        float spd2 = col.velocity.length_sq();
+        if (spd2 < 0.04f) continue;
+
+        Vec3 col_center = (col.type == ColliderType::CAPSULE) ? ((col.pos_a + col.pos_b) * 0.5f) : col.pos_a;
+        float col_r = (col.type == ColliderType::BOX)
+            ? col.pos_b.length()
+            : ((col.type == ColliderType::CAPSULE) ? ((col.pos_b - col.pos_a).length() * 0.5f + col.radius) : col.radius);
+
+        for (auto& isl : islands_) {
+            if (!isl.alive || isl.mass > 900.0f) continue; // Heavy 1-ton+ slabs stay anchored against player kicks
+            float sum_r = col_r + isl.bounding_radius + 0.06f;
+            Vec3 diff = isl.pos - col_center;
+            if (diff.length_sq() > sum_r * sum_r) continue;
+
+            // Player / enemy / RigidBody3D kicks loose rubble realistically (scaled by 1/mass)!
+            float kick_scale = std::clamp(110.0f / std::max(15.0f, isl.mass), 0.08f, 1.15f);
+            Vec3 push_dir = (diff.length_sq() > 1e-4f) ? diff.normalized() : col.velocity.normalized();
+            Vec3 target_kick = col.velocity * (0.75f * kick_scale) + push_dir * (0.45f * kick_scale);
+            if (isl.sleeping || isl.vel.dot(col.velocity) < col.velocity.length_sq() * 0.4f) {
+                isl.vel += target_kick * 0.32f;
+                isl.vel.y = std::max(isl.vel.y, 0.35f * kick_scale);
+                isl.ang_vel += Vec3{next_rand_signed(), next_rand_signed(), next_rand_signed()} * (2.6f * kick_scale);
+                isl.sleeping = false;
+                isl.sleep_timer = 0.0f;
+            }
+        }
+    }
+}
+
 void StructuralDestructionSolver::step(float dt) {
     if (dt <= 0.0f || chunks_.empty()) return;
     dt = std::min(dt, 1.0f / 30.0f);
@@ -2456,12 +2754,14 @@ void StructuralDestructionSolver::step(float dt) {
     const size_t debris_before = pending_debris_.size();
     stats_.analysis_ms = 0.0;
 
+    step_fire_propagation(dt);
     step_stress_cascade(dt);
     if (graph_dirty_) {
         analyze_structure();
     }
 
     auto t_phys = Clock::now();
+    wake_islands_touched_by_colliders();
     step_island_physics(dt);
     update_visual_riders();
     update_rebar_stubs();
@@ -2562,6 +2862,7 @@ void StructuralDestructionSolver::collect_newly_settled_rubble(
             const auto& ch = chunks_[ci];
             if (ch.role == ChunkRole::VISUAL_ONLY || (ch.flags & (CHUNK_DEMOTED | CHUNK_DESTROYED))) continue;
             SettledRubbleBox rb;
+            rb.chunk_index = ci;
             rb.pos = ch.pos;
             rb.rot = ch.rot;
             rb.half_extents = ch.half_extents;
@@ -2604,11 +2905,11 @@ void StructuralDestructionSolver::pack_transform_palette_rgba32f(float* out_rgba
             dst[4] = m[3]; dst[5] = m[4]; dst[6]  = m[5]; dst[7]  = p.y;
             // Texel 2: Row 2 + pz
             dst[8] = m[6]; dst[9] = m[7]; dst[10] = m[8]; dst[11] = p.z;
-            // Texel 3: (stress_ratio, damage, material_id, visible_scale)
+            // Texel 3: (stress_ratio, damage, material_id, visible_scale + 2*burn_intensity)
             dst[12] = (ch.flags & CHUNK_DYNAMIC) ? 0.0f : ch.stress_ratio;
             dst[13] = 1.0f - std::clamp(ch.health, 0.0f, 1.0f);
             dst[14] = static_cast<float>(ch.material);
-            dst[15] = 1.0f;
+            dst[15] = 1.0f + std::clamp(ch.burn_intensity, 0.0f, 1.0f) * 2.0f;
         }
     };
 

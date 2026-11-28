@@ -47,6 +47,10 @@ var _hero_blocked_count: int = 0
 var _hero_passed_breach: bool = false
 var _hero_ray_hit_name: String = "None"
 var _hero_max_crush_dmg: float = 0.0
+var _wall_torch: Node3D
+var _torch_detached: bool = false
+var _nav_rebake_count: int = 0
+var _audio_cue_count: int = 0
 
 func _ready() -> void:
 	_setup_materials()
@@ -54,6 +58,7 @@ func _ready() -> void:
 	_build_kitbash_arch()
 	_build_guard_ragdoll()
 	_build_godot_hero_walker()
+	_build_attached_wall_torch()
 
 	world.wind = Vector3(1.9, 0.15, 0.9)
 	world.scan_group_colliders(&"xpbd_collider")
@@ -63,6 +68,9 @@ func _ready() -> void:
 		s.stress_warning.connect(_on_stress_warning)
 		s.bond_broken.connect(_on_bond_broken)
 		s.island_detached.connect(_on_island_detached)
+		s.audio_cue.connect(_on_audio_cue)
+		s.navigation_dirty.connect(_on_navigation_dirty)
+		s.attachment_detached.connect(_on_attachment_detached)
 
 	for arg in OS.get_cmdline_user_args():
 		if arg.begins_with("--capture-frames="):
@@ -211,7 +219,57 @@ func _build_kitbash_arch() -> void:
 	glass_sign.position = Vector3(0.0, 1.24, 0.0)
 	kitbash_source.add_child(glass_sign)
 
-	kitbash_arch.import_chunks_from_node(kitbash_source, 2, 0.10, 0.08, 0.95)
+	kitbash_arch.import_prefractured_scene(kitbash_source, 5, 0.10, 0.08, 1.05)
+
+func _build_attached_wall_torch() -> void:
+	# Gameplay socket attachment demo: glowing medieval sconce torch mounted onto the Fantasy Watchtower!
+	_wall_torch = Node3D.new()
+	_wall_torch.name = "TowerTorch"
+	var stick := MeshInstance3D.new()
+	var sm := CylinderMesh.new()
+	sm.top_radius = 0.045
+	sm.bottom_radius = 0.03
+	sm.height = 0.42
+	var smat := StandardMaterial3D.new()
+	smat.albedo_color = Color(0.28, 0.18, 0.10)
+	sm.material = smat
+	stick.mesh = sm
+	_wall_torch.add_child(stick)
+
+	var flame := MeshInstance3D.new()
+	var fm := SphereMesh.new()
+	fm.radius = 0.11
+	fm.height = 0.24
+	var fmat := StandardMaterial3D.new()
+	fmat.albedo_color = Color(1.0, 0.65, 0.15)
+	fmat.emission_enabled = true
+	fmat.emission = Color(1.0, 0.48, 0.08)
+	fmat.emission_energy_multiplier = 2.8
+	fm.material = fmat
+	flame.mesh = fm
+	flame.position = Vector3(0.0, 0.24, 0.0)
+	_wall_torch.add_child(flame)
+
+	add_child(_wall_torch)
+	_mount_wall_torch()
+
+func _mount_wall_torch() -> void:
+	if not is_instance_valid(_wall_torch):
+		return
+	_torch_detached = false
+	var anchor: Vector3 = fantasy_tower.global_position + Vector3(-0.98, 2.15, 1.25)
+	_wall_torch.global_transform = Transform3D(Basis.IDENTITY.rotated(Vector3.RIGHT, 0.28), anchor)
+	fantasy_tower.attach_node_to_chunk(_wall_torch, anchor)
+
+func _on_audio_cue(_world_pos: Vector3, _material: int, _energy: float, _kind: int) -> void:
+	_audio_cue_count += 1
+
+func _on_navigation_dirty(_world_bounds: AABB) -> void:
+	_nav_rebake_count += 1
+
+func _on_attachment_detached(node: Object, _chunk_idx: int) -> void:
+	if node == _wall_torch:
+		_torch_detached = true
 
 func _build_guard_ragdoll() -> void:
 	var b_pelvis: int = guard_skel.add_bone("Pelvis")
@@ -467,7 +525,11 @@ func _unhandled_input(event: InputEvent) -> void:
 				_pillar_stage += 1
 				_trigger_blast(building.global_position + off, 1.75, 7.5, 2.8)
 			KEY_4:
-				_trigger_blast(fantasy_tower.global_position + Vector3(-0.95, 1.05, 0.75), 1.65, 8.2, 2.7)
+				_trigger_blast(fantasy_tower.global_position + Vector3(0.0, 1.35, 0.05), 2.15, 8.8, 3.2)
+			KEY_F:
+				# Fantasy Fire spell: ignites timber & crates with spreading embers that weaken & collapse wood!
+				crate_a.ignite_at(crate_a.global_position + Vector3(0.0, 0.5, 0.0), 1.4, 0.95)
+				fantasy_tower.ignite_at(fantasy_tower.global_position + Vector3(0.0, 2.25, 0.0), 2.2, 0.95)
 			KEY_S:
 				_stress_overlay = not _stress_overlay
 				for s in _structures:
@@ -499,9 +561,12 @@ func _reset_all() -> void:
 	_cannonballs.clear()
 	for s in _structures:
 		if s == kitbash_arch:
-			kitbash_arch.import_chunks_from_node(kitbash_source, 2, 0.10, 0.08, 0.95)
+			kitbash_arch.import_prefractured_scene(kitbash_source, 5, 0.10, 0.08, 1.05)
 		else:
 			s.rebuild_structure()
+	_nav_rebake_count = 0
+	_audio_cue_count = 0
+	_mount_wall_torch()
 	guard_ragdoll.reset_pose()
 	banner.rebuild_cloth()
 	if is_instance_valid(_hero):
@@ -518,6 +583,8 @@ func _run_auto_demo_timeline() -> void:
 
 	if _demo_step == 0 and _time >= 0.45:
 		_demo_step = 1
+		# Ignite wooden timber deck of Fantasy Watchtower (glowing embers!) + blast barrels!
+		fantasy_tower.ignite_at(fantasy_tower.global_position + Vector3(0.0, 2.25, 0.0), 2.2, 0.95)
 		_trigger_blast(barrel_a.global_position + Vector3(0.65, 0.45, 0.2), 1.9, 9.5, 2.5)
 	elif _demo_step == 1 and _time >= 1.50:
 		_demo_step = 2
@@ -587,6 +654,7 @@ func _process(delta: float) -> void:
 	var total_static_phys: int = 0
 	var total_kin_phys: int = 0
 	var total_baked_rubble: int = 0
+	var total_burning: int = 0
 	for s in _structures:
 		var st: Dictionary = s.get_stats()
 		total_islands += int(st.get("active_islands", 0))
@@ -597,23 +665,22 @@ func _process(delta: float) -> void:
 		total_static_phys += int(st.get("static_physics_shapes_active", 0))
 		total_kin_phys += int(st.get("kinematic_physics_bodies_active", 0))
 		total_baked_rubble += int(st.get("baked_rubble_shapes", 0))
+		total_burning += int(st.get("burning_chunks", 0))
 
 	var hero_state: String = "WALKED THROUGH BREACH!" if _hero_passed_breach else ("BLOCKED BY WALL (%d)" % _hero_blocked_count if _hero_blocked_count > 0 else "APPROACHING WALL")
+	var torch_state: String = "DETACHED!" if _torch_detached else "MOUNTED"
 
 	stats_label.text = (
-		"FPS: %d  |  Tier: %s  |  XPBD EMA: %.2f ms / %.1f ms  |  Voronoi Cells: %d  |  Rebar: %d  |  Stress: %s\n" % [
+		"FPS: %d  |  Tier: %s  |  XPBD EMA: %.2f ms / %.1f ms  |  Voronoi Cells: %d  |  Burning: %d  |  Torch: %s\n" % [
 			Engine.get_frames_per_second(), str(bs.get("quality_tier", "BALANCED")),
 			float(tel.get("ema_ms", 0.0)), float(tel.get("budget_ms", 3.5)),
-			total_chunks, total_rebar, "ON" if _stress_overlay else "OFF"
+			total_chunks, total_burning, torch_state
 		]
-		+ "Godot PhysicsServer3D: %d static / %d kinematic / %d rubble  |  Hero: %s  |  RayCast3D: %s\n" % [
+		+ "Godot Physics: %d static / %d kin / %d rubble  |  Hero: %s  |  RayCast3D: %s\n" % [
 			total_static_phys, total_kin_phys, total_baked_rubble, hero_state, _hero_ray_hit_name
 		]
-		+ "Building: %d/%d bonds  |  Active Islands: %d  |  Domino Crushes: %d  |  GPU Debris [%s]: %d (cap: %d)" % [
-			int(bs.get("intact_bonds", 0)),
-			int(bs.get("intact_bonds", 0)) + int(bs.get("broken_bonds", 0)),
-			total_islands, total_crushes,
-			str(ds.get("backend", "GPU")),
+		+ "Audio Cues: %d (coalesced)  |  Nav Rebakes: %d  |  Domino Crushes: %d  |  GPU Debris: %d (cap: %d)" % [
+			_audio_cue_count, _nav_rebake_count, total_crushes,
 			int(ds.get("total_spawned", 0)),
 			int(ds.get("capacity", 2048))
 		]

@@ -137,11 +137,11 @@ layout_mode = 2
 
 [node name="TitleLabel" type="Label" parent="HUD/Panel/VBox"]
 layout_mode = 2
-text = "SOTA Scalable Voronoi Destruction — Native Godot PhysicsServer3D + Fantasy Materials (Stone/Cobble/Timber/Ice/Crystal)"
+text = "SOTA Complete Destruction — Convex PhysicsServer3D + Fantasy Materials + Fire Collapse + Sockets + Audio/Nav Hooks"
 
 [node name="ControlsLabel" type="Label" parent="HUD/Panel/VBox"]
 layout_mode = 2
-text = "LMB: Blast | RMB: Cannonball | [1] Wood | [2] Wall | [3] Pillars | [4] Fantasy Tower | [S] Stress | [7/8/9] Low/Med/High | [R] Reset"
+text = "LMB: Blast | RMB: Cannonball | [1] Wood | [2] Wall | [3] Pillars | [4] Tower | [F] Fire | [S] Stress | [7/8/9] Low/Med/High | [R] Reset"
 
 [node name="StatsLabel" type="Label" parent="HUD/Panel/VBox"]
 layout_mode = 2

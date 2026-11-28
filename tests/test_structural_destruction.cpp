@@ -422,6 +422,73 @@ static void test_fantasy_materials_watchtower_and_crush_query() {
                 tower.chunks().size(), oi.size() / 3u, gi.size() / 3u, tower.stats().broken_bonds, max_crush_damage);
 }
 
+static void test_damage_types_fire_collapse_rubble_kick_and_serialization() {
+    // 1. Verify semi-realistic fantasy damage multipliers
+    CHECK(damage_multiplier(DestructionMaterialType::WOOD, DamageType::SLASH) >
+          damage_multiplier(DestructionMaterialType::STONE, DamageType::SLASH) * 5.0f);
+    CHECK(damage_multiplier(DestructionMaterialType::ICE, DamageType::FIRE) > 2.0f);
+    CHECK(damage_multiplier(DestructionMaterialType::CRYSTAL, DamageType::ARCANE) > 2.0f);
+    CHECK(damage_multiplier(DestructionMaterialType::ICE, DamageType::FROST) < 0.25f);
+
+    // 2. Fire ignition & spreading burn-collapse on a wooden crate!
+    StructuralDestructionSolver fire_crate;
+    fire_crate.build_wooden_crate({0, 0, 0}, {0.95f, 0.95f, 0.95f});
+    uint32_t ignited = fire_crate.ignite_at({0.0f, 0.5f, 0.0f}, 0.7f, 0.9f);
+    CHECK(ignited > 0u);
+    CHECK(fire_crate.needs_simulation());
+    for (int f = 0; f < 180; ++f) {
+        fire_crate.step(1.0f / 60.0f);
+    }
+    CHECK(!fire_crate.is_intact());
+    CHECK(fire_crate.stats().broken_bonds >= 4u);
+
+    // 3. Two-way loose rubble kicking by a walking CharacterBody3D capsule!
+    StructuralDestructionSolver kick_barrel;
+    kick_barrel.build_wooden_barrel({0, 0, 0}, 0.36f, 0.96f, 12);
+    kick_barrel.apply_blast({0.0f, 0.5f, 0.0f}, 0.85f, 4.5f, 2.2f, DamageType::EXPLOSIVE);
+    for (int f = 0; f < 90; ++f) kick_barrel.step(1.0f / 60.0f);
+
+    // Find an alive loose wood stave island and walk a CharacterBody3D capsule straight through it!
+    int target_isl = -1;
+    for (size_t i = 0; i < kick_barrel.islands().size(); ++i) {
+        if (kick_barrel.islands()[i].alive && kick_barrel.islands()[i].mass < 200.0f) {
+            target_isl = static_cast<int>(i);
+            break;
+        }
+    }
+    CHECK(target_isl >= 0);
+    Vec3 isl_p = kick_barrel.islands()[static_cast<size_t>(target_isl)].pos;
+    Collider player_cap;
+    player_cap.type = ColliderType::CAPSULE;
+    player_cap.pos_a = {isl_p.x, 0.25f, isl_p.z};
+    player_cap.pos_b = {isl_p.x, 1.35f, isl_p.z};
+    player_cap.radius = 0.45f;
+    player_cap.velocity = {3.2f, 0.0f, 0.0f};
+    kick_barrel.set_colliders({player_cap});
+    kick_barrel.step(1.0f / 60.0f);
+    CHECK(!kick_barrel.islands()[static_cast<size_t>(target_isl)].sleeping);
+    CHECK(kick_barrel.islands()[static_cast<size_t>(target_isl)].vel.x > 0.25f);
+
+    // 4. Compact binary Save/Load & Multiplayer delta state serialization round-trip!
+    StructuralDestructionSolver wall_src, wall_dst;
+    wall_src.build_brick_wall({0, 0, 0}, 8, 6, 0.55f, 0.28f, 0.26f);
+    wall_dst.build_brick_wall({0, 0, 0}, 8, 6, 0.55f, 0.28f, 0.26f);
+    wall_src.apply_blast({0.0f, 0.85f, 0.0f}, 1.0f, 7.5f, 2.4f, DamageType::BLUNT);
+    std::vector<uint8_t> delta = wall_src.serialize_state();
+    CHECK(delta.size() > 16u && delta.size() < 256u);
+    CHECK(wall_dst.deserialize_state(delta.data(), delta.size()));
+    CHECK(!wall_dst.is_intact());
+    CHECK(wall_dst.stats().broken_bonds == wall_src.stats().broken_bonds);
+
+    // 5. Attachment socket nearest-chunk lookup
+    CHECK(wall_dst.find_nearest_chunk({-1.8f, 0.8f, 0.0f}, 2.0f) >= 0);
+
+    std::printf("[PASS] test_damage_types_fire_collapse_rubble_kick_and_serialization (fire_broken=%u, kicked_vx=%.2f, delta_bytes=%zu, restored_broken=%u)\n",
+                fire_crate.stats().broken_bonds,
+                kick_barrel.islands()[static_cast<size_t>(target_isl)].vel.x,
+                delta.size(), wall_dst.stats().broken_bonds);
+}
+
 int main() {
     test_3d_voronoi_volume_conservation_and_dual_faces();
     test_wooden_barrel_voronoi_and_visual_riders();
@@ -433,6 +500,7 @@ int main() {
     test_scalability_quality_tiers_and_rough_interiors();
     test_xpbd_structural_hinges_domino_crushing_and_walkable_rubble();
     test_fantasy_materials_watchtower_and_crush_query();
+    test_damage_types_fire_collapse_rubble_kick_and_serialization();
     std::printf("ALL SOTA STRUCTURAL DESTRUCTION TESTS PASSED!\n");
     return 0;
 }

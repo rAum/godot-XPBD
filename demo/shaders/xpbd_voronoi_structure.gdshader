@@ -9,6 +9,10 @@ render_mode cull_back, depth_draw_opaque;
 uniform sampler2D chunk_palette : filter_nearest, repeat_disable;
 uniform float stress_overlay = 0.0;
 uniform vec4 scorch_spots[4]; // xyz = structure-local blast center, w = scorch radius (<=0 unused)
+uniform bool use_custom_albedo = false;
+uniform sampler2D custom_albedo_texture : source_color, filter_linear_mipmap, repeat_enable;
+uniform bool use_custom_normal = false;
+uniform sampler2D custom_normal_texture : hint_normal, filter_linear_mipmap, repeat_enable;
 
 varying vec2 v_uv;
 varying vec3 v_color;
@@ -16,6 +20,7 @@ varying float v_is_interior;
 varying float v_stress;
 varying float v_damage;
 varying float v_mat_id;
+varying float v_burn;
 varying vec3 v_struct_pos;
 
 float hash21(vec2 p) {
@@ -60,7 +65,8 @@ void vertex() {
     v_stress = meta.x;
     v_damage = meta.y;
     v_mat_id = meta.z;
-    float vis_scale = meta.w;
+    float vis_scale = (meta.w > 0.5) ? 1.0 : 0.0;
+    v_burn = clamp((meta.w - 1.0) * 0.5, 0.0, 1.0);
 
     vec3 p = VERTEX * vis_scale;
     vec3 sp = vec3(
@@ -221,6 +227,26 @@ void fragment() {
             rough = 0.96;
             ao = 0.72 + 0.28 * n_fine;
         }
+    }
+
+    // Optional artist PBR texture override on exterior faces (for Blender Cell Fracture / GLTF assets!)
+    if (!interior && use_custom_albedo) {
+        albedo = texture(custom_albedo_texture, v_uv).rgb;
+    }
+    if (!interior && use_custom_normal) {
+        NORMAL_MAP = texture(custom_normal_texture, v_uv).rgb;
+        NORMAL_MAP_DEPTH = 1.0;
+    }
+
+    // Active Fire Charring + Pulsing Glowing Ember Veins (burning WOOD / TIMBER_LOG!)
+    if (v_burn > 0.04) {
+        float ember_n = fbm(v_uv * 9.5 + vec2(0.0, -TIME * 1.1));
+        float char_mask = clamp(v_burn * 1.20, 0.0, 0.94);
+        albedo = mix(albedo, vec3(0.04, 0.032, 0.028), char_mask);
+        rough = mix(rough, 0.97, char_mask);
+        float glow = smoothstep(0.62, 0.86, ember_n + v_burn * 0.14) * v_burn;
+        float flicker = 0.82 + 0.18 * sin(TIME * 14.0 + v_struct_pos.x * 7.0 + v_struct_pos.z * 5.0);
+        EMISSION += mix(vec3(0.95, 0.10, 0.01), vec3(1.0, 0.52, 0.05), glow) * glow * 2.1 * flicker;
     }
 
     // Radial blast scorch / soot darkening around recent explosion sites!

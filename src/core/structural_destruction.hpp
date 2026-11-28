@@ -61,6 +61,25 @@ inline bool is_brittle_masonry_material(DestructionMaterialType t) {
            t == DestructionMaterialType::CRYSTAL;
 }
 
+inline bool is_flammable_material(DestructionMaterialType t) {
+    return t == DestructionMaterialType::WOOD ||
+           t == DestructionMaterialType::TIMBER_LOG;
+}
+
+// Fantasy & Action Damage Types -> realistic per-material resistance/vulnerability multipliers!
+enum class DamageType : uint8_t {
+    GENERIC   = 0,
+    BLUNT     = 1, // Warhammers, boulders, rams -> crushes stone/brick/ice/crystal
+    SLASH     = 2, // Swords, axes -> cleaves wood/timber/ice, glances off stone/steel
+    PIERCE    = 3, // Arrows, spears -> chips wood/glass/ice, bounces off masonry
+    FIRE      = 4, // Fireballs, torches -> ignites wood/timber, melts ice rapidly
+    FROST     = 5, // Ice spells -> chills/shatters glass, spares ice
+    EXPLOSIVE = 6, // Bombs, cannonballs, siege blasts -> strong broad demolition
+    ARCANE    = 7  // Magic bolts -> shatters mana crystal & weakens masonry
+};
+
+float damage_multiplier(DestructionMaterialType mat, DamageType dmg);
+
 struct DestructionMaterial {
     DestructionMaterialType type = DestructionMaterialType::CONCRETE;
     float density = 2200.0f;               // kg/m^3
@@ -233,8 +252,9 @@ struct DestructibleChunk {
     float mass = 50.0f;
     float health = 1.0f;
     float stress_ratio = 0.0f;
-    float plastic_sag = 0.0f; // Ductile sag (meters) on yielding concrete/steel before snap!
-    uint32_t cluster_id = 0;  // Hierarchical parent architectural element (e.g. Wall 2, Column 1)
+    float plastic_sag = 0.0f;   // Ductile sag (meters) on yielding concrete/steel/timber before snap!
+    float burn_intensity = 0.0f;// 0..1 active fire/ember intensity on flammable chunks (WOOD/TIMBER_LOG)
+    uint32_t cluster_id = 0;    // Hierarchical parent architectural element (e.g. Wall 2, Column 1)
 
     ChunkRole role = ChunkRole::STRUCTURAL;
     DestructionMaterialType material = DestructionMaterialType::CONCRETE;
@@ -423,6 +443,7 @@ struct StructuralDestructionStats {
     uint32_t sleeping_islands = 0;
     uint32_t active_hinge_joints = 0;
     uint32_t static_crush_hits = 0;
+    uint32_t burning_chunks = 0;
     uint32_t demoted_visual_chunks = 0;
     uint32_t rebar_stubs = 0;
     uint32_t spawned_debris_this_step = 0;
@@ -526,9 +547,29 @@ public:
     // Query active falling debris momentum/crush hazard around a player or enemy capsule position
     ImpactMomentumQuery query_impact_at_point(const Vec3& local_pos, float radius = 0.65f) const;
 
-    // Damage & Demolition API
-    uint32_t apply_blast(const Vec3& local_center, float radius, float impulse_strength, float damage = 1.6f);
-    uint32_t apply_impact(const Vec3& local_point, const Vec3& impulse_vec, float radius, float damage = 1.25f);
+    // Damage & Demolition API (with Fantasy Damage Types & Fire Ignition!)
+    uint32_t apply_blast(
+        const Vec3& local_center,
+        float radius,
+        float impulse_strength,
+        float damage = 1.6f,
+        DamageType damage_type = DamageType::EXPLOSIVE
+    );
+    uint32_t apply_impact(
+        const Vec3& local_point,
+        const Vec3& impulse_vec,
+        float radius,
+        float damage = 1.25f,
+        DamageType damage_type = DamageType::BLUNT
+    );
+    uint32_t ignite_at(const Vec3& local_center, float radius, float intensity = 0.85f);
+
+    // Nearest non-destroyed chunk for gameplay attachment sockets (torches, chests, banners)
+    int32_t find_nearest_chunk(const Vec3& local_pos, float max_dist = 2.0f) const;
+
+    // Compact binary delta serialization for Save/Load & Multiplayer replication!
+    std::vector<uint8_t> serialize_state() const;
+    bool deserialize_state(const uint8_t* data, size_t len);
 
     uint32_t process_dynamic_collider_impacts(
         float min_trigger_speed = 4.5f,
@@ -558,6 +599,7 @@ public:
 
     // Drain newly sleeping heavy physical chunks for PhysicsServer3D walkable cover colliders
     struct SettledRubbleBox {
+        uint32_t chunk_index = 0;
         Vec3 pos{0, 0, 0};
         Quat rot{0, 0, 0, 1};
         Vec3 half_extents{0.25f, 0.25f, 0.25f};
@@ -573,6 +615,7 @@ public:
     void set_colliders(const std::vector<Collider>& colliders) { colliders_ = colliders; }
 
     bool is_intact() const { return intact_; }
+    bool needs_simulation() const { return !intact_ || stats_.burning_chunks > 0u; }
     StructuralDestructionConfig& config() { return config_; }
     const StructuralDestructionConfig& config() const { return config_; }
     const StructuralDestructionStats& stats() const { return stats_; }
@@ -593,12 +636,14 @@ private:
     void update_rebar_stubs();
     void refresh_stats_counts();
     void solve_6dof_equilibrium(const std::vector<int32_t>& depth, const std::vector<uint8_t>& grounded_reach);
+    void step_fire_propagation(float dt);
     void step_stress_cascade(float dt);
     void try_create_hinged_overhangs();
     void solve_hinge_joints(float h);
     void promote_component_to_island(const std::vector<uint32_t>& comp, const Vec3& extra_impulse, const Vec3& impulse_origin);
     void demote_chunk_to_visual_debris(uint32_t chunk_idx, const Vec3& vel, const Vec3& ang_vel);
     void emit_bond_break_debris(const StructuralBond& b, const Vec3& blast_vel);
+    void wake_islands_touched_by_colliders();
     void step_island_physics(float dt);
     void resolve_island_world_collisions(DynamicIsland& isl, float h, float& out_max_impulse, Vec3& out_hit_point);
     void resolve_island_static_collisions_sat(float h);

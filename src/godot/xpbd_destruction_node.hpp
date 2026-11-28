@@ -11,6 +11,8 @@
 #include <godot_cpp/classes/mesh.hpp>
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/shader_material.hpp>
+#include <godot_cpp/classes/texture2d.hpp>
+#include <godot_cpp/variant/aabb.hpp>
 #include <godot_cpp/variant/color.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/node_path.hpp>
@@ -165,6 +167,17 @@ public:
         MAT_COBBLESTONE = 9
     };
 
+    enum DamageKind {
+        DMG_GENERIC = 0,
+        DMG_BLUNT = 1,
+        DMG_SLASH = 2,
+        DMG_PIERCE = 3,
+        DMG_FIRE = 4,
+        DMG_FROST = 5,
+        DMG_EXPLOSIVE = 6,
+        DMG_ARCANE = 7
+    };
+
     enum QualityOverride {
         QUALITY_AUTO_FROM_WORLD = 0,
         QUALITY_LOW_END = 1,
@@ -198,6 +211,14 @@ public:
         float gap_tolerance = 0.06f,
         float strength_scale = 1.0f
     );
+    // True pre-fractured Blender Cell Fracture / GLTF mesh import (preserves exact artist vertices, normals & UVs!)
+    int import_prefractured_scene(
+        godot::Node3D* source_root,
+        int default_material = 5,
+        float ground_epsilon = 0.10f,
+        float gap_tolerance = 0.08f,
+        float strength_scale = 1.15f
+    );
 
     // Exact 3D OBB raycast in world space -> Dictionary {hit, chunk_index, distance, position, normal, role, material}
     godot::Dictionary raycast_world(
@@ -218,9 +239,31 @@ public:
     godot::Dictionary get_material_properties(int material_type) const;
     void reset_material_overrides();
 
-    // Demolition & gameplay interaction API
-    int apply_blast(const godot::Vector3& world_center, float radius, float impulse_strength, float damage = 1.6f);
-    int apply_impact(const godot::Vector3& world_point, const godot::Vector3& world_impulse, float radius = 0.75f, float damage = 1.25f);
+    // Demolition & gameplay interaction API (with fantasy DamageKind & Fire Ignition!)
+    int apply_blast(
+        const godot::Vector3& world_center,
+        float radius,
+        float impulse_strength,
+        float damage = 1.6f,
+        int damage_type = DMG_EXPLOSIVE
+    );
+    int apply_impact(
+        const godot::Vector3& world_point,
+        const godot::Vector3& world_impulse,
+        float radius = 0.75f,
+        float damage = 1.25f,
+        int damage_type = DMG_BLUNT
+    );
+    int ignite_at(const godot::Vector3& world_center, float radius = 1.1f, float intensity = 0.85f);
+
+    // Gameplay attachment sockets (torches, chests, banners, traps ride intact/falling chunks & emit attachment_detached!)
+    int attach_node_to_chunk(godot::Node3D* node, const godot::Vector3& world_anchor_pos);
+    void detach_node(godot::Node3D* node);
+    void clear_attachments();
+
+    // Save/Load & Multiplayer compact binary delta state!
+    godot::PackedByteArray serialize_destruction_state() const;
+    bool apply_destruction_state(const godot::PackedByteArray& state);
 
     bool is_intact() const { return solver_ ? solver_->is_intact() : true; }
     godot::Dictionary get_stats() const;
@@ -245,6 +288,18 @@ public:
 
     void set_collision_mask(uint32_t mask);
     uint32_t get_collision_mask() const { return collision_mask_; }
+
+    void set_max_baked_rubble_shapes(int count) { max_baked_rubble_shapes_ = std::clamp(count, 8, 256); }
+    int get_max_baked_rubble_shapes() const { return max_baked_rubble_shapes_; }
+
+    void set_preview_in_editor(bool p);
+    bool get_preview_in_editor() const { return preview_in_editor_; }
+
+    void set_custom_albedo_texture(const godot::Ref<godot::Texture2D>& tex);
+    godot::Ref<godot::Texture2D> get_custom_albedo_texture() const { return custom_albedo_texture_; }
+
+    void set_custom_normal_texture(const godot::Ref<godot::Texture2D>& tex);
+    godot::Ref<godot::Texture2D> get_custom_normal_texture() const { return custom_normal_texture_; }
 
     void set_building_floors(int f) { building_floors_ = std::clamp(f, 1, 3); }
     int get_building_floors() const { return building_floors_; }
@@ -307,8 +362,13 @@ private:
     void apply_quality_to_solver();
     void apply_material_overrides_to_solver();
     void setup_voronoi_mesh_and_palette();
+    void apply_custom_texture_uniforms();
+    godot::RID create_chunk_physics_shape(const DestructibleChunk& ch) const;
     void setup_static_physics_body();
     void sync_godot_physics_colliders();
+    void update_attached_nodes();
+    void mark_navigation_dirty(const godot::Vector3& world_pos, float extent);
+    void flush_navigation_dirty(float dt);
     void update_palette_texture();
     void update_rebar_multimesh();
     void record_scorch_spot(const godot::Vector3& local_center, float radius);
@@ -324,8 +384,11 @@ private:
     DestructionQualityTier active_quality_tier_ = DestructionQualityTier::BALANCED;
     bool walkable_rubble_override_ = true;
     bool enable_walkable_rubble_ = true;
+    bool use_convex_physics_shapes_ = true;
     bool enable_godot_physics_colliders_ = true;
     bool enable_active_kinematic_bodies_ = true;
+    bool preview_in_editor_ = true;
+    int max_baked_rubble_shapes_ = 96;
     uint32_t max_kinematic_physics_bodies_ = 16;
     uint32_t collision_layer_ = 1;
     uint32_t collision_mask_ = 1;
@@ -377,10 +440,38 @@ private:
     std::vector<KinematicIslandSlot> kinematic_slots_;
     uint32_t active_kinematic_bodies_ = 0;
 
-    // Walkable settled rubble PhysicsServer3D static cover body + baked box shapes
+    // Walkable settled rubble PhysicsServer3D static cover body + FIFO-recycled shapes
     godot::RID rubble_body_rid_;
     std::vector<godot::RID> rubble_shape_rids_;
+    size_t rubble_fifo_cursor_ = 0;
     std::vector<StructuralDestructionSolver::SettledRubbleBox> scratch_settled_rubble_;
+
+    // Optional artist PBR textures & pre-fractured artist geometry cache
+    godot::Ref<godot::Texture2D> custom_albedo_texture_;
+    godot::Ref<godot::Texture2D> custom_normal_texture_;
+    bool use_prefractured_artist_mesh_ = false;
+    std::vector<PackedChunkVertex> artist_opaque_verts_;
+    std::vector<uint32_t> artist_opaque_indices_;
+    std::vector<PackedChunkVertex> artist_glass_verts_;
+    std::vector<uint32_t> artist_glass_indices_;
+
+    // Gameplay socket attachments (torches, chests, banners, doors attached to chunks)
+    struct ChunkAttachment {
+        uint64_t node_id = 0;
+        uint32_t chunk_index = 0;
+        godot::Transform3D local_offset;
+        bool detached_notified = false;
+    };
+    std::vector<ChunkAttachment> attachments_;
+
+    // Throttled spatial audio coalescer (prevents voice starvation during massive collapses!)
+    std::array<float, static_cast<size_t>(DestructionMaterialType::COUNT)> audio_cooldown_{};
+    uint32_t emitted_audio_cues_ = 0;
+
+    // Debounced AI navigation dirty AABB tracker (for NavigationRegion3D rebaking)
+    bool nav_dirty_ = false;
+    godot::AABB nav_dirty_aabb_;
+    float nav_emit_timer_ = 0.0f;
 
     // Per-node custom material overrides (persists across rebuild_structure)
     std::array<bool, static_cast<size_t>(DestructionMaterialType::COUNT)> has_material_override_{};
@@ -405,4 +496,5 @@ private:
 VARIANT_ENUM_CAST(xpbd::XPBDDebrisPool3D::BackendMode);
 VARIANT_ENUM_CAST(xpbd::XPBDDestructibleStructure3D::StructurePreset);
 VARIANT_ENUM_CAST(xpbd::XPBDDestructibleStructure3D::MaterialType);
+VARIANT_ENUM_CAST(xpbd::XPBDDestructibleStructure3D::DamageKind);
 VARIANT_ENUM_CAST(xpbd::XPBDDestructibleStructure3D::QualityOverride);
