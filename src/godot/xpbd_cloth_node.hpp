@@ -179,6 +179,17 @@ public:
 
     void set_material(const godot::Ref<godot::Material>& mat);
     godot::Ref<godot::Material> get_material() const { return material_; }
+    godot::Ref<godot::ShaderMaterial> get_gpu_shader_material() const { return gpu_shader_mat_; }
+    void sync_gpu_material_parameters();
+
+    // Distance fade for GPU cloth shader (-1 = inherit from StandardMaterial3D, 0 = Disabled,
+    // 1 = PixelAlpha, 2 = PixelDither, 3 = ObjectDither)
+    void set_distance_fade_mode(int mode);
+    int get_distance_fade_mode() const { return distance_fade_mode_; }
+    void set_distance_fade_min_distance(float d);
+    float get_distance_fade_min_distance() const { return distance_fade_min_distance_; }
+    void set_distance_fade_max_distance(float d);
+    float get_distance_fade_max_distance() const { return distance_fade_max_distance_; }
 
 protected:
     static void _bind_methods();
@@ -302,6 +313,13 @@ private:
     godot::Ref<godot::Material> material_;
     bool has_user_material_ = false;
     godot::Ref<godot::ShaderMaterial> gpu_shader_mat_;
+    bool gpu_shader_uses_alpha_ = false;
+    int distance_fade_mode_ = -1; // -1 = inherit from StandardMaterial3D, 0..3 = explicit override
+    float distance_fade_min_distance_ = 0.0f;
+    float distance_fade_max_distance_ = 10.0f;
+    int cached_gpu_fade_mode_ = -99;
+    float cached_gpu_fade_min_ = -1.0f;
+    float cached_gpu_fade_max_ = -1.0f;
     godot::Ref<godot::Texture2DRD> pos_tex_rd_;
     godot::Ref<godot::Texture2DRD> norm_tex_rd_;
 

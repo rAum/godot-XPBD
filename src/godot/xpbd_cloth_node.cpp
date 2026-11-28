@@ -45,6 +45,17 @@ inline void pack_transform_3x4(const Transform3D& m, float* dst12) {
     dst12[8] = m.basis[2][0]; dst12[9] = m.basis[2][1]; dst12[10] = m.basis[2][2]; dst12[11] = m.origin.z;
 }
 
+inline Vector4 texture_channel_mask(BaseMaterial3D::TextureChannel ch) {
+    switch (ch) {
+        case BaseMaterial3D::TEXTURE_CHANNEL_RED:       return Vector4(1.0f, 0.0f, 0.0f, 0.0f);
+        case BaseMaterial3D::TEXTURE_CHANNEL_GREEN:     return Vector4(0.0f, 1.0f, 0.0f, 0.0f);
+        case BaseMaterial3D::TEXTURE_CHANNEL_BLUE:      return Vector4(0.0f, 0.0f, 1.0f, 0.0f);
+        case BaseMaterial3D::TEXTURE_CHANNEL_ALPHA:     return Vector4(0.0f, 0.0f, 0.0f, 1.0f);
+        case BaseMaterial3D::TEXTURE_CHANNEL_GRAYSCALE: return Vector4(0.333333f, 0.333333f, 0.333333f, 0.0f);
+    }
+    return Vector4(1.0f, 0.0f, 0.0f, 0.0f);
+}
+
 } // namespace
 
 XPBDCloth3D::~XPBDCloth3D() {
@@ -174,6 +185,26 @@ void XPBDCloth3D::capture_rest_collider_clearance(float extra_margin) {
     }
 }
 
+void XPBDCloth3D::set_distance_fade_mode(int mode) {
+    distance_fade_mode_ = std::clamp(mode, -1, 3);
+    if (gpu_active_) sync_gpu_material_parameters();
+}
+
+void XPBDCloth3D::set_distance_fade_min_distance(float d) {
+    distance_fade_min_distance_ = std::max(0.0f, d);
+    if (gpu_active_) sync_gpu_material_parameters();
+}
+
+void XPBDCloth3D::set_distance_fade_max_distance(float d) {
+    distance_fade_max_distance_ = std::max(0.0f, d);
+    if (gpu_active_) sync_gpu_material_parameters();
+}
+
+void XPBDCloth3D::sync_gpu_material_parameters() {
+    if (!gpu_active_) return;
+    configure_gpu_material(gpu_tex_w_, gpu_tex_h_, gpu_using_uv2_);
+}
+
 void XPBDCloth3D::configure_gpu_material(uint32_t tex_w, uint32_t tex_h, bool use_uv2) {
     RenderingServer* rs = RenderingServer::get_singleton();
     if (!rs || !mesh_rid_.is_valid()) return;
@@ -188,30 +219,95 @@ void XPBDCloth3D::configure_gpu_material(uint32_t tex_w, uint32_t tex_h, bool us
         return;
     }
 
+    auto* smat = Object::cast_to<StandardMaterial3D>(material_.ptr());
+
+    int eff_fade_mode = 0;
+    float eff_fade_min = distance_fade_min_distance_;
+    float eff_fade_max = distance_fade_max_distance_;
+    if (distance_fade_mode_ >= 0) {
+        eff_fade_mode = distance_fade_mode_;
+    } else if (smat) {
+        eff_fade_mode = static_cast<int>(smat->get_distance_fade());
+        eff_fade_min = smat->get_distance_fade_min_distance();
+        eff_fade_max = smat->get_distance_fade_max_distance();
+    }
+
+    bool need_alpha_shader = (eff_fade_mode == static_cast<int>(BaseMaterial3D::DISTANCE_FADE_PIXEL_ALPHA));
+    if (smat) {
+        auto tr = smat->get_transparency();
+        if (tr == BaseMaterial3D::TRANSPARENCY_ALPHA || tr == BaseMaterial3D::TRANSPARENCY_ALPHA_DEPTH_PRE_PASS) {
+            need_alpha_shader = true;
+        }
+    }
+
     String sdir = resolve_shader_dir();
-    Ref<Shader> shader = ResourceLoader::get_singleton()->load(sdir.path_join("xpbd_gpu_cloth_surface.gdshader"));
+    String shader_file = need_alpha_shader
+        ? "xpbd_gpu_cloth_surface_alpha.gdshader"
+        : "xpbd_gpu_cloth_surface.gdshader";
+    Ref<Shader> shader = ResourceLoader::get_singleton()->load(sdir.path_join(shader_file));
+    if (!shader.is_valid() && need_alpha_shader) {
+        // Fallback to opaque shader (dither distance fade) if alpha shader isn't present
+        shader = ResourceLoader::get_singleton()->load(sdir.path_join("xpbd_gpu_cloth_surface.gdshader"));
+        need_alpha_shader = false;
+    }
     if (!shader.is_valid()) return;
 
     if (gpu_shader_mat_.is_null()) {
         gpu_shader_mat_.instantiate();
     }
-    gpu_shader_mat_->set_shader(shader);
+    if (gpu_shader_mat_->get_shader() != shader) {
+        gpu_shader_mat_->set_shader(shader);
+    }
+    gpu_shader_uses_alpha_ = need_alpha_shader;
+
     gpu_shader_mat_->set_shader_parameter("pos_tex", pos_tex_rd_);
     gpu_shader_mat_->set_shader_parameter("norm_tex", norm_tex_rd_);
     gpu_shader_mat_->set_shader_parameter("grid_dims", Vector2i(static_cast<int>(tex_w), static_cast<int>(tex_h)));
     gpu_shader_mat_->set_shader_parameter("use_uv2_lookup", use_uv2);
 
+    gpu_shader_mat_->set_shader_parameter("distance_fade_mode", eff_fade_mode);
+    gpu_shader_mat_->set_shader_parameter("distance_fade_min", eff_fade_min);
+    gpu_shader_mat_->set_shader_parameter("distance_fade_max", eff_fade_max);
+    gpu_shader_mat_->set_shader_parameter("use_object_world_pos", world_space_sim_);
+    gpu_shader_mat_->set_shader_parameter("object_world_pos", get_global_position());
+    cached_gpu_fade_mode_ = eff_fade_mode;
+    cached_gpu_fade_min_ = eff_fade_min;
+    cached_gpu_fade_max_ = eff_fade_max;
+
     // Automatically forward artist PBR properties from StandardMaterial3D (GLTF skirt/coat textures!)
-    if (auto* smat = Object::cast_to<StandardMaterial3D>(material_.ptr())) {
+    if (smat) {
         gpu_shader_mat_->set_shader_parameter("albedo_color", smat->get_albedo());
         gpu_shader_mat_->set_shader_parameter("roughness_val", smat->get_roughness());
         gpu_shader_mat_->set_shader_parameter("metallic_val", smat->get_metallic());
         gpu_shader_mat_->set_shader_parameter("procedural_weave", false);
 
+        Vector3 uv_sc = smat->get_uv1_scale();
+        Vector3 uv_off = smat->get_uv1_offset();
+        gpu_shader_mat_->set_shader_parameter("uv1_scale", Vector2(uv_sc.x, uv_sc.y));
+        gpu_shader_mat_->set_shader_parameter("uv1_offset", Vector2(uv_off.x, uv_off.y));
+
+        bool use_scissor = (smat->get_transparency() == BaseMaterial3D::TRANSPARENCY_ALPHA_SCISSOR);
+        gpu_shader_mat_->set_shader_parameter("use_alpha_scissor", use_scissor);
+        gpu_shader_mat_->set_shader_parameter("alpha_scissor_threshold", smat->get_alpha_scissor_threshold());
+
         Ref<Texture2D> atex = smat->get_texture(BaseMaterial3D::TEXTURE_ALBEDO);
         gpu_shader_mat_->set_shader_parameter("use_albedo_tex", atex.is_valid());
         if (atex.is_valid()) {
             gpu_shader_mat_->set_shader_parameter("albedo_tex", atex);
+        }
+
+        Ref<Texture2D> rtex = smat->get_texture(BaseMaterial3D::TEXTURE_ROUGHNESS);
+        gpu_shader_mat_->set_shader_parameter("use_roughness_tex", rtex.is_valid());
+        if (rtex.is_valid()) {
+            gpu_shader_mat_->set_shader_parameter("roughness_tex", rtex);
+            gpu_shader_mat_->set_shader_parameter("roughness_channel", texture_channel_mask(smat->get_roughness_texture_channel()));
+        }
+
+        Ref<Texture2D> mtex = smat->get_texture(BaseMaterial3D::TEXTURE_METALLIC);
+        gpu_shader_mat_->set_shader_parameter("use_metallic_tex", mtex.is_valid());
+        if (mtex.is_valid()) {
+            gpu_shader_mat_->set_shader_parameter("metallic_tex", mtex);
+            gpu_shader_mat_->set_shader_parameter("metallic_channel", texture_channel_mask(smat->get_metallic_texture_channel()));
         }
 
         Ref<Texture2D> ntex = smat->get_texture(BaseMaterial3D::TEXTURE_NORMAL);
@@ -224,7 +320,12 @@ void XPBDCloth3D::configure_gpu_material(uint32_t tex_w, uint32_t tex_h, bool us
     } else {
         gpu_shader_mat_->set_shader_parameter("procedural_weave", true);
         gpu_shader_mat_->set_shader_parameter("use_albedo_tex", false);
+        gpu_shader_mat_->set_shader_parameter("use_roughness_tex", false);
+        gpu_shader_mat_->set_shader_parameter("use_metallic_tex", false);
         gpu_shader_mat_->set_shader_parameter("use_normal_map", false);
+        gpu_shader_mat_->set_shader_parameter("use_alpha_scissor", false);
+        gpu_shader_mat_->set_shader_parameter("uv1_scale", Vector2(1.0f, 1.0f));
+        gpu_shader_mat_->set_shader_parameter("uv1_offset", Vector2(0.0f, 0.0f));
     }
 
     rs->mesh_surface_set_material(mesh_rid_, 0, gpu_shader_mat_->get_rid());
@@ -1153,6 +1254,32 @@ void XPBDCloth3D::_physics_process(double delta) {
     }
 
     if (gpu_active_) {
+        if (gpu_shader_mat_.is_valid()) {
+            if (world_space_sim_) {
+                gpu_shader_mat_->set_shader_parameter("object_world_pos", gx.origin);
+            }
+            // Dynamically mirror runtime StandardMaterial3D distance-fade changes (e.g. camera proximity fade)
+            if (distance_fade_mode_ < 0) {
+                if (auto* smat = Object::cast_to<StandardMaterial3D>(material_.ptr())) {
+                    int m = static_cast<int>(smat->get_distance_fade());
+                    float fmin = smat->get_distance_fade_min_distance();
+                    float fmax = smat->get_distance_fade_max_distance();
+                    bool want_alpha = (m == static_cast<int>(BaseMaterial3D::DISTANCE_FADE_PIXEL_ALPHA)) ||
+                                      (smat->get_transparency() == BaseMaterial3D::TRANSPARENCY_ALPHA) ||
+                                      (smat->get_transparency() == BaseMaterial3D::TRANSPARENCY_ALPHA_DEPTH_PRE_PASS);
+                    if (want_alpha != gpu_shader_uses_alpha_) {
+                        configure_gpu_material(gpu_tex_w_, gpu_tex_h_, gpu_using_uv2_);
+                    } else if (m != cached_gpu_fade_mode_ || fmin != cached_gpu_fade_min_ || fmax != cached_gpu_fade_max_) {
+                        gpu_shader_mat_->set_shader_parameter("distance_fade_mode", m);
+                        gpu_shader_mat_->set_shader_parameter("distance_fade_min", fmin);
+                        gpu_shader_mat_->set_shader_parameter("distance_fade_max", fmax);
+                        cached_gpu_fade_mode_ = m;
+                        cached_gpu_fade_min_ = fmin;
+                        cached_gpu_fade_max_ = fmax;
+                    }
+                }
+            }
+        }
         if (rs) {
             // Compute bone palette ONLY (~3 KB for 64 bones) — GPU computes all per-vertex LBS skinning!
             uint32_t bcount = 0;
@@ -1527,6 +1654,25 @@ void XPBDCloth3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_material"), &XPBDCloth3D::get_material);
     ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "material", PROPERTY_HINT_RESOURCE_TYPE, "Material"),
                  "set_material", "get_material");
+
+    ClassDB::bind_method(D_METHOD("get_gpu_shader_material"), &XPBDCloth3D::get_gpu_shader_material);
+    ClassDB::bind_method(D_METHOD("sync_gpu_material_parameters"), &XPBDCloth3D::sync_gpu_material_parameters);
+
+    ClassDB::bind_method(D_METHOD("set_distance_fade_mode", "mode"), &XPBDCloth3D::set_distance_fade_mode);
+    ClassDB::bind_method(D_METHOD("get_distance_fade_mode"), &XPBDCloth3D::get_distance_fade_mode);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "distance_fade_mode", PROPERTY_HINT_ENUM,
+                              "InheritMaterial:-1,Disabled:0,PixelAlpha:1,PixelDither:2,ObjectDither:3"),
+                 "set_distance_fade_mode", "get_distance_fade_mode");
+
+    ClassDB::bind_method(D_METHOD("set_distance_fade_min_distance", "distance"), &XPBDCloth3D::set_distance_fade_min_distance);
+    ClassDB::bind_method(D_METHOD("get_distance_fade_min_distance"), &XPBDCloth3D::get_distance_fade_min_distance);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "distance_fade_min_distance", PROPERTY_HINT_RANGE, "0.0,100.0,0.05"),
+                 "set_distance_fade_min_distance", "get_distance_fade_min_distance");
+
+    ClassDB::bind_method(D_METHOD("set_distance_fade_max_distance", "distance"), &XPBDCloth3D::set_distance_fade_max_distance);
+    ClassDB::bind_method(D_METHOD("get_distance_fade_max_distance"), &XPBDCloth3D::get_distance_fade_max_distance);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "distance_fade_max_distance", PROPERTY_HINT_RANGE, "0.0,100.0,0.05"),
+                 "set_distance_fade_max_distance", "get_distance_fade_max_distance");
 }
 
 } // namespace xpbd

@@ -119,18 +119,8 @@ void RDClothCompute::compute_texture_dims(
 }
 
 RID RDClothCompute::load_compute_shader(RenderingDevice* rd, const String& path) {
-    // Path 1: Pre-imported Godot RDShaderFile resource
-    if (ResourceLoader::get_singleton()->exists(path)) {
-        Ref<RDShaderFile> file = ResourceLoader::get_singleton()->load(path);
-        if (file.is_valid()) {
-            Ref<RDShaderSPIRV> spirv = file->get_spirv();
-            if (spirv.is_valid() && !spirv->get_stage_bytecode(RenderingDevice::SHADER_STAGE_COMPUTE).is_empty()) {
-                return rd->shader_create_from_spirv(spirv);
-            }
-        }
-    }
-
-    // Path 2: Runtime GLSL compilation fallback (works immediately even before Godot creates .glsl.import!)
+    // Path 1: Compile from live .glsl source with Godot's content-hashed SPIR-V cache enabled.
+    // Avoids stale .godot/imported/*.res bytecode mismatches when upgrading addon versions!
     if (FileAccess::file_exists(path)) {
         String code = FileAccess::get_file_as_string(path);
         if (!code.is_empty()) {
@@ -149,6 +139,17 @@ RID RDClothCompute::load_compute_shader(RenderingDevice* rd, const String& path)
                 }
                 UtilityFunctions::push_error("XPBD GPU Cloth: GLSL compile error in ", path, ": ", err);
                 return RID();
+            }
+        }
+    }
+
+    // Path 2: Fallback to pre-imported Godot RDShaderFile (e.g. exported PCK without raw .glsl)
+    if (ResourceLoader::get_singleton()->exists(path)) {
+        Ref<RDShaderFile> file = ResourceLoader::get_singleton()->load(path);
+        if (file.is_valid()) {
+            Ref<RDShaderSPIRV> spirv = file->get_spirv();
+            if (spirv.is_valid() && !spirv->get_stage_bytecode(RenderingDevice::SHADER_STAGE_COMPUTE).is_empty()) {
+                return rd->shader_create_from_spirv(spirv);
             }
         }
     }
