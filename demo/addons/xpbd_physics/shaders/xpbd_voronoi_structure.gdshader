@@ -2,17 +2,40 @@ shader_type spatial;
 render_mode cull_back, depth_draw_opaque;
 
 // SOTA Single-Draw-Call GPU Transform-Palette Voronoi Destruction Shader
-// - Zero CPU vertex skinning (4xN RGBAF palette texture fetch per vertex)
-// - Dual Exterior (procedural wood/brick+mortar bump/concrete/steel) vs Craggy Interior PBR
-// - Radial blast scorch/soot charring around up to 4 recent blast sites
+// - Zero CPU vertex skinning via reusable xpbd_palette_transform.gdshaderinc
+// - Fully configurable PBR overrides (Exterior Albedo/Normal/ORM + Interior Albedo/Tint)
+// - Configurable fire ember palette, blast scorch intensity, crack threshold & bump relief
 // - Live 6-DOF structural stress fissures + optional Green->Amber->Red load-path overlay
 uniform sampler2D chunk_palette : filter_nearest, repeat_disable;
 uniform float stress_overlay = 0.0;
 uniform vec4 scorch_spots[4]; // xyz = structure-local blast center, w = scorch radius (<=0 unused)
+
+// Configurable PBR texture slots
 uniform bool use_custom_albedo = false;
 uniform sampler2D custom_albedo_texture : source_color, filter_linear_mipmap, repeat_enable;
 uniform bool use_custom_normal = false;
 uniform sampler2D custom_normal_texture : hint_normal, filter_linear_mipmap, repeat_enable;
+uniform bool use_custom_orm = false;
+uniform sampler2D custom_orm_texture : filter_linear_mipmap, repeat_enable; // R=AO, G=Roughness, B=Metallic
+uniform bool use_custom_interior_albedo = false;
+uniform sampler2D custom_interior_albedo_texture : source_color, filter_linear_mipmap, repeat_enable;
+
+// Configurable art-direction uniforms
+uniform float uv_scale = 1.0;
+uniform vec4 albedo_tint : source_color = vec4(1.0, 1.0, 1.0, 1.0);
+uniform vec4 interior_tint : source_color = vec4(1.0, 1.0, 1.0, 1.0);
+uniform float roughness_scale = 1.0;
+uniform float metallic_override = -1.0; // < 0 uses material default; 0..1 overrides
+uniform float interior_bump_strength = 0.52;
+uniform float scorch_strength = 0.78;
+uniform vec4 scorch_color : source_color = vec4(0.07, 0.06, 0.055, 1.0);
+uniform float crack_threshold = 0.72;
+uniform float crack_intensity = 0.88;
+uniform vec4 fire_color_core : source_color = vec4(1.0, 0.52, 0.05, 1.0);
+uniform vec4 fire_color_edge : source_color = vec4(0.95, 0.10, 0.01, 1.0);
+uniform float fire_emission_strength = 2.1;
+
+#include "xpbd_palette_transform.gdshaderinc"
 
 varying vec2 v_uv;
 varying vec3 v_color;
@@ -52,38 +75,24 @@ float fbm(vec2 p) {
 }
 
 void vertex() {
-    int cid = int(UV2.x);
     v_is_interior = UV2.y;
-    v_uv = UV;
+    v_uv = UV * max(0.05, uv_scale);
     v_color = COLOR.rgb;
 
-    vec4 r0 = texelFetch(chunk_palette, ivec2(0, cid), 0);
-    vec4 r1 = texelFetch(chunk_palette, ivec2(1, cid), 0);
-    vec4 r2 = texelFetch(chunk_palette, ivec2(2, cid), 0);
-    vec4 meta = texelFetch(chunk_palette, ivec2(3, cid), 0);
+    vec3 sp;
+    vec3 sn;
+    vec4 meta;
+    float burn;
+    xpbd_apply_chunk_palette(chunk_palette, UV2, VERTEX, NORMAL, sp, sn, meta, burn);
 
     v_stress = meta.x;
     v_damage = meta.y;
     v_mat_id = meta.z;
-    float vis_scale = (meta.w > 0.5) ? 1.0 : 0.0;
-    v_burn = clamp((meta.w - 1.0) * 0.5, 0.0, 1.0);
+    v_burn = burn;
 
-    vec3 p = VERTEX * vis_scale;
-    vec3 sp = vec3(
-        dot(r0.xyz, p) + r0.w,
-        dot(r1.xyz, p) + r1.w,
-        dot(r2.xyz, p) + r2.w
-    );
     VERTEX = sp;
     v_struct_pos = sp;
-
-    vec3 n = vec3(
-        dot(r0.xyz, NORMAL),
-        dot(r1.xyz, NORMAL),
-        dot(r2.xyz, NORMAL)
-    );
-    float nl = length(n);
-    NORMAL = (nl > 1e-5) ? (n / nl) : vec3(0.0, 1.0, 0.0);
+    NORMAL = sn;
 }
 
 void fragment() {
@@ -133,7 +142,6 @@ void fragment() {
             rough = mix(0.94, 0.78, is_brick);
             ao = mix(0.72, 1.0, is_brick);
 
-            // Subtle brick bevel normal perturbation along mortar joints
             float bx = (f.x < 0.10 ? -1.0 : (f.x > 0.90 ? 1.0 : 0.0)) * (1.0 - is_brick);
             float by = (f.y < 0.14 ? -1.0 : (f.y > 0.86 ? 1.0 : 0.0)) * (1.0 - is_brick);
             NORMAL = normalize(NORMAL + vec3(bx, by, 0.0) * 0.22);
@@ -177,7 +185,6 @@ void fragment() {
             float is_block = seam_x * seam_y;
             float block_v = hash21(cell);
             vec3 ashlar = v_color * (0.78 + 0.34 * block_v) * (0.84 + 0.28 * n_coarse);
-            // Subtle mossy/weathered tint near stone seams
             vec3 mortar = vec3(0.32, 0.33, 0.30) * (0.85 + 0.25 * n_fine);
             albedo = mix(mortar, ashlar, is_block);
             rough = mix(0.95, 0.82, is_block);
@@ -229,16 +236,35 @@ void fragment() {
         }
     }
 
-    // Optional artist PBR texture override on exterior faces (for Blender Cell Fracture / GLTF assets!)
-    if (!interior && use_custom_albedo) {
-        albedo = texture(custom_albedo_texture, v_uv).rgb;
-    }
-    if (!interior && use_custom_normal) {
-        NORMAL_MAP = texture(custom_normal_texture, v_uv).rgb;
-        NORMAL_MAP_DEPTH = 1.0;
+    // Optional artist PBR texture overrides on exterior & interior faces!
+    if (!interior) {
+        if (use_custom_albedo) {
+            albedo = texture(custom_albedo_texture, v_uv).rgb;
+        }
+        if (use_custom_normal) {
+            NORMAL_MAP = texture(custom_normal_texture, v_uv).rgb;
+            NORMAL_MAP_DEPTH = 1.0;
+        }
+        if (use_custom_orm) {
+            vec3 orm = texture(custom_orm_texture, v_uv).rgb;
+            ao *= orm.r;
+            rough = orm.g;
+            metal = orm.b;
+        }
+        albedo *= albedo_tint.rgb;
+    } else {
+        if (use_custom_interior_albedo) {
+            albedo = texture(custom_interior_albedo_texture, v_uv).rgb;
+        }
+        albedo *= interior_tint.rgb;
     }
 
-    // Active Fire Charring + Pulsing Glowing Ember Veins (burning WOOD / TIMBER_LOG!)
+    rough = clamp(rough * roughness_scale, 0.04, 1.0);
+    if (metallic_override >= 0.0) {
+        metal = clamp(metallic_override, 0.0, 1.0);
+    }
+
+    // Active Fire Charring + Configurable Pulsing Glowing Ember Veins!
     if (v_burn > 0.04) {
         float ember_n = fbm(v_uv * 9.5 + vec2(0.0, -TIME * 1.1));
         float char_mask = clamp(v_burn * 1.20, 0.0, 0.94);
@@ -246,7 +272,7 @@ void fragment() {
         rough = mix(rough, 0.97, char_mask);
         float glow = smoothstep(0.62, 0.86, ember_n + v_burn * 0.14) * v_burn;
         float flicker = 0.82 + 0.18 * sin(TIME * 14.0 + v_struct_pos.x * 7.0 + v_struct_pos.z * 5.0);
-        EMISSION += mix(vec3(0.95, 0.10, 0.01), vec3(1.0, 0.52, 0.05), glow) * glow * 2.1 * flicker;
+        EMISSION += mix(fire_color_edge.rgb, fire_color_core.rgb, glow) * glow * fire_emission_strength * flicker;
     }
 
     // Radial blast scorch / soot darkening around recent explosion sites!
@@ -259,17 +285,17 @@ void fragment() {
             scorch = max(scorch, t * t * (0.65 + 0.35 * n_coarse));
         }
     }
-    if (scorch > 0.01) {
-        albedo = mix(albedo, vec3(0.07, 0.06, 0.055), scorch * 0.78);
-        rough = mix(rough, 0.98, scorch * 0.7);
+    if (scorch > 0.01 && scorch_strength > 0.001) {
+        albedo = mix(albedo, scorch_color.rgb, clamp(scorch * scorch_strength, 0.0, 0.95));
+        rough = mix(rough, 0.98, clamp(scorch * scorch_strength, 0.0, 0.9));
     }
 
     // Procedural crack fissures on heavily stressed or damaged chunks
-    if (v_stress > 0.72 || v_damage > 0.15) {
+    if ((v_stress > crack_threshold || v_damage > 0.15) && crack_intensity > 0.001) {
         float crack_val = abs(fbm(v_uv * 9.5) - 0.5);
         float crack = 1.0 - smoothstep(0.015, 0.048, crack_val);
-        float strength = clamp(max(v_stress - 0.70, v_damage), 0.0, 1.0);
-        albedo = mix(albedo, albedo * 0.18, crack * strength * 0.88);
+        float strength = clamp(max(v_stress - (crack_threshold - 0.02), v_damage), 0.0, 1.0);
+        albedo = mix(albedo, albedo * 0.18, crack * strength * crack_intensity);
     }
 
     // Optional live 6-DOF Structural Load Heat-Map Overlay
@@ -285,10 +311,10 @@ void fragment() {
     }
 
     // Craggy rocky normal perturbation on interior fracture planes
-    if (interior) {
+    if (interior && interior_bump_strength > 0.001) {
         float gx = noise2(v_uv * 34.0 + vec2(0.07, 0.0)) - noise2(v_uv * 34.0 - vec2(0.07, 0.0));
         float gy = noise2(v_uv * 34.0 + vec2(0.0, 0.07)) - noise2(v_uv * 34.0 - vec2(0.0, 0.07));
-        NORMAL = normalize(NORMAL + vec3(gx, gy, 0.0) * 0.52);
+        NORMAL = normalize(NORMAL + vec3(gx, gy, 0.0) * interior_bump_strength);
     }
 
     ALBEDO = albedo;

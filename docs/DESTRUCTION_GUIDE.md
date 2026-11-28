@@ -1,0 +1,119 @@
+# XPBD Structural Destruction — Quick Setup & Production Guide (Godot 4.7+)
+
+A drop-in, Steam Deck minspec (**0.015–0.087 ms/frame**) Hybrid **Voronoi + Narrow-Band SDF + 6-DOF Equilibrium + Native `PhysicsServer3D`** structural destruction subsystem.
+
+---
+
+## 1. 30-Second Scene Setup
+
+1. Copy `addons/xpbd_physics/` into your Godot 4.7+ project's `res://addons/xpbd_physics/` and enable **XPBD Physics** in **Project → Project Settings → Plugins**.
+2. Set up the shared level rig in **1 click** (choose either):
+   - **Menu:** **Project → Tools → XPBD: Setup Destruction Rig in Current Scene**, OR
+   - **Prefab:** Drag `res://addons/xpbd_physics/prefabs/destruction_level_rig.tscn` into your scene (adds `XPBDWorld3D` + `XPBDDebrisPool3D` + `XPBDDestructionVFXController`), OR
+   - **Inspector:** Select any `XPBDDestructibleStructure3D` and click **Ensure Level Rig**.
+3. Add an `XPBDDestructibleStructure3D` as a child of `XPBDWorld3D`:
+   - Pick a built-in `preset` (`Wooden_Barrel`, `Wooden_Crate`, `Brick_Wall`, `Two_Story_Building`, `Fantasy_Watchtower`), **or** bake your own mesh (Section 2 below).
+4. Add your `CharacterBody3D` player, enemies, and `RigidBody3D` projectiles to group `"xpbd_collider"` for automatic two-way collisions, rubble kicking, and high-speed smash-through impacts.
+
+---
+
+## 2. Baking Your Own Artist Meshes (`.glb`, `.obj`, Blender Cell Fracture)
+
+### Workflow A — Bake Any Solid / Curved / Hollow Mesh via SDF Voronoi (Zero Blender Prep!)
+Works on curved arches, columns, statues, walls, barrels, and imported `.glb` assets while preserving **100% of exterior UVs & normals** and placing **zero ghost shards** inside hollow archways.
+
+1. Place your `MeshInstance3D` (or imported `.glb` scene) as a child of `XPBDDestructibleStructure3D`.
+2. In the Inspector top panel, choose **Cells**, **Material**, and **Pattern** (`Isotropic`, `Wood Splinter`, `Radial`) and click **Bake Child Meshes (SDF)**.
+3. Click **Save `.xpbd_dest`** — this writes a compact binary asset (`~300–400 KB`) and binds `baked_asset_path`. At runtime it restores in **`~0.1 ms`** with zero hitching!
+
+```gdscript
+# Equivalent GDScript API:
+structure.bake_mesh_node($GothicArchMesh, 16, XPBDDestructibleStructure3D.MAT_STONE, 0, 0.10, 0.08, 1.15)
+structure.bake_to_file("res://assets/baked/gothic_arch.xpbd_dest")
+# In production: simply set structure.baked_asset_path = "res://assets/baked/gothic_arch.xpbd_dest"
+```
+
+### Workflow B — Import Pre-Fractured Blender Cell Fracture `.glb`
+1. In Blender, apply **Cell Fracture** with a second material slot assigned to interior faces (Surface 1+ is automatically tagged `is_interior = 1.0`!).
+2. Export as `.glb`, place as a child of `XPBDDestructibleStructure3D`, and click **Import Pre-Fractured GLB** → **Save `.xpbd_dest`**.
+
+### Workflow C — Real-Time Volumetric SDF Crater Carving & Cut-in-Half Splitting
+No pre-fracture seams at all — carve organic raw stone craters, tunnels, or slice stone pillars completely in half at runtime (updates live `PhysicsServer3D` concave collision and detaches severed floating halves into falling rigid islands automatically!):
+
+```gdscript
+# Monolith / pillar or organic boulder:
+pillar.build_sdf_carvable_box(Vector3(0.6, 1.2, 0.6), XPBDDestructibleStructure3D.MAT_STONE)
+# or: boulder.build_sdf_carvable_rock(Vector3(0.9, 0.75, 0.85), XPBDDestructibleStructure3D.MAT_STONE)
+
+# Carve jagged craters at runtime (auto-updates concave collider + splits severed tops!):
+pillar.carve_sdf_crater(hit_world_pos, 0.65, 0.08)
+```
+
+---
+
+## 3. Gameplay Combat, Materials, Fire & Godot Physics
+
+### Demolition & Fantasy Damage Types
+```gdscript
+# Explosive siege blast:
+structure.apply_blast(hit_pos, 1.8, 9.0, 2.5, XPBDDestructibleStructure3D.DMG_EXPLOSIVE)
+
+# Melee / arrow / warhammer / arcane hit:
+structure.apply_impact(hit_pos, hit_vel * 8.0, 0.75, 1.4, XPBDDestructibleStructure3D.DMG_BLUNT)
+
+# Spreading fire on WOOD / TIMBER_LOG (chars black with ember veins & collapses burning roofs):
+structure.ignite_at(hit_pos, 1.5, 0.95)
+
+# Check falling rubble crush damage against player/enemy CharacterBody3D:
+var hit: Dictionary = structure.query_impact_at_point(player.global_position, 0.7)
+if hit.hit and hit.damage_hint > 15.0:
+    player.take_damage(hit.damage_hint)
+```
+
+- **10 Built-in Materials:** `MAT_WOOD`, `MAT_BRICK`, `MAT_CONCRETE`, `MAT_STEEL`, `MAT_GLASS`, `MAT_STONE`, `MAT_TIMBER_LOG`, `MAT_ICE` (sliding `friction=0.06`), `MAT_CRYSTAL` (bouncy emissive shatter), `MAT_COBBLESTONE` (crumbly mortar avalanches).
+- **8 Damage Types:** `DMG_GENERIC`, `DMG_BLUNT`, `DMG_SLASH`, `DMG_PIERCE`, `DMG_FIRE`, `DMG_FROST`, `DMG_EXPLOSIVE`, `DMG_ARCANE`.
+
+### Gameplay Sockets, Audio, AI Navmesh & Save/Load
+- **Mount torches / banners / doors:** `structure.attach_node_to_chunk($WallTorch, $WallTorch.global_position)` — emits `attachment_detached(node, chunk_idx)` when broken loose.
+- **Spatial Audio:** Connect `audio_cue(world_pos, material, energy, event_kind)` (automatically throttled/coalesced per material).
+- **AI Navigation:** Connect `navigation_dirty(world_bounds: AABB)` to trigger `NavigationRegion3D.bake_navigation_mesh()`.
+- **Save/Load & Multiplayer Delta (~53 bytes):** `var bytes := structure.serialize_destruction_state()` / `structure.apply_destruction_state(bytes)`.
+
+---
+
+## 4. Full Look Configurability, `.tres` Presets & Custom Shaders
+
+### Zero-Code `.tres` Presets
+Drag any `XPBDDestructionMaterialPreset` or `XPBDDestructionTuningProfile` resource into **Apply `.tres`** in the Inspector (two ready-to-use examples are included in `addons/xpbd_physics/resources/presets/`: `wildfire_timber.tres` and `steam_deck_60fps.tres`).
+
+### Inspector Visual Appearance Group
+Every `XPBDDestructibleStructure3D` exposes:
+- Exterior & interior PBR maps: `custom_albedo_texture`, `custom_normal_texture`, `custom_orm_texture` (`R=AO, G=Roughness, B=Metallic`), `custom_interior_albedo_texture`, plus full `material` / `glass_material` overrides.
+- Tints & surface controls: `albedo_tint`, `interior_tint`, `mesh_uv_scale`, `shader_uv_scale`, `roughness_scale`, `metallic_override`, `interior_bump_strength`.
+- FX controls: `fire_color_core`, `fire_color_edge`, `fire_emission_strength` (orange fire, green wildfire, blue arcane flames), `scorch_strength`, `scorch_color`, `crack_threshold`, `crack_intensity`, and `glass_tint` / `glass_emission_tint` / `glass_fresnel_power` / `glass_alpha_scale`.
+
+### Writing Your Own Custom / Cel-Shaded / Triplanar Destruction Shader
+Drop a single `#include` into any Godot 4 spatial shader to inherit 1-draw-call GPU palette skinning:
+
+```glsl
+shader_type spatial;
+uniform sampler2D chunk_palette : filter_nearest, repeat_disable;
+#include "res://addons/xpbd_physics/shaders/xpbd_palette_transform.gdshaderinc"
+
+void vertex() {
+    vec3 sp, sn;
+    vec4 meta;
+    float burn;
+    xpbd_apply_chunk_palette(chunk_palette, UV2, VERTEX, NORMAL, sp, sn, meta, burn);
+    VERTEX = sp;
+    NORMAL = sn;
+}
+```
+
+---
+
+## 5. Performance Scaling & Elevated Terrain
+
+- **Hardware Quality Tiers:** `quality_override` (`Auto_From_World`, `Low_End`, `Balanced_SteamDeck`, `High_Ultra`), plus fine-grained `Solver Tradeoffs & LOD` overrides (`solver_substeps`, `solver_equilibrium_iterations`, `solver_max_active_islands`, `voronoi_detail_scale`, `interior_displacement_mode`, `hinge_joints_mode`, `static_crushing_mode`, `rebar_spawning_mode`).
+- **Distance LOD:** Configure `lod_distance_low` (default `45 m`) and `lod_distance_sleep` (default `95 m`).
+- **Hills & Elevated Floors:** Enable `auto_detect_ground_y = true` or click **Auto Ground Y** in the Inspector so structures placed above `y = 0` automatically detect their local floor height via `PhysicsDirectSpaceState3D`.

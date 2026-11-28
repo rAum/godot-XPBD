@@ -13,7 +13,7 @@ func _parse_begin(object: Object) -> void:
 	box.add_theme_constant_override("separation", 6)
 
 	var header := Label.new()
-	header.text = "XPBD Destruction Baker & Tools (SDF Voronoi + .xpbd_dest)"
+	header.text = "XPBD Destruction Baker & Presets (SDF Voronoi + .xpbd_dest)"
 	box.add_child(header)
 
 	# Row 0: Artist bake parameters (cell count, material, fracture pattern)
@@ -97,4 +97,78 @@ func _parse_begin(object: Object) -> void:
 	row2.add_child(btn_stress)
 	box.add_child(row2)
 
+	# Row 3: Zero-Code .tres Preset Picker (Material or Tuning Profile!)
+	var row3 := HBoxContainer.new()
+	var preset_lbl := Label.new()
+	preset_lbl.text = "Apply .tres:"
+	row3.add_child(preset_lbl)
+
+	var picker := EditorResourcePicker.new()
+	picker.base_type = "Resource"
+	picker.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	picker.resource_changed.connect(func(res: Resource):
+		if res != null and res.has_method("apply_to"):
+			res.apply_to(object)
+			print("[XPBD Baker] Applied preset '%s' to %s." % [res.resource_path, object.name])
+		elif res != null:
+			push_warning("[XPBD Baker] Selected resource is not an XPBDDestructionMaterialPreset or XPBDDestructionTuningProfile.")
+	)
+	row3.add_child(picker)
+
+	var btn_rig := Button.new()
+	btn_rig.text = "Ensure Level Rig"
+	btn_rig.tooltip_text = "Auto-creates XPBDWorld3D + XPBDDebrisPool3D + XPBDDestructionVFXController in the current scene if missing."
+	btn_rig.pressed.connect(func():
+		_ensure_level_rig(object)
+	)
+	row3.add_child(btn_rig)
+	box.add_child(row3)
+
 	add_custom_control(box)
+
+
+static func _ensure_level_rig(context_node: Object) -> void:
+	var root: Node = null
+	if context_node is Node and context_node.get_tree() != null:
+		root = context_node.get_tree().edited_scene_root
+	if root == null:
+		push_warning("[XPBD Setup] Open a 3D scene first to create the XPBD Destruction Level Rig.")
+		return
+
+	var world: Node = _find_by_class(root, "XPBDWorld3D")
+	if world == null:
+		world = ClassDB.instantiate("XPBDWorld3D")
+		world.name = "XPBDWorld3D"
+		root.add_child(world)
+		world.owner = root
+		print("[XPBD Setup] Added XPBDWorld3D to '%s'." % root.name)
+
+	var pool: Node = _find_by_class(root, "XPBDDebrisPool3D")
+	if pool == null:
+		pool = ClassDB.instantiate("XPBDDebrisPool3D")
+		pool.name = "SharedDebrisPool"
+		world.add_child(pool)
+		pool.owner = root
+		print("[XPBD Setup] Added XPBDDebrisPool3D under XPBDWorld3D.")
+
+	var vfx: Node = root.find_child("DestructionVFX", true, false)
+	if vfx == null:
+		var vfx_script = load("res://addons/xpbd_physics/destruction_vfx_controller.gd")
+		if vfx_script != null:
+			vfx = vfx_script.new()
+			vfx.name = "DestructionVFX"
+			world.add_child(vfx)
+			vfx.owner = root
+			print("[XPBD Setup] Added XPBDDestructionVFXController under XPBDWorld3D.")
+
+	print("[XPBD Setup] Destruction Level Rig ready!")
+
+
+static func _find_by_class(node: Node, target_class: String) -> Node:
+	if node.get_class() == target_class:
+		return node
+	for child in node.get_children():
+		var found := _find_by_class(child, target_class)
+		if found != null:
+			return found
+	return null
