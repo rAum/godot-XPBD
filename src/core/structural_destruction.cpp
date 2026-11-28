@@ -210,6 +210,69 @@ uint32_t StructuralDestructionSolver::add_chunk(
     return add_poly_chunk(box, pos, rot, material, role, flags, parent_chunk, 0u);
 }
 
+uint32_t StructuralDestructionSolver::spawn_detached_dynamic_chunk(
+    const Vec3& local_pos,
+    const Vec3& half_extents,
+    float volume,
+    const std::vector<Vec3>& hull_verts,
+    DestructionMaterialType material,
+    const Vec3& initial_vel,
+    const Vec3& initial_ang_vel
+) {
+    Vec3 he{
+        std::max(0.03f, half_extents.x),
+        std::max(0.03f, half_extents.y),
+        std::max(0.03f, half_extents.z)
+    };
+    ConvexPolyhedron poly = make_convex_box(he);
+    finalize_convex_polyhedron(poly);
+    if (volume > 1e-5f) poly.volume = volume;
+    if (hull_verts.size() >= 4u) poly.unique_verts = hull_verts;
+
+    uint32_t cid = add_poly_chunk(poly, local_pos, Quat{}, material, ChunkRole::STRUCTURAL, CHUNK_DYNAMIC, -1, 0u);
+    auto& ch = chunks_[cid];
+    const auto& mat = get_material(material);
+
+    DynamicIsland isl;
+    isl.pos = local_pos;
+    isl.prev_pos = local_pos;
+    isl.vel = initial_vel;
+    isl.rot = Quat{};
+    isl.prev_rot = Quat{};
+    isl.ang_vel = initial_ang_vel;
+    isl.mass = std::max(1.5f, ch.mass);
+    isl.inv_mass = 1.0f / isl.mass;
+    isl.local_half_extents = he;
+    isl.bounding_radius = he.length();
+    isl.restitution = mat.restitution;
+    isl.friction = mat.friction;
+
+    float sx = 2.0f * he.x, sy = 2.0f * he.y, sz = 2.0f * he.z;
+    float ix = std::max(0.05f, (1.0f / 12.0f) * isl.mass * (sy * sy + sz * sz));
+    float iy = std::max(0.05f, (1.0f / 12.0f) * isl.mass * (sx * sx + sz * sz));
+    float iz = std::max(0.05f, (1.0f / 12.0f) * isl.mass * (sx * sx + sy * sy));
+    isl.inv_inertia_local = {1.0f / ix, 1.0f / iy, 1.0f / iz};
+    isl.chunks.push_back(cid);
+
+    int32_t isl_idx = static_cast<int32_t>(islands_.size());
+    islands_.push_back(std::move(isl));
+
+    ch.island_index = isl_idx;
+    ch.island_local_pos = {0, 0, 0};
+    ch.island_local_rot = Quat{};
+    intact_ = false;
+    refresh_stats_counts();
+
+    DestructionEvent ev;
+    ev.type = DestructionEvent::ISLAND_DETACHED;
+    ev.pos = local_pos;
+    ev.normal = {0, 1, 0};
+    ev.intensity = std::clamp(ch.mass / 120.0f, 0.5f, 3.0f);
+    ev.material = material;
+    pending_events_.push_back(ev);
+    return cid;
+}
+
 std::vector<uint32_t> StructuralDestructionSolver::add_voronoi_element(
     const ConvexPolyhedron& base_shape,
     const Vec3& world_offset,

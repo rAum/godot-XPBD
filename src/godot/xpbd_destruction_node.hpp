@@ -186,6 +186,12 @@ public:
         QUALITY_HIGH_ULTRA = 3
     };
 
+    enum FeatureToggle {
+        FEATURE_AUTO = 0,
+        FEATURE_DISABLED = 1,
+        FEATURE_ENABLED = 2
+    };
+
     XPBDDestructibleStructure3D() = default;
     ~XPBDDestructibleStructure3D() override;
 
@@ -235,9 +241,19 @@ public:
     bool bake_to_file(const godot::String& file_path) const;
     bool load_baked_file(const godot::String& file_path);
 
-    // Real-Time Volumetric SDF Crater Carving (carve arbitrary jagged holes out of solid stone/ice/crystal!)
+    // Real-Time Volumetric SDF Crater Carving (with Live Concave Collision & Cut-in-Half Splitting!)
     void build_sdf_carvable_rock(const godot::Vector3& radii = godot::Vector3(0.95f, 0.80f, 0.85f), int material_type = MAT_STONE);
+    void build_sdf_carvable_box(const godot::Vector3& half_extents = godot::Vector3(0.65f, 1.35f, 0.65f), int material_type = MAT_STONE);
     int carve_sdf_crater(const godot::Vector3& world_center, float radius = 0.45f, float noise_amp = 0.14f);
+
+    // Apply a full Dictionary tuning profile (used by XPBDDestructionTuningProfile .tres resources!)
+    void apply_tuning_profile(const godot::Dictionary& profile);
+    // Auto-detect local ground_y via downward PhysicsDirectSpaceState3D raycast (for hills & elevated floors!)
+    float detect_ground_y(float max_ray_dist = 20.0f);
+
+    // Shader material getters so custom GDScript effects can animate uniforms directly
+    godot::Ref<godot::ShaderMaterial> get_opaque_shader_material() const { return voronoi_shader_mat_; }
+    godot::Ref<godot::ShaderMaterial> get_glass_shader_material() const { return glass_shader_mat_; }
 
     // Exact 3D OBB raycast in world space -> Dictionary {hit, chunk_index, distance, position, normal, role, material}
     godot::Dictionary raycast_world(
@@ -320,6 +336,125 @@ public:
     void set_custom_normal_texture(const godot::Ref<godot::Texture2D>& tex);
     godot::Ref<godot::Texture2D> get_custom_normal_texture() const { return custom_normal_texture_; }
 
+    void set_custom_orm_texture(const godot::Ref<godot::Texture2D>& tex);
+    godot::Ref<godot::Texture2D> get_custom_orm_texture() const { return custom_orm_texture_; }
+
+    void set_custom_interior_albedo_texture(const godot::Ref<godot::Texture2D>& tex);
+    godot::Ref<godot::Texture2D> get_custom_interior_albedo_texture() const { return custom_interior_albedo_texture_; }
+
+    void set_glass_material(const godot::Ref<godot::Material>& m) { glass_material_ = m; }
+    godot::Ref<godot::Material> get_glass_material() const { return glass_material_; }
+
+    // Full Visual Appearance Configurability
+    void set_mesh_uv_scale(float s) { mesh_uv_scale_ = std::clamp(s, 0.05f, 16.0f); }
+    float get_mesh_uv_scale() const { return mesh_uv_scale_; }
+
+    void set_shader_uv_scale(float s);
+    float get_shader_uv_scale() const { return shader_uv_scale_; }
+
+    void set_albedo_tint(const godot::Color& c);
+    godot::Color get_albedo_tint() const { return albedo_tint_; }
+
+    void set_interior_tint(const godot::Color& c);
+    godot::Color get_interior_tint() const { return interior_tint_; }
+
+    void set_roughness_scale(float s);
+    float get_roughness_scale() const { return roughness_scale_; }
+
+    void set_metallic_override(float m);
+    float get_metallic_override() const { return metallic_override_; }
+
+    void set_interior_bump_strength(float s);
+    float get_interior_bump_strength() const { return interior_bump_strength_; }
+
+    void set_scorch_strength(float s);
+    float get_scorch_strength() const { return scorch_strength_; }
+
+    void set_scorch_color(const godot::Color& c);
+    godot::Color get_scorch_color() const { return scorch_color_; }
+
+    void set_crack_threshold(float t);
+    float get_crack_threshold() const { return crack_threshold_; }
+
+    void set_crack_intensity(float i);
+    float get_crack_intensity() const { return crack_intensity_; }
+
+    void set_fire_color_core(const godot::Color& c);
+    godot::Color get_fire_color_core() const { return fire_color_core_; }
+
+    void set_fire_color_edge(const godot::Color& c);
+    godot::Color get_fire_color_edge() const { return fire_color_edge_; }
+
+    void set_fire_emission_strength(float s);
+    float get_fire_emission_strength() const { return fire_emission_strength_; }
+
+    void set_glass_tint(const godot::Color& c);
+    godot::Color get_glass_tint() const { return glass_tint_; }
+
+    void set_glass_emission_tint(const godot::Color& c);
+    godot::Color get_glass_emission_tint() const { return glass_emission_tint_; }
+
+    void set_glass_fresnel_power(float p);
+    float get_glass_fresnel_power() const { return glass_fresnel_power_; }
+
+    void set_glass_alpha_scale(float a);
+    float get_glass_alpha_scale() const { return glass_alpha_scale_; }
+
+    void set_glass_roughness_override(float r);
+    float get_glass_roughness_override() const { return glass_roughness_override_; }
+
+    // Solver Tradeoffs, Ground Height & Distance LOD
+    void set_ground_y(float y);
+    float get_ground_y() const { return ground_y_; }
+
+    void set_auto_detect_ground_y(bool a) { auto_detect_ground_y_ = a; }
+    bool get_auto_detect_ground_y() const { return auto_detect_ground_y_; }
+
+    void set_solver_substeps(int s);
+    int get_solver_substeps() const { return solver_substeps_; }
+
+    void set_solver_equilibrium_iterations(int it);
+    int get_solver_equilibrium_iterations() const { return solver_equilibrium_iterations_; }
+
+    void set_solver_max_active_islands(int cap);
+    int get_solver_max_active_islands() const { return solver_max_active_islands_; }
+
+    void set_voronoi_detail_scale(float s);
+    float get_voronoi_detail_scale() const { return voronoi_detail_scale_; }
+
+    void set_stress_cascade_rate(float r);
+    float get_stress_cascade_rate() const { return stress_cascade_rate_; }
+
+    void set_impact_fracture_speed(float s);
+    float get_impact_fracture_speed() const { return impact_fracture_speed_; }
+
+    void set_sleep_delay(float d);
+    float get_sleep_delay() const { return sleep_delay_; }
+
+    void set_interior_displacement_mode(int m);
+    int get_interior_displacement_mode() const { return static_cast<int>(interior_displacement_mode_); }
+
+    void set_hinge_joints_mode(int m);
+    int get_hinge_joints_mode() const { return static_cast<int>(hinge_joints_mode_); }
+
+    void set_static_crushing_mode(int m);
+    int get_static_crushing_mode() const { return static_cast<int>(static_crushing_mode_); }
+
+    void set_rebar_spawning_mode(int m);
+    int get_rebar_spawning_mode() const { return static_cast<int>(rebar_spawning_mode_); }
+
+    void set_lod_distance_low(float d) { lod_distance_low_ = std::max(0.0f, d); }
+    float get_lod_distance_low() const { return lod_distance_low_; }
+
+    void set_lod_distance_sleep(float d) { lod_distance_sleep_ = std::max(0.0f, d); }
+    float get_lod_distance_sleep() const { return lod_distance_sleep_; }
+
+    void set_sdf_concave_collision(bool e) { sdf_concave_collision_ = e; }
+    bool get_sdf_concave_collision() const { return sdf_concave_collision_; }
+
+    void set_sdf_auto_split_disconnected(bool e) { sdf_auto_split_disconnected_ = e; }
+    bool get_sdf_auto_split_disconnected() const { return sdf_auto_split_disconnected_; }
+
     void set_baked_asset_path(const godot::String& p);
     godot::String get_baked_asset_path() const { return baked_asset_path_; }
 
@@ -385,6 +520,13 @@ private:
     void apply_material_overrides_to_solver();
     void setup_voronoi_mesh_and_palette();
     void apply_custom_texture_uniforms();
+    void apply_visual_uniforms();
+    godot::AABB compute_tight_local_aabb() const;
+    void update_mesh_aabb(bool force = false);
+    void reallocate_palette_if_needed();
+    void update_distance_lod();
+    void rebuild_sdf_mesh_and_collider(bool is_translucent);
+    void sync_sdf_physics_collider();
     godot::RID create_chunk_physics_shape(const DestructibleChunk& ch) const;
     void setup_static_physics_body();
     void sync_godot_physics_colliders();
@@ -468,9 +610,57 @@ private:
     size_t rubble_fifo_cursor_ = 0;
     std::vector<StructuralDestructionSolver::SettledRubbleBox> scratch_settled_rubble_;
 
-    // Optional artist PBR textures & pre-fractured artist geometry cache
+    // Optional artist PBR textures, full look uniforms & pre-fractured artist geometry cache
     godot::Ref<godot::Texture2D> custom_albedo_texture_;
     godot::Ref<godot::Texture2D> custom_normal_texture_;
+    godot::Ref<godot::Texture2D> custom_orm_texture_;
+    godot::Ref<godot::Texture2D> custom_interior_albedo_texture_;
+    godot::Ref<godot::Material> glass_material_;
+    float mesh_uv_scale_ = 0.85f;
+    float shader_uv_scale_ = 1.0f;
+    godot::Color albedo_tint_{1.0f, 1.0f, 1.0f, 1.0f};
+    godot::Color interior_tint_{1.0f, 1.0f, 1.0f, 1.0f};
+    float roughness_scale_ = 1.0f;
+    float metallic_override_ = -1.0f;
+    float interior_bump_strength_ = 0.52f;
+    float scorch_strength_ = 0.78f;
+    godot::Color scorch_color_{0.07f, 0.06f, 0.055f, 1.0f};
+    float crack_threshold_ = 0.72f;
+    float crack_intensity_ = 0.88f;
+    godot::Color fire_color_core_{1.0f, 0.52f, 0.05f, 1.0f};
+    godot::Color fire_color_edge_{0.95f, 0.10f, 0.01f, 1.0f};
+    float fire_emission_strength_ = 2.1f;
+    godot::Color glass_tint_{1.0f, 1.0f, 1.0f, 1.0f};
+    godot::Color glass_emission_tint_{1.0f, 1.0f, 1.0f, 1.0f};
+    float glass_fresnel_power_ = 2.5f;
+    float glass_alpha_scale_ = 1.0f;
+    float glass_roughness_override_ = -1.0f;
+
+    // Fine-grained solver tradeoff overrides & Distance LOD
+    float ground_y_ = 0.0f;
+    bool auto_detect_ground_y_ = false;
+    int solver_substeps_ = 0;               // 0 = Auto from tier
+    int solver_equilibrium_iterations_ = 0; // 0 = Auto from tier
+    int solver_max_active_islands_ = 0;     // 0 = Auto from tier
+    float voronoi_detail_scale_ = 0.0f;     // 0 = Auto from tier
+    float stress_cascade_rate_ = 5.5f;
+    float impact_fracture_speed_ = 1.65f;
+    float sleep_delay_ = 0.45f;
+    FeatureToggle interior_displacement_mode_ = FEATURE_AUTO;
+    FeatureToggle hinge_joints_mode_ = FEATURE_AUTO;
+    FeatureToggle static_crushing_mode_ = FEATURE_AUTO;
+    FeatureToggle rebar_spawning_mode_ = FEATURE_AUTO;
+    float lod_distance_low_ = 45.0f;
+    float lod_distance_sleep_ = 95.0f;
+    uint32_t lod_frame_counter_ = 0;
+    bool lod_low_active_ = false;
+    bool lod_culled_ = false;
+
+    // Dirty GPU palette & dynamic tight AABB tracking
+    bool palette_dirty_ = true;
+    uint64_t palette_uploads_ = 0;
+    godot::AABB cached_mesh_aabb_;
+
     godot::String baked_asset_path_;
     bool use_prefractured_artist_mesh_ = false;
     std::vector<PackedChunkVertex> artist_opaque_verts_;
@@ -478,10 +668,17 @@ private:
     std::vector<PackedChunkVertex> artist_glass_verts_;
     std::vector<uint32_t> artist_glass_indices_;
 
-    // Optional live volumetric SDF crater-carving field
+    // Optional live volumetric SDF crater-carving field + concave collision + cut-in-half detached chunks
     MeshSDF live_sdf_;
     bool sdf_carvable_mode_ = false;
+    bool sdf_concave_collision_ = true;
+    bool sdf_auto_split_disconnected_ = true;
     uint32_t sdf_carved_voxels_total_ = 0;
+    uint32_t sdf_split_chunks_total_ = 0;
+    std::vector<PackedChunkVertex> sdf_detached_opaque_verts_;
+    std::vector<uint32_t> sdf_detached_opaque_indices_;
+    std::vector<PackedChunkVertex> sdf_detached_glass_verts_;
+    std::vector<uint32_t> sdf_detached_glass_indices_;
 
     // Gameplay socket attachments (torches, chests, banners, doors attached to chunks)
     struct ChunkAttachment {
@@ -526,3 +723,4 @@ VARIANT_ENUM_CAST(xpbd::XPBDDestructibleStructure3D::StructurePreset);
 VARIANT_ENUM_CAST(xpbd::XPBDDestructibleStructure3D::MaterialType);
 VARIANT_ENUM_CAST(xpbd::XPBDDestructibleStructure3D::DamageKind);
 VARIANT_ENUM_CAST(xpbd::XPBDDestructibleStructure3D::QualityOverride);
+VARIANT_ENUM_CAST(xpbd::XPBDDestructibleStructure3D::FeatureToggle);

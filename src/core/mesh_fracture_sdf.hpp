@@ -94,6 +94,16 @@ public:
     // Estimate current remaining solid volume (m^3)
     float estimate_solid_volume() const;
 
+    // 3D Connected-Component Flood-Fill Split (Cut-in-Half Collapse!):
+    // Detects solid pieces completely severed from the grounded base by carving.
+    // Clears severed voxels from this SDF and outputs tight local-COM-space detached pieces!
+    struct DetachedComponent;
+    uint32_t extract_disconnected_components(
+        std::vector<DetachedComponent>& out_detached,
+        uint32_t min_voxels = 8u,
+        std::vector<Vec3>* out_erased_specks = nullptr
+    );
+
     // Fast Surface Nets isosurface extraction (Godot 4 CW front-face winding, analytic SDF normals,
     // automatic exterior vs. carved craggy interior tagging in PackedChunkVertex::is_interior!)
     void extract_surface_mesh(
@@ -121,6 +131,14 @@ private:
     float voxel_size_ = 0.1f;
     std::vector<float> phi_;
     std::vector<uint8_t> carved_mask_; // 1 = surface exposed by live SDF crater carving -> is_interior = 1.0!
+};
+
+struct MeshSDF::DetachedComponent {
+    Vec3 centroid{0, 0, 0};      // Centroid in parent SDF local space
+    Vec3 half_extents{0.1f, 0.1f, 0.1f};
+    float volume = 0.0f;
+    std::vector<Vec3> hull_verts; // Local COM-space surface points for physics collision
+    MeshSDF sdf;                  // Tight local-COM-space SDF ready for extract_surface_mesh()
 };
 
 // One fractured cell produced by arbitrary triangle-mesh Voronoi slicing

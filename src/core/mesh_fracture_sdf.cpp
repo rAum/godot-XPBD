@@ -606,6 +606,197 @@ float MeshSDF::estimate_solid_volume() const {
     return static_cast<float>(count) * voxel_size_ * voxel_size_ * voxel_size_;
 }
 
+uint32_t MeshSDF::extract_disconnected_components(
+    std::vector<DetachedComponent>& out_detached,
+    uint32_t min_voxels,
+    std::vector<Vec3>* out_erased_specks
+) {
+    out_detached.clear();
+    if (!valid()) return 0;
+
+    const size_t total = static_cast<size_t>(nx_) * ny_ * nz_;
+    std::vector<int32_t> comp_id(total, -1);
+
+    struct CompInfo {
+        uint32_t count = 0;
+        uint32_t min_x = 0xFFFFFFFFu, min_y = 0xFFFFFFFFu, min_z = 0xFFFFFFFFu;
+        uint32_t max_x = 0, max_y = 0, max_z = 0;
+        Vec3 pos_sum{0, 0, 0};
+    };
+    std::vector<CompInfo> comps;
+    std::vector<uint32_t> queue;
+    queue.reserve(1024);
+
+    uint32_t global_min_y = 0xFFFFFFFFu;
+    static constexpr int kDirs[6][3] = {
+        {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}
+    };
+
+    for (uint32_t z = 0; z < nz_; ++z) {
+        for (uint32_t y = 0; y < ny_; ++y) {
+            for (uint32_t x = 0; x < nx_; ++x) {
+                size_t start = idx(x, y, z);
+                if (phi_[start] >= 0.0f || comp_id[start] >= 0) continue;
+
+                int32_t cid = static_cast<int32_t>(comps.size());
+                CompInfo info;
+                comp_id[start] = cid;
+                queue.clear();
+                queue.push_back(static_cast<uint32_t>(start));
+
+                for (size_t qh = 0; qh < queue.size(); ++qh) {
+                    uint32_t cur = queue[qh];
+                    uint32_t cx = cur % nx_;
+                    uint32_t cy = (cur / nx_) % ny_;
+                    uint32_t cz = cur / (nx_ * ny_);
+
+                    ++info.count;
+                    info.min_x = std::min(info.min_x, cx); info.max_x = std::max(info.max_x, cx);
+                    info.min_y = std::min(info.min_y, cy); info.max_y = std::max(info.max_y, cy);
+                    info.min_z = std::min(info.min_z, cz); info.max_z = std::max(info.max_z, cz);
+                    info.pos_sum += voxel_pos(cx, cy, cz);
+                    global_min_y = std::min(global_min_y, cy);
+
+                    for (int d = 0; d < 6; ++d) {
+                        int nx_i = static_cast<int>(cx) + kDirs[d][0];
+                        int ny_i = static_cast<int>(cy) + kDirs[d][1];
+                        int nz_i = static_cast<int>(cz) + kDirs[d][2];
+                        if (nx_i < 0 || nx_i >= static_cast<int>(nx_) ||
+                            ny_i < 0 || ny_i >= static_cast<int>(ny_) ||
+                            nz_i < 0 || nz_i >= static_cast<int>(nz_)) {
+                            continue;
+                        }
+                        size_t nb = idx(static_cast<uint32_t>(nx_i), static_cast<uint32_t>(ny_i), static_cast<uint32_t>(nz_i));
+                        if (phi_[nb] < 0.0f && comp_id[nb] < 0) {
+                            comp_id[nb] = cid;
+                            queue.push_back(static_cast<uint32_t>(nb));
+                        }
+                    }
+                }
+                comps.push_back(info);
+            }
+        }
+    }
+
+    if (comps.size() <= 1u) return 0u;
+
+    // Anchor any component touching the grounded bottom support band (within 2 voxels of lowest solid voxel).
+    std::vector<uint8_t> anchored(comps.size(), 0u);
+    uint32_t anchored_count = 0;
+    for (size_t i = 0; i < comps.size(); ++i) {
+        if (comps[i].min_y <= global_min_y + 2u) {
+            anchored[i] = 1u;
+            ++anchored_count;
+        }
+    }
+    if (anchored_count == 0u) {
+        size_t best = 0;
+        for (size_t i = 1; i < comps.size(); ++i) {
+            if (comps[i].count > comps[best].count) best = i;
+        }
+        anchored[best] = 1u;
+    }
+
+    const float vox_vol = voxel_size_ * voxel_size_ * voxel_size_;
+    for (size_t ci = 0; ci < comps.size(); ++ci) {
+        if (anchored[ci]) continue;
+        const CompInfo& info = comps[ci];
+        if (info.count < min_voxels) {
+            // Erase tiny floating specks cleanly into debris points!
+            for (uint32_t z = info.min_z; z <= info.max_z; ++z) {
+                for (uint32_t y = info.min_y; y <= info.max_y; ++y) {
+                    for (uint32_t x = info.min_x; x <= info.max_x; ++x) {
+                        size_t id = idx(x, y, z);
+                        if (comp_id[id] == static_cast<int32_t>(ci)) {
+                            phi_[id] = voxel_size_ * 0.75f;
+                            carved_mask_[id] = 1u;
+                            if (out_erased_specks && out_erased_specks->size() < 24u) {
+                                out_erased_specks->push_back(voxel_pos(x, y, z));
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        DetachedComponent det;
+        det.centroid = info.pos_sum / static_cast<float>(info.count);
+        det.volume = static_cast<float>(info.count) * vox_vol;
+        Vec3 bmin = voxel_pos(info.min_x, info.min_y, info.min_z);
+        Vec3 bmax = voxel_pos(info.max_x, info.max_y, info.max_z);
+        det.half_extents = {
+            std::max(voxel_size_ * 0.75f, (bmax.x - bmin.x) * 0.5f + voxel_size_ * 0.5f),
+            std::max(voxel_size_ * 0.75f, (bmax.y - bmin.y) * 0.5f + voxel_size_ * 0.5f),
+            std::max(voxel_size_ * 0.75f, (bmax.z - bmin.z) * 0.5f + voxel_size_ * 0.5f)
+        };
+
+        // Build tight child SDF centered in local COM space (padded by 2 voxels on every side for watertight Surface Nets!)
+        uint32_t sx = (info.max_x - info.min_x + 1u) + 4u;
+        uint32_t sy = (info.max_y - info.min_y + 1u) + 4u;
+        uint32_t sz = (info.max_z - info.min_z + 1u) + 4u;
+        det.sdf.nx_ = sx;
+        det.sdf.ny_ = sy;
+        det.sdf.nz_ = sz;
+        det.sdf.voxel_size_ = voxel_size_;
+        det.sdf.origin_ = Vec3{
+            origin_.x + (static_cast<float>(info.min_x) - 2.0f) * voxel_size_ - det.centroid.x,
+            origin_.y + (static_cast<float>(info.min_y) - 2.0f) * voxel_size_ - det.centroid.y,
+            origin_.z + (static_cast<float>(info.min_z) - 2.0f) * voxel_size_ - det.centroid.z
+        };
+        const size_t ctotal = static_cast<size_t>(sx) * sy * sz;
+        det.sdf.phi_.assign(ctotal, voxel_size_ * 1.5f);
+        det.sdf.carved_mask_.assign(ctotal, 0u);
+
+        uint32_t hull_stride = std::max(1u, info.count / 24u);
+        uint32_t seen = 0;
+
+        for (uint32_t lz = 0; lz < sz; ++lz) {
+            int gz = static_cast<int>(info.min_z) - 2 + static_cast<int>(lz);
+            for (uint32_t ly = 0; ly < sy; ++ly) {
+                int gy = static_cast<int>(info.min_y) - 2 + static_cast<int>(ly);
+                for (uint32_t lx = 0; lx < sx; ++lx) {
+                    int gx = static_cast<int>(info.min_x) - 2 + static_cast<int>(lx);
+                    if (gx < 0 || gx >= static_cast<int>(nx_) ||
+                        gy < 0 || gy >= static_cast<int>(ny_) ||
+                        gz < 0 || gz >= static_cast<int>(nz_)) {
+                        continue;
+                    }
+                    size_t gid = idx(static_cast<uint32_t>(gx), static_cast<uint32_t>(gy), static_cast<uint32_t>(gz));
+                    size_t lid = det.sdf.idx(lx, ly, lz);
+                    if (comp_id[gid] == static_cast<int32_t>(ci)) {
+                        det.sdf.phi_[lid] = phi_[gid];
+                        det.sdf.carved_mask_[lid] = carved_mask_[gid];
+                        if ((seen++ % hull_stride) == 0u && det.hull_verts.size() < 28u) {
+                            det.hull_verts.push_back(voxel_pos(static_cast<uint32_t>(gx), static_cast<uint32_t>(gy), static_cast<uint32_t>(gz)) - det.centroid);
+                        }
+                    } else if (phi_[gid] >= 0.0f) {
+                        det.sdf.phi_[lid] = phi_[gid];
+                        det.sdf.carved_mask_[lid] = carved_mask_[gid];
+                    }
+                }
+            }
+        }
+
+        // Clear severed component from parent SDF cleanly!
+        for (uint32_t z = info.min_z; z <= info.max_z; ++z) {
+            for (uint32_t y = info.min_y; y <= info.max_y; ++y) {
+                for (uint32_t x = info.min_x; x <= info.max_x; ++x) {
+                    size_t id = idx(x, y, z);
+                    if (comp_id[id] == static_cast<int32_t>(ci)) {
+                        phi_[id] = std::max(phi_[id], voxel_size_ * 0.75f);
+                        carved_mask_[id] = 1u;
+                    }
+                }
+            }
+        }
+
+        out_detached.push_back(std::move(det));
+    }
+
+    return static_cast<uint32_t>(out_detached.size());
+}
+
 void MeshSDF::extract_surface_mesh(
     uint32_t chunk_id,
     const float color[4],

@@ -501,6 +501,17 @@ public:
         uint32_t cluster_id = 0
     );
 
+    // Spawn a detached falling dynamic chunk immediately (used by live SDF cut-in-half splitting!)
+    uint32_t spawn_detached_dynamic_chunk(
+        const Vec3& local_pos,
+        const Vec3& half_extents,
+        float volume,
+        const std::vector<Vec3>& hull_verts,
+        DestructionMaterialType material,
+        const Vec3& initial_vel = {0, 0, 0},
+        const Vec3& initial_ang_vel = {0, 0, 0}
+    );
+
     // Fracture a convex base shape into exact 3D Voronoi chunks + internal bonds in one call!
     std::vector<uint32_t> add_voronoi_element(
         const ConvexPolyhedron& base_shape,
@@ -616,6 +627,13 @@ public:
 
     bool is_intact() const { return intact_; }
     bool needs_simulation() const { return !intact_ || stats_.burning_chunks > 0u; }
+    bool has_active_motion() const {
+        return graph_dirty_ ||
+               stats_.active_physical_islands > 0u ||
+               stats_.burning_chunks > 0u ||
+               stats_.active_hinge_joints > 0u ||
+               stats_.overloaded_bonds > 0u;
+    }
     StructuralDestructionConfig& config() { return config_; }
     const StructuralDestructionConfig& config() const { return config_; }
     const StructuralDestructionStats& stats() const { return stats_; }

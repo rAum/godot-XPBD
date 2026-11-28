@@ -1,0 +1,25 @@
+[gd_resource type="Resource" script_class="XPBDDestructionMaterialPreset" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://addons/xpbd_physics/resources/destruction_material_preset.gd" id="1_mat"]
+
+[resource]
+script = ExtResource("1_mat")
+target_material = 6
+density = 740.0
+compressive_strength = 540000.0
+tensile_strength = 440000.0
+shear_strength = 280000.0
+bending_strength = 420000.0
+ductility = 0.28
+restitution = 0.18
+friction = 0.64
+debris_burst_count = 9
+base_color = Color(0.32, 0.22, 0.14, 1)
+apply_shader_look = true
+albedo_tint = Color(1, 1, 1, 1)
+interior_tint = Color(0.95, 0.88, 0.78, 1)
+roughness_scale = 1.0
+metallic_override = -1.0
+fire_color_core = Color(0.42, 1.0, 0.28, 1)
+fire_color_edge = Color(0.06, 0.62, 0.14, 1)
+fire_emission_strength = 2.8

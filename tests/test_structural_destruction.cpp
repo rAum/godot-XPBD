@@ -608,6 +608,72 @@ static void test_sdf_arbitrary_mesh_slicing_crater_carving_and_disk_baking() {
                 static_cast<double>(bin.size()) / 1024.0, load_ms);
 }
 
+static void test_sdf_cut_in_half_flood_fill_and_idle_motion_skip() {
+    // 1. Build a tall carvable stone pillar SDF and carve straight across its waist (y = 0)
+    MeshSDF pillar;
+    pillar.build_box_sdf({0.42f, 1.10f, 0.42f}, 24u, 0.14f);
+    float vol_initial = pillar.estimate_solid_volume();
+
+    // Carve two overlapping horizontal craters cleanly severing the upper half from the grounded base!
+    uint32_t c1 = pillar.carve_crater({-0.25f, 0.0f, 0.0f}, 0.56f, 0.04f, nullptr);
+    uint32_t c2 = pillar.carve_crater({ 0.25f, 0.0f, 0.0f}, 0.56f, 0.04f, nullptr);
+    CHECK(c1 + c2 > 40u);
+
+    std::vector<MeshSDF::DetachedComponent> detached;
+    uint32_t split_count = pillar.extract_disconnected_components(detached, 8u, nullptr);
+    CHECK(split_count >= 1u);
+    CHECK(!detached.empty());
+    CHECK(detached[0].centroid.y > 0.20f); // Upper severed half!
+    CHECK(detached[0].volume > 0.05f);
+    CHECK(pillar.estimate_solid_volume() > 0.05f); // Grounded base still remains!
+    CHECK(pillar.estimate_solid_volume() + detached[0].volume < vol_initial);
+
+    // Verify detached half extracts a watertight Surface Nets mesh with craggy interior cut face!
+    std::vector<PackedChunkVertex> det_v;
+    std::vector<uint32_t> det_i;
+    const float col[4] = {0.5f, 0.5f, 0.5f, 1.0f};
+    detached[0].sdf.extract_surface_mesh(1u, col, 0.9f, det_v, det_i);
+    CHECK(det_v.size() > 60u && det_i.size() > 120u);
+    uint32_t cut_interior = 0;
+    for (const auto& pv : det_v) {
+        if (pv.is_interior > 0.5f) ++cut_interior;
+    }
+    CHECK(cut_interior >= 6u);
+
+    // 2. Spawn the severed upper half as a real falling DynamicIsland in StructuralDestructionSolver
+    StructuralDestructionSolver solver;
+    solver.config().ground_y = 0.0f;
+    solver.config().sleep_delay = 0.20f;
+    CHECK(!solver.has_active_motion());
+
+    Vec3 base_pos{0.0f, 1.10f, 0.0f};
+    solver.add_chunk(base_pos, Quat{}, {0.42f, 0.40f, 0.42f}, DestructionMaterialType::STONE, ChunkRole::STRUCTURAL, CHUNK_GROUNDED, -1);
+    Vec3 start_pos = base_pos + detached[0].centroid;
+    uint32_t cid = solver.spawn_detached_dynamic_chunk(
+        start_pos,
+        detached[0].half_extents,
+        detached[0].volume,
+        detached[0].hull_verts,
+        DestructionMaterialType::STONE,
+        {0.8f, 0.4f, 0.0f},
+        {1.2f, 0.0f, 0.6f}
+    );
+    CHECK(cid == 1u);
+    CHECK(solver.has_active_motion());
+
+    // Step until it falls to ground_y and sleeps cleanly -> has_active_motion() drops back to false!
+    for (int f = 0; f < 220; ++f) {
+        solver.step(1.0f / 60.0f);
+    }
+    const auto& fallen = solver.chunks()[cid];
+    CHECK(fallen.pos.y < start_pos.y - 0.55f);
+    CHECK(fallen.pos.y >= -0.05f);
+    CHECK(!solver.has_active_motion()); // Zero idle GPU palette uploads once settled!
+
+    std::printf("[PASS] test_sdf_cut_in_half_flood_fill_and_idle_motion_skip (split=%u, top_vol=%.3f, det_tris=%zu, start_y=%.2f->end_y=%.2f, idle_motion=%d)\n",
+                split_count, detached[0].volume, det_i.size() / 3u, start_pos.y, fallen.pos.y, solver.has_active_motion() ? 1 : 0);
+}
+
 int main() {
     test_3d_voronoi_volume_conservation_and_dual_faces();
     test_wooden_barrel_voronoi_and_visual_riders();
@@ -621,6 +687,7 @@ int main() {
     test_fantasy_materials_watchtower_and_crush_query();
     test_damage_types_fire_collapse_rubble_kick_and_serialization();
     test_sdf_arbitrary_mesh_slicing_crater_carving_and_disk_baking();
+    test_sdf_cut_in_half_flood_fill_and_idle_motion_skip();
     std::printf("ALL SOTA STRUCTURAL DESTRUCTION TESTS PASSED!\n");
     return 0;
 }
