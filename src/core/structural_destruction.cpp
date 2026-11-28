@@ -126,6 +126,7 @@ void StructuralDestructionSolver::clear() {
     bonds_.clear();
     chunk_bonds_.clear();
     islands_.clear();
+    hinge_joints_.clear();
     rebar_stubs_.clear();
     pending_debris_.clear();
     pending_events_.clear();
@@ -381,7 +382,8 @@ void StructuralDestructionSolver::build_wooden_barrel(
     uint32_t staves
 ) {
     clear();
-    staves = std::clamp(staves, 8u, 20u);
+    float dscale = std::clamp(config_.voronoi_detail_scale, 0.4f, 1.5f);
+    staves = std::clamp(static_cast<uint32_t>(std::round(static_cast<float>(staves) * dscale)), 6u, 20u);
     radius = std::max(0.22f, radius);
     height = std::max(0.45f, height);
 
@@ -453,12 +455,13 @@ void StructuralDestructionSolver::build_wooden_crate(const Vec3& origin, const V
         DestructionMaterialType::WOOD, ChunkRole::STRUCTURAL, CHUNK_GROUNDED
     );
 
-    // Anisotropic WOOD_SPLINTER Voronoi fractured crate body (14 organic wooden chunks!)
+    // Anisotropic WOOD_SPLINTER Voronoi fractured crate body (scaled by voronoi_detail_scale!)
+    uint32_t crate_cells = std::clamp(static_cast<uint32_t>(std::round(14.0f * config_.voronoi_detail_scale)), 6u, 20u);
     ConvexPolyhedron box = make_convex_box({hx, (sy - 0.07f) * 0.5f, hz});
     add_voronoi_element(
         box,
         origin + Vec3{0.0f, 0.07f + (sy - 0.07f) * 0.5f, 0.0f},
-        14,
+        crate_cells,
         FracturePattern::WOOD_SPLINTER,
         DestructionMaterialType::WOOD,
         ChunkRole::PHYSICAL_DEBRIS,
@@ -503,7 +506,8 @@ void StructuralDestructionSolver::build_brick_wall(
 
     const float total_w = static_cast<float>(cols) * brick_w;
     const float total_h = static_cast<float>(rows) * brick_h;
-    const uint32_t voronoi_chunks = std::clamp(cols * rows / 2u + 8u, 18u, 42u);
+    const uint32_t base_chunks = std::clamp(cols * rows / 2u + 8u, 18u, 42u);
+    const uint32_t voronoi_chunks = std::clamp(static_cast<uint32_t>(std::round(static_cast<float>(base_chunks) * config_.voronoi_detail_scale)), 10u, 48u);
 
     // True 3D jagged Voronoi masonry wall (blows organic irregular breach craters + natural compression arches!)
     ConvexPolyhedron wall_box = make_convex_box({total_w * 0.5f, total_h * 0.5f, brick_d * 0.5f});
@@ -599,17 +603,26 @@ void StructuralDestructionSolver::build_multi_story_building(
     //    - Voronoi-fractured brick perimeter walls (organic jagged breach holes!)
     //    - Radial spiderweb-fractured VISUAL_ONLY glass windows (shatter into glass shards!)
     //    - Voronoi-fractured reinforced concrete floor/roof slabs (12 angular concrete pieces per floor!)
+    // Scale Voronoi subdivision cleanly for Low-End PC (0.55) vs Steam Deck (0.85) vs Desktop High (1.15)
+    const float ds = std::clamp(config_.voronoi_detail_scale, 0.45f, 1.4f);
+    const uint32_t col_cells   = std::clamp(static_cast<uint32_t>(std::round(4.0f * ds)), 2u, 6u);
+    const uint32_t pier_cells  = std::clamp(static_cast<uint32_t>(std::round(4.0f * ds)), 2u, 6u);
+    const uint32_t sill_cells  = std::clamp(static_cast<uint32_t>(std::round(3.0f * ds)), 2u, 4u);
+    const uint32_t glass_cells = std::clamp(static_cast<uint32_t>(std::round(8.0f * ds)), 4u, 12u);
+    const uint32_t side_cells  = std::clamp(static_cast<uint32_t>(std::round(10.0f * ds)), 5u, 14u);
+    const uint32_t slab_cells  = std::clamp(static_cast<uint32_t>(std::round(12.0f * ds)), 6u, 16u);
+
     for (uint32_t f = 0; f < floors; ++f) {
         float y_base = found_h + static_cast<float>(f) * floor_height;
         float clear_h = floor_height - slab_h;
 
-        // 4 Corner Reinforced Concrete Columns (each Voronoi-fractured into 4 jagged concrete blocks!)
+        // 4 Corner Reinforced Concrete Columns
         for (int c = 0; c < 4; ++c) {
             ConvexPolyhedron col_box = make_convex_box({col_r, clear_h * 0.5f, col_r});
             add_voronoi_element(
                 col_box,
                 origin + Vec3{corners[c].x, y_base + clear_h * 0.5f, corners[c].z},
-                4,
+                col_cells,
                 FracturePattern::ISOTROPIC,
                 DestructionMaterialType::CONCRETE,
                 ChunkRole::STRUCTURAL,
@@ -627,38 +640,35 @@ void StructuralDestructionSolver::build_multi_story_building(
             float pier_w = std::max(0.28f, span_x - win_w * 0.5f);
             float sill_h = clear_h * 0.35f;
 
-            // Left & right Voronoi brick piers (4 jagged chunks each)
             ConvexPolyhedron pier_box = make_convex_box({pier_w * 0.5f, clear_h * 0.5f, wall_t * 0.5f});
             add_voronoi_element(
                 pier_box,
                 origin + Vec3{-hw + 2.0f * col_r + pier_w * 0.5f, y_base + clear_h * 0.5f, wz},
-                4, FracturePattern::ISOTROPIC, DestructionMaterialType::BRICK, ChunkRole::PHYSICAL_DEBRIS,
+                pier_cells, FracturePattern::ISOTROPIC, DestructionMaterialType::BRICK, ChunkRole::PHYSICAL_DEBRIS,
                 -100.0f, 1.05f, seed_counter++, cluster_counter++
             );
             add_voronoi_element(
                 pier_box,
                 origin + Vec3{ hw - 2.0f * col_r - pier_w * 0.5f, y_base + clear_h * 0.5f, wz},
-                4, FracturePattern::ISOTROPIC, DestructionMaterialType::BRICK, ChunkRole::PHYSICAL_DEBRIS,
+                pier_cells, FracturePattern::ISOTROPIC, DestructionMaterialType::BRICK, ChunkRole::PHYSICAL_DEBRIS,
                 -100.0f, 1.05f, seed_counter++, cluster_counter++
             );
 
-            // Under-window Voronoi brick sill (3 chunks)
             ConvexPolyhedron sill_box = make_convex_box({win_w * 0.5f, sill_h * 0.5f, wall_t * 0.5f});
             auto sill_chunks = add_voronoi_element(
                 sill_box,
                 origin + Vec3{0.0f, y_base + sill_h * 0.5f, wz},
-                3, FracturePattern::ISOTROPIC, DestructionMaterialType::BRICK, ChunkRole::PHYSICAL_DEBRIS,
+                sill_cells, FracturePattern::ISOTROPIC, DestructionMaterialType::BRICK, ChunkRole::PHYSICAL_DEBRIS,
                 -100.0f, 1.05f, seed_counter++, cluster_counter++
             );
 
-            // Layer-3 VISUAL_ONLY radial spiderweb fractured glass window (8 triangular shards riding on sill!)
             float glass_h = clear_h - sill_h - 0.10f;
             if (glass_h > 0.25f) {
                 ConvexPolyhedron glass_box = make_convex_box({win_w * 0.48f, glass_h * 0.48f, 0.024f});
                 auto glass_shards = add_voronoi_element(
                     glass_box,
                     origin + Vec3{0.0f, y_base + sill_h + glass_h * 0.5f, wz},
-                    8, FracturePattern::RADIAL_SHARDS, DestructionMaterialType::GLASS, ChunkRole::VISUAL_ONLY,
+                    glass_cells, FracturePattern::RADIAL_SHARDS, DestructionMaterialType::GLASS, ChunkRole::VISUAL_ONLY,
                     -100.0f, 1.0f, seed_counter++, cluster_counter++
                 );
                 if (!sill_chunks.empty()) {
@@ -673,25 +683,25 @@ void StructuralDestructionSolver::build_multi_story_building(
             }
         }
 
-        // Left & Right solid Voronoi brick facade walls (10 jagged masonry chunks each!)
+        // Left & Right solid Voronoi brick facade walls
         for (int side = 0; side < 2; ++side) {
             float wx = (side == 0) ? (-hw + col_r) : (hw - col_r);
             ConvexPolyhedron side_wall = make_convex_box({wall_t * 0.5f, clear_h * 0.5f, span_z});
             add_voronoi_element(
                 side_wall,
                 origin + Vec3{wx, y_base + clear_h * 0.5f, 0.0f},
-                10, FracturePattern::ISOTROPIC, DestructionMaterialType::BRICK, ChunkRole::PHYSICAL_DEBRIS,
+                side_cells, FracturePattern::ISOTROPIC, DestructionMaterialType::BRICK, ChunkRole::PHYSICAL_DEBRIS,
                 -100.0f, 1.05f, seed_counter++, cluster_counter++
             );
         }
 
-        // Floor / Roof Reinforced Concrete Slab (Voronoi-fractured into 12 jagged angular concrete slabs!)
+        // Floor / Roof Reinforced Concrete Slab
         float slab_y = y_base + clear_h + slab_h * 0.5f;
         ConvexPolyhedron slab_box = make_convex_box({hw, slab_h * 0.5f, hd});
         auto slab_chunks = add_voronoi_element(
             slab_box,
             origin + Vec3{0.0f, slab_y, 0.0f},
-            12, FracturePattern::ISOTROPIC, DestructionMaterialType::CONCRETE, ChunkRole::STRUCTURAL,
+            slab_cells, FracturePattern::ISOTROPIC, DestructionMaterialType::CONCRETE, ChunkRole::STRUCTURAL,
             -100.0f, 2.35f, seed_counter++, cluster_counter++
         );
         for (uint32_t sid : slab_chunks) {
@@ -1241,6 +1251,10 @@ void StructuralDestructionSolver::refresh_stats_counts() {
         if (isl.sleeping) ++sleep_i;
         else ++active_i;
     }
+    uint32_t active_h = 0;
+    for (const auto& hj : hinge_joints_) {
+        if (!hj.broken) ++active_h;
+    }
     stats_.total_chunks = static_cast<uint32_t>(chunks_.size());
     stats_.structural_chunks = struct_c;
     stats_.visual_rider_chunks = vis_c;
@@ -1249,6 +1263,7 @@ void StructuralDestructionSolver::refresh_stats_counts() {
     stats_.overloaded_bonds = over_b;
     stats_.active_physical_islands = active_i;
     stats_.sleeping_islands = sleep_i;
+    stats_.active_hinge_joints = active_h;
     stats_.demoted_visual_chunks = demoted_c;
     stats_.rebar_stubs = static_cast<uint32_t>(rebar_stubs_.size());
 }
@@ -1329,6 +1344,9 @@ void StructuralDestructionSolver::analyze_structure() {
     // 3. SOTA Iterative 6-DOF Force & Moment Equilibrium Solver
     if (config_.enable_stress_analysis) {
         solve_6dof_equilibrium(depth, grounded_reach);
+        if (config_.enable_hinge_joints && !intact_) {
+            try_create_hinged_overhangs();
+        }
     }
 
     update_visual_riders();
@@ -1337,6 +1355,218 @@ void StructuralDestructionSolver::analyze_structure() {
 
     graph_dirty_ = false;
     stats_.analysis_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+void StructuralDestructionSolver::try_create_hinged_overhangs() {
+    // Detect heavily overloaded overhanging subgraphs (e.g. upper floor/roof corner losing support)
+    // that are only held to the grounded core by a narrow set of yielding hinge bonds!
+    // Promote the overhang to a live DynamicIsland tethered by compliant breakable XPBD hinges so it
+    // visibly sags, tilts, and swings around the surviving hinge before snapping mid-fall!
+    const uint32_t n = static_cast<uint32_t>(chunks_.size());
+    if (n == 0 || hinge_joints_.size() >= 24u) return;
+
+    // 1. Re-run BFS from grounded chunks, EXCLUDING yielding/overloaded bonds (stress > 0.68)
+    //    Any static component that becomes unreachable when those yielding bonds are treated as hinges
+    //    is a true overhanging cantilever ready to sag, tilt, and hinge!
+    std::vector<uint8_t> safe_grounded(n, 0);
+    std::queue<uint32_t> q;
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto& ch = chunks_[i];
+        if (ch.role == ChunkRole::VISUAL_ONLY) continue;
+        if (ch.flags & (CHUNK_DYNAMIC | CHUNK_DEMOTED | CHUNK_DESTROYED)) continue;
+        if (ch.flags & CHUNK_GROUNDED) {
+            safe_grounded[i] = 1;
+            q.push(i);
+        }
+    }
+
+    while (!q.empty()) {
+        uint32_t u = q.front();
+        q.pop();
+        for (uint32_t bi : chunk_bonds_[u]) {
+            const auto& b = bonds_[bi];
+            if (b.broken || b.stress_ratio > 0.68f) continue;
+            uint32_t v = (b.chunk_a == u) ? b.chunk_b : b.chunk_a;
+            const auto& cv = chunks_[v];
+            if (cv.role == ChunkRole::VISUAL_ONLY) continue;
+            if (cv.flags & (CHUNK_DYNAMIC | CHUNK_DEMOTED | CHUNK_DESTROYED)) continue;
+            if (!safe_grounded[v]) {
+                safe_grounded[v] = 1;
+                q.push(v);
+            }
+        }
+    }
+
+    // 2. Group overhanging chunks that are NOT safe_grounded into connected overhang components
+    std::vector<uint8_t> vis(n, 0);
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto& ch = chunks_[i];
+        if (ch.role == ChunkRole::VISUAL_ONLY || safe_grounded[i] || vis[i]) continue;
+        if (ch.flags & (CHUNK_DYNAMIC | CHUNK_DEMOTED | CHUNK_DESTROYED | CHUNK_INDESTRUCTIBLE)) continue;
+
+        std::vector<uint32_t> comp;
+        std::vector<uint32_t> bridge_bonds;
+        std::queue<uint32_t> cq;
+        vis[i] = 1;
+        cq.push(i);
+        float comp_mass = 0.0f;
+
+        while (!cq.empty()) {
+            uint32_t u = cq.front();
+            cq.pop();
+            comp.push_back(u);
+            comp_mass += chunks_[u].mass;
+            for (uint32_t bi : chunk_bonds_[u]) {
+                const auto& b = bonds_[bi];
+                if (b.broken) continue;
+                uint32_t v = (b.chunk_a == u) ? b.chunk_b : b.chunk_a;
+                if (safe_grounded[v]) {
+                    bridge_bonds.push_back(bi);
+                    continue;
+                }
+                if (vis[v] || chunks_[v].role == ChunkRole::VISUAL_ONLY) continue;
+                if (chunks_[v].flags & (CHUNK_DYNAMIC | CHUNK_DEMOTED | CHUNK_DESTROYED)) continue;
+                vis[v] = 1;
+                cq.push(v);
+            }
+        }
+
+        // Only hinge substantial structural overhangs that actually have bridge bonds to swing around!
+        if (comp.size() < 2 || comp_mass < 350.0f || bridge_bonds.empty()) continue;
+
+        // Deduplicate bridge bonds and convert them into compliant breakable XPBD StructuralHingeJoints
+        std::sort(bridge_bonds.begin(), bridge_bonds.end());
+        bridge_bonds.erase(std::unique(bridge_bonds.begin(), bridge_bonds.end()), bridge_bonds.end());
+
+        // Break the static bridge bonds so they become live dynamic hinge joints
+        for (uint32_t bi : bridge_bonds) {
+            bonds_[bi].broken = true;
+            bonds_[bi].health = 0.0f;
+        }
+
+        const uint32_t new_island_idx = static_cast<uint32_t>(islands_.size());
+        promote_component_to_island(comp, {0, 0, 0}, {0, 0, 0});
+        if (new_island_idx >= islands_.size()) continue;
+
+        const auto& isl = islands_[new_island_idx];
+        uint32_t added_hinges = 0;
+        for (uint32_t bi : bridge_bonds) {
+            if (added_hinges >= 4u) break; // Up to 4 hinge pins per swinging floor section
+            const auto& b = bonds_[bi];
+            uint32_t anchor_c = safe_grounded[b.chunk_a] ? b.chunk_a : b.chunk_b;
+            StructuralHingeJoint hj;
+            hj.island_index = new_island_idx;
+            hj.static_anchor_chunk = anchor_c;
+            hj.world_anchor_static = b.contact_point;
+            hj.local_anchor_island = isl.rot.inv_rotate(b.contact_point - isl.pos);
+            hj.rest_island_rot = isl.rot;
+            hj.max_force = std::max(120000.0f, b.max_tension * 1.45f);
+            hj.max_tilt_rad = 0.44f; // ~25 deg dramatic tilt before rebar/hinge tears free!
+            hj.bend_compliance = 0.0014f;
+            hj.pos_compliance = 0.00003f;
+            hj.health = 0.85f;
+            hj.material = chunks_[anchor_c].material;
+            hinge_joints_.push_back(hj);
+            ++added_hinges;
+        }
+    }
+}
+
+void StructuralDestructionSolver::solve_hinge_joints(float h) {
+    if (hinge_joints_.empty() || h <= 1e-6f) return;
+    const float inv_h2 = 1.0f / (h * h);
+
+    for (auto& hj : hinge_joints_) {
+        if (hj.broken) continue;
+        if (hj.island_index >= islands_.size() || hj.static_anchor_chunk >= chunks_.size()) {
+            hj.broken = true;
+            continue;
+        }
+        auto& isl = islands_[hj.island_index];
+        const auto& anchor = chunks_[hj.static_anchor_chunk];
+        // If island shattered/retired or static anchor itself collapsed -> break hinge!
+        if (!isl.alive || (anchor.flags & (CHUNK_DYNAMIC | CHUNK_DEMOTED | CHUNK_DESTROYED))) {
+            hj.broken = true;
+            continue;
+        }
+
+        // 1. Müller 2020 XPBD positional hinge pin constraint at world_anchor_static
+        Vec3 r_world = isl.rot.rotate(hj.local_anchor_island);
+        Vec3 p_isl = isl.pos + r_world;
+        Vec3 delta_x = hj.world_anchor_static - p_isl;
+        float err = delta_x.length();
+        float applied_force = 0.0f;
+
+        if (err > 1e-5f) {
+            Vec3 n = delta_x / err;
+            Vec3 r_cross_n = r_world.cross(n);
+            float w = isl.inv_mass + r_cross_n.dot(world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, r_cross_n));
+            float alpha = hj.pos_compliance * inv_h2;
+            float d_lambda = err / std::max(1e-8f, w + alpha);
+            Vec3 p_corr = n * d_lambda;
+
+            isl.pos += p_corr * isl.inv_mass;
+            Vec3 d_theta = world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, r_world.cross(p_corr));
+            if (d_theta.length_sq() > 1e-12f) {
+                Quat dq{0.5f * d_theta.x, 0.5f * d_theta.y, 0.5f * d_theta.z, 0.0f};
+                Quat delta_q = dq * isl.rot;
+                isl.rot.x += delta_q.x; isl.rot.y += delta_q.y; isl.rot.z += delta_q.z; isl.rot.w += delta_q.w;
+                isl.rot = isl.rot.normalized();
+            }
+
+            // Velocity damping along hinge pin
+            isl.vel += p_corr * (isl.inv_mass / h) * 0.45f;
+            applied_force = d_lambda * inv_h2;
+        }
+
+        // 2. Compliant angular bending spring (lets overhang visibly sag & tilt under gravity!)
+        Quat q_err = hj.rest_island_rot * isl.rot.conjugate();
+        if (q_err.w < 0.0f) { q_err.x = -q_err.x; q_err.y = -q_err.y; q_err.z = -q_err.z; q_err.w = -q_err.w; }
+        Vec3 rot_axis{q_err.x, q_err.y, q_err.z};
+        float sin_half = rot_axis.length();
+        float tilt_rad = 2.0f * std::atan2(sin_half, std::max(1e-6f, q_err.w));
+
+        if (sin_half > 1e-5f) {
+            Vec3 axis = rot_axis / sin_half;
+            float w_ang = axis.dot(world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, axis));
+            float alpha_b = hj.bend_compliance * inv_h2;
+            float d_lam_rot = tilt_rad / std::max(1e-8f, w_ang + alpha_b);
+            Vec3 d_theta = world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, axis * (d_lam_rot * 0.5f));
+            if (d_theta.length_sq() > 1e-12f) {
+                Quat dq{0.5f * d_theta.x, 0.5f * d_theta.y, 0.5f * d_theta.z, 0.0f};
+                Quat delta_q = dq * isl.rot;
+                isl.rot.x += delta_q.x; isl.rot.y += delta_q.y; isl.rot.z += delta_q.z; isl.rot.w += delta_q.w;
+                isl.rot = isl.rot.normalized();
+            }
+        }
+
+        // 3. Yield & mid-swing fracture when stretched past force or tilt threshold!
+        float force_ratio = applied_force / std::max(1.0f, hj.max_force);
+        float tilt_ratio = tilt_rad / std::max(0.08f, hj.max_tilt_rad);
+        float strain = std::max(force_ratio, tilt_ratio);
+        if (strain > 0.65f) {
+            hj.health -= (strain - 0.55f) * 3.8f * h;
+            if (hj.health <= 0.0f || tilt_rad > hj.max_tilt_rad * 1.15f) {
+                hj.broken = true;
+                // Snap hinge cleanly -> emit rebar/sparks/bond-break VFX!
+                DestructionEvent ev;
+                ev.type = DestructionEvent::BOND_BROKEN;
+                ev.pos = hj.world_anchor_static;
+                ev.normal = {0, 1, 0};
+                ev.intensity = 1.6f;
+                ev.material = hj.material;
+                pending_events_.push_back(ev);
+            } else if (next_rand_signed() > 0.92f) {
+                DestructionEvent ev;
+                ev.type = DestructionEvent::STRESS_CREAK;
+                ev.pos = hj.world_anchor_static;
+                ev.normal = {0, 1, 0};
+                ev.intensity = strain;
+                ev.material = hj.material;
+                pending_events_.push_back(ev);
+            }
+        }
+    }
 }
 
 void StructuralDestructionSolver::solve_6dof_equilibrium(
@@ -1708,6 +1938,90 @@ void StructuralDestructionSolver::resolve_island_world_collisions(
     }
 }
 
+void StructuralDestructionSolver::resolve_island_static_collisions_sat(float /*h*/) {
+    if (!config_.enable_dynamic_static_crushing || islands_.empty()) return;
+
+    // Collect intact static physical chunks once per substep (fast flat scan for typical 100-300 chunks)
+    std::vector<uint32_t> static_chunks;
+    static_chunks.reserve(chunks_.size());
+    for (uint32_t i = 0; i < chunks_.size(); ++i) {
+        const auto& ch = chunks_[i];
+        if (ch.role == ChunkRole::VISUAL_ONLY) continue;
+        if (ch.flags & (CHUNK_DYNAMIC | CHUNK_DEMOTED | CHUNK_DESTROYED)) continue;
+        static_chunks.push_back(i);
+    }
+    if (static_chunks.empty()) return;
+
+    for (auto& isl : islands_) {
+        if (!isl.alive || isl.sleeping || isl.mass < 25.0f) continue;
+
+        int resolved = 0;
+        for (uint32_t ci : isl.chunks) {
+            if (resolved >= 3) break;
+            const auto& dc = chunks_[ci];
+            Vec3 dp = isl.pos + isl.rot.rotate(dc.island_local_pos);
+            Quat dr = (isl.rot * dc.island_local_rot).normalized();
+            float dr_s = dc.half_extents.length();
+
+            for (uint32_t si : static_chunks) {
+                if (resolved >= 3) break;
+                const auto& sc = chunks_[si];
+                float sr = dr_s + sc.half_extents.length();
+                if ((sc.pos - dp).length_sq() >= sr * sr) continue;
+
+                Vec3 n{0, 1, 0};
+                float pen = 0.0f;
+                Vec3 contact_pt{0, 0, 0};
+                // sat_obb_obb returns normal from A (dynamic) -> B (static)
+                if (!sat_obb_obb(dp, dr, dc.half_extents, sc.pos, sc.rot, sc.half_extents, n, pen, contact_pt)) {
+                    continue;
+                }
+
+                // Push dynamic island away from static chunk along -n (clamped to prevent ejection!)
+                Vec3 push_n = -n;
+                float safe_pen = std::min(pen, 0.04f);
+                Vec3 r = contact_pt - isl.pos;
+                Vec3 r_cross_n = r.cross(push_n);
+                float w = isl.inv_mass + r_cross_n.dot(world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, r_cross_n));
+                if (w <= 1e-8f) continue;
+
+                isl.pos += push_n * (safe_pen * 0.72f);
+
+                Vec3 v_pt = isl.vel + isl.ang_vel.cross(r);
+                float vn = v_pt.dot(push_n);
+                if (vn < 0.0f) {
+                    float e = 0.04f;
+                    float jn = -(1.0f + e) * vn / w;
+                    Vec3 imp = push_n * jn;
+                    isl.vel += imp * isl.inv_mass;
+                    isl.ang_vel += world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, r.cross(imp));
+
+                    // DOMINO CRUSHING: Heavy falling slab slamming into an intact lower wall/floor breaks its bonds!
+                    if (!(sc.flags & (CHUNK_GROUNDED | CHUNK_INDESTRUCTIBLE))) {
+                        float crush_thresh = (sc.material == DestructionMaterialType::CONCRETE) ? 3800.0f : 1400.0f;
+                        if (jn > crush_thresh) {
+                            float crush_dmg = std::clamp((jn - crush_thresh) / crush_thresh, 0.35f, 2.2f);
+                            for (uint32_t bi : chunk_bonds_[si]) {
+                                auto& b = bonds_[bi];
+                                if (b.broken) continue;
+                                b.health -= crush_dmg;
+                                if (b.health <= 0.0f) {
+                                    b.health = 0.0f;
+                                    b.broken = true;
+                                    emit_bond_break_debris(b, isl.vel * 0.35f);
+                                    graph_dirty_ = true;
+                                }
+                            }
+                            stats_.static_crush_hits++;
+                        }
+                    }
+                }
+                ++resolved;
+            }
+        }
+    }
+}
+
 void StructuralDestructionSolver::resolve_island_pair_collisions_sat() {
     if (!config_.enable_island_collisions || islands_.size() < 2) return;
     const size_t m = islands_.size();
@@ -1943,6 +2257,12 @@ void StructuralDestructionSolver::step_island_physics(float dt) {
             }
         }
 
+        if (config_.enable_hinge_joints) {
+            solve_hinge_joints(h);
+        }
+        if (config_.enable_dynamic_static_crushing) {
+            resolve_island_static_collisions_sat(h);
+        }
         resolve_island_pair_collisions_sat();
     }
 
@@ -2042,17 +2362,72 @@ void StructuralDestructionSolver::build_unified_chunk_mesh(
 ) const {
     out_verts.clear();
     out_indices.clear();
-    out_verts.reserve(chunks_.size() * 24u);
-    out_indices.reserve(chunks_.size() * 36u);
+    out_verts.reserve(chunks_.size() * 28u);
+    out_indices.reserve(chunks_.size() * 48u);
 
     for (uint32_t i = 0; i < chunks_.size(); ++i) {
         const auto& ch = chunks_[i];
+        bool rough = config_.displace_interior_faces && (ch.material != DestructionMaterialType::GLASS);
+        float amp = (ch.material == DestructionMaterialType::WOOD) ? 0.015f : 0.026f;
         if (!ch.geometry.faces.empty()) {
-            append_polyhedron_mesh(ch.geometry, i, ch.color, uv_scale, out_verts, out_indices);
+            append_polyhedron_mesh(ch.geometry, i, ch.color, uv_scale, out_verts, out_indices, rough, amp, ch.rest_pos - ch.geometry.centroid);
         } else {
             ConvexPolyhedron fallback = make_convex_box(ch.half_extents);
             finalize_convex_polyhedron(fallback);
-            append_polyhedron_mesh(fallback, i, ch.color, uv_scale, out_verts, out_indices);
+            append_polyhedron_mesh(fallback, i, ch.color, uv_scale, out_verts, out_indices, false, 0.0f, ch.rest_pos);
+        }
+    }
+}
+
+void StructuralDestructionSolver::build_unified_chunk_mesh_split(
+    std::vector<PackedChunkVertex>& out_opaque_verts,
+    std::vector<uint32_t>& out_opaque_indices,
+    std::vector<PackedChunkVertex>& out_glass_verts,
+    std::vector<uint32_t>& out_glass_indices,
+    float uv_scale
+) const {
+    out_opaque_verts.clear();
+    out_opaque_indices.clear();
+    out_glass_verts.clear();
+    out_glass_indices.clear();
+
+    out_opaque_verts.reserve(chunks_.size() * 28u);
+    out_opaque_indices.reserve(chunks_.size() * 48u);
+
+    for (uint32_t i = 0; i < chunks_.size(); ++i) {
+        const auto& ch = chunks_[i];
+        bool is_glass = (ch.material == DestructionMaterialType::GLASS);
+        auto& dst_v = is_glass ? out_glass_verts : out_opaque_verts;
+        auto& dst_i = is_glass ? out_glass_indices : out_opaque_indices;
+        bool rough = config_.displace_interior_faces && !is_glass;
+        float amp = (ch.material == DestructionMaterialType::WOOD) ? 0.015f : 0.026f;
+
+        if (!ch.geometry.faces.empty()) {
+            append_polyhedron_mesh(ch.geometry, i, ch.color, uv_scale, dst_v, dst_i, rough, amp, ch.rest_pos - ch.geometry.centroid);
+        } else {
+            ConvexPolyhedron fallback = make_convex_box(ch.half_extents);
+            finalize_convex_polyhedron(fallback);
+            append_polyhedron_mesh(fallback, i, ch.color, uv_scale, dst_v, dst_i, false, 0.0f, ch.rest_pos);
+        }
+    }
+}
+
+void StructuralDestructionSolver::collect_newly_settled_rubble(
+    std::vector<SettledRubbleBox>& out_boxes,
+    float min_island_mass
+) {
+    for (auto& isl : islands_) {
+        if (!isl.alive || !isl.sleeping || isl.baked_static_collider) continue;
+        isl.baked_static_collider = true;
+        if (isl.mass < min_island_mass) continue;
+        for (uint32_t ci : isl.chunks) {
+            const auto& ch = chunks_[ci];
+            if (ch.role == ChunkRole::VISUAL_ONLY || (ch.flags & (CHUNK_DEMOTED | CHUNK_DESTROYED))) continue;
+            SettledRubbleBox rb;
+            rb.pos = ch.pos;
+            rb.rot = ch.rot;
+            rb.half_extents = ch.half_extents;
+            out_boxes.push_back(rb);
         }
     }
 }

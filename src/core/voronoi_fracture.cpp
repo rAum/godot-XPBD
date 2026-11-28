@@ -567,14 +567,72 @@ VoronoiFractureResult fracture_convex_voronoi(
     return result;
 }
 
+namespace {
+
+// Deterministic 3D scalar noise [-1, 1] evaluated at world-rest position so adjacent Voronoi cells
+// share identical displaced fracture relief (interlocking seamlessly with zero gaps!)
+inline float hash31(float x, float y, float z) {
+    float h = std::sin(x * 12.9898f + y * 78.233f + z * 37.719f) * 43758.5453f;
+    return (h - std::floor(h)) * 2.0f - 1.0f;
+}
+
+inline Vec3 canonical_normal_dir(const Vec3& n) {
+    if (n.x > 1e-4f) return n;
+    if (n.x < -1e-4f) return -n;
+    if (n.y > 1e-4f) return n;
+    if (n.y < -1e-4f) return -n;
+    return (n.z >= 0.0f) ? n : -n;
+}
+
+inline Vec3 rough_interior_offset(const Vec3& world_rest_p, const Vec3& face_n, float amp) {
+    Vec3 cn = canonical_normal_dir(face_n);
+    // Multi-frequency deterministic rock ridge displacement along canonical face normal
+    float n1 = std::sin(world_rest_p.x * 9.5f + world_rest_p.y * 7.3f + world_rest_p.z * 8.1f);
+    float n2 = std::cos(world_rest_p.x * 19.2f - world_rest_p.y * 15.7f + world_rest_p.z * 13.4f);
+    float n3 = hash31(std::round(world_rest_p.x * 50.0f), std::round(world_rest_p.y * 50.0f), std::round(world_rest_p.z * 50.0f));
+    float d = (0.48f * n1 + 0.32f * n2 + 0.20f * n3) * amp;
+    return cn * d;
+}
+
+} // namespace
+
 void append_polyhedron_mesh(
     const ConvexPolyhedron& poly,
     uint32_t chunk_id,
     const float base_color[4],
     float uv_scale,
     std::vector<PackedChunkVertex>& out_verts,
-    std::vector<uint32_t>& out_indices
+    std::vector<uint32_t>& out_indices,
+    bool displace_interior,
+    float interior_roughness_amp,
+    const Vec3& world_rest_offset
 ) {
+    auto emit_cw_tri = [&](const Vec3& p0, const Vec3& p1, const Vec3& p2,
+                           const Vec3& n0, const Vec3& n1, const Vec3& n2,
+                           const Vec3& t1, const Vec3& t2,
+                           bool is_interior, const Vec3& outward_ref) {
+        // Compute Godot CW triangle order: (v2 - v0) x (v1 - v0) aligns with outward_ref
+        bool is_ccw = (p1 - p0).cross(p2 - p0).dot(outward_ref) >= 0.0f;
+        Vec3 vp[3] = {p0, is_ccw ? p2 : p1, is_ccw ? p1 : p2};
+        Vec3 vn[3] = {n0, is_ccw ? n2 : n1, is_ccw ? n1 : n2};
+        uint32_t bv = static_cast<uint32_t>(out_verts.size());
+        for (int k = 0; k < 3; ++k) {
+            PackedChunkVertex pv;
+            pv.pos = vp[k];
+            pv.normal = vn[k];
+            Vec3 rest_p = vp[k] + poly.centroid + world_rest_offset;
+            pv.u = rest_p.dot(t1) * uv_scale;
+            pv.v = rest_p.dot(t2) * uv_scale;
+            pv.chunk_id = chunk_id;
+            pv.is_interior = is_interior ? 1.0f : 0.0f;
+            for (int c = 0; c < 4; ++c) pv.color[c] = base_color[c];
+            out_verts.push_back(pv);
+        }
+        out_indices.push_back(bv);
+        out_indices.push_back(bv + 1u);
+        out_indices.push_back(bv + 2u);
+    };
+
     for (const auto& f : poly.faces) {
         const size_t n = f.verts.size();
         if (n < 3) continue;
@@ -583,13 +641,51 @@ void append_polyhedron_mesh(
         make_tangent_basis(f.normal, t1, t2);
         bool has_vn = (f.vert_normals.size() == n);
 
+        // SOTA Rough Craggy Interior Fracture Relief (subdivided centroid + displaced midpoints,
+        // keeping outer boundary vertices EXACT so exterior faces stay 100% seamless!)
+        if (f.is_interior && displace_interior && interior_roughness_amp > 1e-4f) {
+            Vec3 center{0, 0, 0};
+            for (const auto& v : f.verts) center += v;
+            center = center / static_cast<float>(n);
+
+            // Clamp displacement to <= 22% of face span so thin shards never self-intersect!
+            float min_edge_r = 1e30f;
+            for (const auto& v : f.verts) min_edge_r = std::min(min_edge_r, (v - center).length());
+            float safe_amp = std::min(interior_roughness_amp, min_edge_r * 0.24f);
+
+            Vec3 center_world = center + poly.centroid + world_rest_offset;
+            Vec3 center_disp = center + rough_interior_offset(center_world, f.normal, safe_amp);
+
+            for (size_t i = 0; i < n; ++i) {
+                const Vec3& a = f.verts[i];
+                const Vec3& b = f.verts[(i + 1) % n];
+                Vec3 mid = (a + b) * 0.5f;
+                // Midpoint sits slightly inset toward center before displacement so exterior silhouette remains crisp!
+                Vec3 inner_mid = mid * 0.72f + center * 0.28f;
+                Vec3 mid_disp = inner_mid + rough_interior_offset(inner_mid + poly.centroid + world_rest_offset, f.normal, safe_amp * 0.75f);
+
+                // Emit 3 crisp faceted rocky triangles per polygon edge (a-b-mid_disp, a-mid_disp-center_disp, mid_disp-b-center_disp)
+                auto faceted_tri = [&](const Vec3& p0, const Vec3& p1, const Vec3& p2) {
+                    Vec3 fn = (p1 - p0).cross(p2 - p0);
+                    if (fn.length_sq() < 1e-10f) return;
+                    fn = fn.normalized();
+                    if (fn.dot(f.normal) < 0.0f) fn = -fn;
+                    emit_cw_tri(p0, p1, p2, fn, fn, fn, t1, t2, true, f.normal);
+                };
+                faceted_tri(a, b, mid_disp);
+                faceted_tri(a, mid_disp, center_disp);
+                faceted_tri(mid_disp, b, center_disp);
+            }
+            continue;
+        }
+
+        // Standard clean exterior (or low-end flat interior) fan
         uint32_t base_v = static_cast<uint32_t>(out_verts.size());
         for (size_t i = 0; i < n; ++i) {
             PackedChunkVertex pv;
             pv.pos = f.verts[i];
             pv.normal = has_vn ? f.vert_normals[i] : f.normal;
-            // Planar-projected UVs in world-rest space so textures stay seamless across intact Voronoi seams!
-            Vec3 rest_p = f.verts[i] + poly.centroid;
+            Vec3 rest_p = f.verts[i] + poly.centroid + world_rest_offset;
             pv.u = rest_p.dot(t1) * uv_scale;
             pv.v = rest_p.dot(t2) * uv_scale;
             pv.chunk_id = chunk_id;
@@ -597,16 +693,13 @@ void append_polyhedron_mesh(
             for (int c = 0; c < 4; ++c) pv.color[c] = base_color[c];
             out_verts.push_back(pv);
         }
-        // Verify polygon winding against outward f.normal, then emit Godot 4 CW front-face triangles!
-        // In Godot 4 (cull_back), front-facing triangles have CW winding when viewed from outside
-        // (i.e. (v2 - v0) x (v1 - v0) aligns with outward normal).
+
         Vec3 e1 = f.verts[1] - f.verts[0];
         Vec3 e2 = f.verts[2] - f.verts[0];
         bool is_ccw = e1.cross(e2).dot(f.normal) >= 0.0f;
         for (size_t i = 1; i + 1 < n; ++i) {
             out_indices.push_back(base_v);
             if (is_ccw) {
-                // Convert CCW -> Godot CW
                 out_indices.push_back(base_v + static_cast<uint32_t>(i + 1));
                 out_indices.push_back(base_v + static_cast<uint32_t>(i));
             } else {

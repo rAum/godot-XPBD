@@ -95,26 +95,41 @@ static double bench_cpu_fluid(JobSystem& jobs, uint32_t nx, uint32_t ny, uint32_
     return total_ms / frames;
 }
 
-static double bench_structural_building_collapse(JobSystem& jobs, int frames) {
+struct BuildingBenchResult {
+    double ms_per_frame = 0.0;
+    size_t chunks = 0;
+    size_t triangles = 0;
+};
+
+static BuildingBenchResult bench_structural_building_collapse(
+    JobSystem& jobs,
+    DestructionQualityTier tier,
+    int frames
+) {
     StructuralDestructionSolver solver(&jobs);
+    solver.config().apply_quality(DestructionQualitySettings::from_tier(tier));
     solver.build_multi_story_building({0, 0, 0}, 2, 5.2f, 4.4f, 2.4f);
 
-    // Blast 3 ground columns so the building actively collapses during benchmark
-    solver.apply_blast({-2.36f, 1.1f, -1.96f}, 1.5f, 6.5f, 2.4f);
-    solver.apply_blast({ 2.36f, 1.1f, -1.96f}, 1.5f, 6.5f, 2.4f);
-    solver.apply_blast({-2.36f, 1.1f,  1.96f}, 1.5f, 6.5f, 2.4f);
+    std::vector<PackedChunkVertex> ov, gv;
+    std::vector<uint32_t> oi, gi;
+    solver.build_unified_chunk_mesh_split(ov, oi, gv, gi);
 
-    std::vector<float> mm(solver.chunks().size() * 16u, 0.0f);
+    // Blast 3 ground columns so the building actively collapses during benchmark
+    solver.apply_blast({-2.36f, 1.1f, -1.96f}, 1.75f, 7.2f, 2.8f);
+    solver.apply_blast({ 2.36f, 1.1f, -1.96f}, 1.75f, 7.2f, 2.8f);
+    solver.apply_blast({-2.36f, 1.1f,  1.96f}, 1.75f, 7.2f, 2.8f);
+
+    std::vector<float> palette(solver.chunks().size() * 16u, 0.0f);
     std::vector<DebrisSpawnRequest> scratch;
     auto t0 = Clock::now();
     for (int f = 0; f < frames; ++f) {
         solver.step(1.0f / 60.0f);
         solver.drain_debris_requests(scratch);
         scratch.clear();
-        solver.pack_multimesh_buffer(mm.data(), true, false);
+        solver.pack_transform_palette_rgba32f(palette.data());
     }
     double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-    return total_ms / frames;
+    return {total_ms / frames, solver.chunks().size(), (oi.size() + gi.size()) / 3u};
 }
 
 static double bench_visual_debris_pool(JobSystem& jobs, uint32_t count, int frames) {
@@ -164,8 +179,17 @@ int main() {
     double fluid4k = bench_cpu_fluid(jobs, 16, 16, 16, 40);
     std::printf(" CPU PBF Fluid Fallback (4,096 particles, 2 sub x 3 iters):     %.3f ms/frame\n", fluid4k);
 
-    double bldg = bench_structural_building_collapse(jobs, 120);
-    std::printf(" CPU Structural 2-Story Building Collapse + Load Flow + MM:     %.3f ms/frame\n", bldg);
+    auto bldg_low  = bench_structural_building_collapse(jobs, DestructionQualityTier::LOW_END, 120);
+    std::printf(" CPU Building Collapse [LOW_END    %3zu cells, %5zu tris]:     %.3f ms/frame\n",
+                bldg_low.chunks, bldg_low.triangles, bldg_low.ms_per_frame);
+
+    auto bldg_med  = bench_structural_building_collapse(jobs, DestructionQualityTier::BALANCED, 120);
+    std::printf(" CPU Building Collapse [BALANCED   %3zu cells, %5zu tris]:     %.3f ms/frame\n",
+                bldg_med.chunks, bldg_med.triangles, bldg_med.ms_per_frame);
+
+    auto bldg_high = bench_structural_building_collapse(jobs, DestructionQualityTier::HIGH_ULTRA, 120);
+    std::printf(" CPU Building Collapse [HIGH_ULTRA %3zu cells, %5zu tris]:     %.3f ms/frame\n",
+                bldg_high.chunks, bldg_high.triangles, bldg_high.ms_per_frame);
 
     double debris2k = bench_visual_debris_pool(jobs, 2048, 120);
     std::printf(" CPU Visual Debris Pool Fallback (2,048 3D spinning + MM pack): %.3f ms/frame\n", debris2k);

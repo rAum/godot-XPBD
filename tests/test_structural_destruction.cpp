@@ -252,6 +252,118 @@ static void test_debris_pool_ring_buffer_and_lifecycle() {
                 pool.capacity(), static_cast<unsigned long long>(pool.stats().total_spawned));
 }
 
+static void test_scalability_quality_tiers_and_rough_interiors() {
+    StructuralDestructionSolver low, med, high;
+    low.config().apply_quality(DestructionQualitySettings::from_tier(DestructionQualityTier::LOW_END));
+    med.config().apply_quality(DestructionQualitySettings::from_tier(DestructionQualityTier::BALANCED));
+    high.config().apply_quality(DestructionQualitySettings::from_tier(DestructionQualityTier::HIGH_ULTRA));
+
+    low.build_multi_story_building({0, 0, 0}, 2, 5.2f, 4.4f, 2.4f);
+    med.build_multi_story_building({0, 0, 0}, 2, 5.2f, 4.4f, 2.4f);
+    high.build_multi_story_building({0, 0, 0}, 2, 5.2f, 4.4f, 2.4f);
+
+    // Every quality tier must start 100% stable under 6-DOF equilibrium!
+    CHECK(low.stats().overloaded_bonds == 0u);
+    CHECK(med.stats().overloaded_bonds == 0u);
+    CHECK(high.stats().overloaded_bonds == 0u);
+
+    // Low-end must have strictly fewer Voronoi chunks than Balanced, and Balanced <= High!
+    CHECK(low.chunks().size() < med.chunks().size());
+    CHECK(med.chunks().size() < high.chunks().size());
+    CHECK(!low.config().displace_interior_faces);
+    CHECK(!low.config().enable_hinge_joints);
+    CHECK(!low.config().enable_dynamic_static_crushing);
+    CHECK(!low.config().enable_rebar_spawning);
+    CHECK(med.config().displace_interior_faces);
+    CHECK(high.config().enable_hinge_joints);
+
+    // Verify dual-surface split (opaque + glass) and rough displaced interior triangles
+    std::vector<PackedChunkVertex> lo_op, lo_gl, hi_op, hi_gl;
+    std::vector<uint32_t> lo_oi, lo_gi, hi_oi, hi_gi;
+    low.build_unified_chunk_mesh_split(lo_op, lo_oi, lo_gl, lo_gi);
+    high.build_unified_chunk_mesh_split(hi_op, hi_oi, hi_gl, hi_gi);
+
+    CHECK(!lo_op.empty() && !lo_gl.empty());
+    CHECK(!hi_op.empty() && !hi_gl.empty());
+    // Displaced rough interiors + denser Voronoi produces dramatically richer geometry on High vs Low!
+    CHECK(hi_oi.size() > lo_oi.size() * 2u);
+    for (const auto& v : hi_op) {
+        CHECK(v.pos.is_finite());
+        CHECK(v.normal.is_finite());
+    }
+
+    // Verify LOW_END does not spawn rebar on concrete blasts
+    low.apply_blast({-2.36f, 1.1f, 1.96f}, 1.8f, 7.5f, 2.8f);
+    for (int f = 0; f < 30; ++f) low.step(1.0f / 60.0f);
+    CHECK(low.rebar_stubs().empty());
+    CHECK(low.hinge_joints().empty());
+
+    std::printf("[PASS] test_scalability_quality_tiers_and_rough_interiors (chunks L/M/H=%zu/%zu/%zu, tris L/H=%zu/%zu, glass_tris=%zu)\n",
+                low.chunks().size(), med.chunks().size(), high.chunks().size(),
+                lo_oi.size() / 3u, hi_oi.size() / 3u, hi_gi.size() / 3u);
+}
+
+static void test_xpbd_structural_hinges_domino_crushing_and_walkable_rubble() {
+    // Part A: Cantilevered overhang hinge joint creation + sagging/snapping stability on 2-story building
+    StructuralDestructionSolver bldg;
+    bldg.config().apply_quality(DestructionQualitySettings::from_tier(DestructionQualityTier::BALANCED));
+    bldg.build_multi_story_building({0, 0, 0}, 2, 5.2f, 4.4f, 2.4f);
+
+    // Knock out 3 ground columns so upper floor/roof hangs cantilevered off the last surviving rear corner!
+    bldg.apply_blast({-2.36f, 1.1f,  1.96f}, 1.85f, 7.2f, 3.0f);
+    bldg.apply_blast({ 2.36f, 1.1f,  1.96f}, 1.85f, 7.2f, 3.0f);
+    bldg.apply_blast({-2.36f, 1.1f, -1.96f}, 1.85f, 7.2f, 3.0f);
+
+    uint32_t peak_hinges = bldg.stats().active_hinge_joints;
+    uint32_t total_settled_boxes = 0;
+    for (int f = 0; f < 180; ++f) {
+        bldg.step(1.0f / 60.0f);
+        peak_hinges = std::max(peak_hinges, bldg.stats().active_hinge_joints);
+        for (const auto& isl : bldg.islands()) {
+            if (!isl.alive) continue;
+            CHECK(isl.pos.is_finite());
+            CHECK(isl.rot.is_finite());
+            if (isl.mass >= 2500.0f) {
+                CHECK(isl.pos.y <= 5.6f);
+                CHECK(isl.vel.y <= 2.4f);
+            }
+        }
+        std::vector<StructuralDestructionSolver::SettledRubbleBox> boxes;
+        bldg.collect_newly_settled_rubble(boxes, 65.0f);
+        total_settled_boxes += static_cast<uint32_t>(boxes.size());
+    }
+    CHECK(peak_hinges > 0u);
+
+    // Part B: Direct Dynamic-vs-Static Domino Crushing test!
+    // Drop a heavy ungrounded concrete slab onto a grounded brick wall below.
+    StructuralDestructionSolver domino;
+    domino.config().apply_quality(DestructionQualitySettings::from_tier(DestructionQualityTier::BALANCED));
+    domino.build_brick_wall({0, 0, 0}, 6, 4, 0.55f, 0.28f, 0.26f);
+    uint32_t initial_wall_bonds = domino.stats().intact_bonds;
+
+    // Add a heavy ungrounded concrete slab suspended 1.4 m above the brick wall
+    ConvexPolyhedron slab = make_convex_box({1.2f, 0.22f, 0.7f});
+    domino.add_voronoi_element(slab, {0.0f, 2.45f, 0.0f}, 4, FracturePattern::ISOTROPIC,
+                               DestructionMaterialType::CONCRETE, ChunkRole::STRUCTURAL,
+                               0.05f, 1.4f, 991u, 777u);
+    domino.analyze_structure(); // Detaches ungrounded heavy slab immediately into a falling DynamicIsland!
+
+    for (int f = 0; f < 160; ++f) {
+        domino.step(1.0f / 60.0f);
+        std::vector<StructuralDestructionSolver::SettledRubbleBox> boxes;
+        domino.collect_newly_settled_rubble(boxes, 50.0f);
+        total_settled_boxes += static_cast<uint32_t>(boxes.size());
+    }
+
+    CHECK(domino.stats().static_crush_hits > 0u);
+    CHECK(domino.stats().intact_bonds < initial_wall_bonds);
+    CHECK(total_settled_boxes > 0u);
+
+    std::printf("[PASS] test_xpbd_structural_hinges_domino_crushing_and_walkable_rubble (peak_hinges=%u, crush_hits=%u, broken_wall_bonds=%u, baked_rubble=%u)\n",
+                peak_hinges, domino.stats().static_crush_hits,
+                initial_wall_bonds - domino.stats().intact_bonds, total_settled_boxes);
+}
+
 int main() {
     test_3d_voronoi_volume_conservation_and_dual_faces();
     test_wooden_barrel_voronoi_and_visual_riders();
@@ -260,6 +372,8 @@ int main() {
     test_two_story_voronoi_building_6dof_collapse_and_rebar();
     test_steamdeck_budget_overflow_spillover();
     test_debris_pool_ring_buffer_and_lifecycle();
+    test_scalability_quality_tiers_and_rough_interiors();
+    test_xpbd_structural_hinges_domino_crushing_and_walkable_rubble();
     std::printf("ALL SOTA STRUCTURAL DESTRUCTION TESTS PASSED!\n");
     return 0;
 }

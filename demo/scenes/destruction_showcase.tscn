@@ -62,7 +62,7 @@ shape = SubResource("7")
 performance_profile = 0
 
 [node name="SharedDebrisPool" type="XPBDDebrisPool3D" parent="XPBDWorld3D"]
-capacity = 2048
+capacity = 4096
 ground_y = 0.0
 
 [node name="BarrelA" type="XPBDDestructibleStructure3D" parent="XPBDWorld3D"]
@@ -125,19 +125,19 @@ debug_draw_capsules = true
 [node name="Panel" type="PanelContainer" parent="HUD"]
 offset_left = 14.0
 offset_top = 14.0
-offset_right = 805.0
-offset_bottom = 152.0
+offset_right = 985.0
+offset_bottom = 158.0
 
 [node name="VBox" type="VBoxContainer" parent="HUD/Panel"]
 layout_mode = 2
 
 [node name="TitleLabel" type="Label" parent="HUD/Panel/VBox"]
 layout_mode = 2
-text = "SOTA Hybrid Voronoi Destruction — 3D Convex Fracture + 6-DOF Equilibrium + Rebar + SAT Stacking + GPU Debris"
+text = "SOTA Scalable Voronoi Destruction — Rough Interiors + XPBD Hinges + Domino Crushing + Translucent Glass + GPU Debris"
 
 [node name="ControlsLabel" type="Label" parent="HUD/Panel/VBox"]
 layout_mode = 2
-text = "LMB: 3D Convex Raycast | RMB: Cannonball | [1] Barrels+Crate | [2] Voronoi Wall Breach | [3] Demolish Pillars | [S] 6-DOF Stress | [D] GPU/CPU | [R] Reset"
+text = "LMB: Blast | RMB: Cannonball | [1] Wood | [2] Wall | [3] Pillars | [S] Stress | [D] GPU/CPU | [7/8/9] Low/Med/High | [R] Reset"
 
 [node name="StatsLabel" type="Label" parent="HUD/Panel/VBox"]
 layout_mode = 2

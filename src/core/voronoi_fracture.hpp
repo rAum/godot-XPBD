@@ -101,14 +101,20 @@ VoronoiFractureResult fracture_convex_voronoi(
     const Vec3& focus_point = {0, 0, 0}
 );
 
-// Triangulate a convex polyhedron into PackedChunkVertex + triangle indices with planar UVs
+// Triangulate a convex polyhedron into PackedChunkVertex + triangle indices with planar UVs.
+// When `displace_interior` is true, interior Voronoi fracture faces are subdivided and displaced
+// with symmetric canonical-normal 3D noise so broken edges look craggy & rocky while still
+// interlocking seamlessly with ZERO gaps when intact!
 void append_polyhedron_mesh(
     const ConvexPolyhedron& poly,
     uint32_t chunk_id,
     const float base_color[4],
     float uv_scale,
     std::vector<PackedChunkVertex>& out_verts,
-    std::vector<uint32_t>& out_indices
+    std::vector<uint32_t>& out_indices,
+    bool displace_interior = false,
+    float interior_roughness_amp = 0.024f,
+    const Vec3& world_rest_offset = {0, 0, 0}
 );
 
 // Build a single jagged irregular rock/splinter convex mesh (for Layer-2 visual debris MultiMesh!)

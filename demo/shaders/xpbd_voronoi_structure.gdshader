@@ -2,12 +2,13 @@ shader_type spatial;
 render_mode cull_back, depth_draw_opaque;
 
 // SOTA Single-Draw-Call GPU Transform-Palette Voronoi Destruction Shader
-// Renders 250+ unique irregular 3D Voronoi polyhedra in ONE draw call with:
-//   - Zero CPU vertex skinning (4xN RGBAF palette texture fetch per vertex)
-//   - Dual Exterior (clean brick/concrete/wood/steel/glass) vs Interior (rough fractured core) PBR
-//   - Live 6-DOF structural stress fissures + optional Green->Amber->Red load-path overlay!
+// - Zero CPU vertex skinning (4xN RGBAF palette texture fetch per vertex)
+// - Dual Exterior (procedural wood/brick+mortar bump/concrete/steel) vs Craggy Interior PBR
+// - Radial blast scorch/soot charring around up to 4 recent blast sites
+// - Live 6-DOF structural stress fissures + optional Green->Amber->Red load-path overlay
 uniform sampler2D chunk_palette : filter_nearest, repeat_disable;
 uniform float stress_overlay = 0.0;
+uniform vec4 scorch_spots[4]; // xyz = structure-local blast center, w = scorch radius (<=0 unused)
 
 varying vec2 v_uv;
 varying vec3 v_color;
@@ -15,7 +16,7 @@ varying float v_is_interior;
 varying float v_stress;
 varying float v_damage;
 varying float v_mat_id;
-varying vec3 v_rest_pos;
+varying vec3 v_struct_pos;
 
 float hash21(vec2 p) {
     p = fract(p * vec2(123.34, 456.21));
@@ -50,7 +51,6 @@ void vertex() {
     v_is_interior = UV2.y;
     v_uv = UV;
     v_color = COLOR.rgb;
-    v_rest_pos = VERTEX;
 
     vec4 r0 = texelFetch(chunk_palette, ivec2(0, cid), 0);
     vec4 r1 = texelFetch(chunk_palette, ivec2(1, cid), 0);
@@ -63,11 +63,13 @@ void vertex() {
     float vis_scale = meta.w;
 
     vec3 p = VERTEX * vis_scale;
-    VERTEX = vec3(
+    vec3 sp = vec3(
         dot(r0.xyz, p) + r0.w,
         dot(r1.xyz, p) + r1.w,
         dot(r2.xyz, p) + r2.w
     );
+    VERTEX = sp;
+    v_struct_pos = sp;
 
     vec3 n = vec3(
         dot(r0.xyz, NORMAL),
@@ -86,87 +88,102 @@ void fragment() {
     float rough = 0.78;
     float metal = 0.04;
     float spec = 0.45;
+    float ao = 1.0;
 
     float n_coarse = fbm(v_uv * 4.5);
     float n_fine = noise2(v_uv * 22.0);
     float n_micro = noise2(v_uv * 54.0);
 
     if (mat == 0) {
-        // WOOD: fibrous grain rings on exterior; bright raw splintered timber on fractured interior!
+        // WOOD: weathered oak grain outside; fresh raw splintered timber on fractured interior
         float grain = sin(v_uv.x * 26.0 + fbm(v_uv * vec2(2.5, 11.0)) * 5.0) * 0.5 + 0.5;
         float plank_line = smoothstep(0.03, 0.06, abs(fract(v_uv.x * 2.8) - 0.5));
         if (!interior) {
             albedo = mix(v_color * 0.72, v_color * 1.15, grain) * mix(0.68, 1.0, plank_line);
             rough = mix(0.64, 0.84, grain);
+            ao = mix(0.75, 1.0, plank_line);
         } else {
-            // Fresh pale splintered wood core!
             vec3 raw_wood = vec3(0.84, 0.67, 0.42);
-            albedo = mix(raw_wood * 0.78, raw_wood * 1.12, grain * 0.7 + n_fine * 0.3);
-            rough = 0.90;
+            albedo = mix(raw_wood * 0.74, raw_wood * 1.12, grain * 0.65 + n_fine * 0.35);
+            rough = 0.92;
+            ao = 0.84 + 0.16 * n_fine;
         }
     } else if (mat == 1) {
-        // BRICK: crisp running-bond clay bricks + recessed grey mortar on exterior; rough crushed clay inside!
+        // BRICK: running-bond weathered clay bricks + recessed grey mortar + mortar normal relief
         if (!interior) {
             vec2 buv = v_uv * vec2(3.6, 7.2);
             float row = floor(buv.y);
             buv.x += mod(row, 2.0) * 0.5;
             vec2 cell = floor(buv);
             vec2 f = fract(buv);
-            float mortar_x = smoothstep(0.035, 0.075, f.x) * smoothstep(0.035, 0.075, 1.0 - f.x);
-            float mortar_y = smoothstep(0.06, 0.12, f.y) * smoothstep(0.06, 0.12, 1.0 - f.y);
+            float mortar_x = smoothstep(0.035, 0.08, f.x) * smoothstep(0.035, 0.08, 1.0 - f.x);
+            float mortar_y = smoothstep(0.06, 0.13, f.y) * smoothstep(0.06, 0.13, 1.0 - f.y);
             float is_brick = mortar_x * mortar_y;
 
             float brick_var = hash21(cell);
-            vec3 brick_col = v_color * (0.82 + 0.34 * brick_var) * (0.88 + 0.24 * n_coarse);
-            vec3 mortar_col = vec3(0.72, 0.70, 0.66) * (0.85 + 0.25 * n_fine);
+            vec3 brick_col = v_color * (0.80 + 0.36 * brick_var) * (0.88 + 0.24 * n_coarse);
+            vec3 mortar_col = vec3(0.70, 0.68, 0.64) * (0.85 + 0.25 * n_fine);
             albedo = mix(mortar_col, brick_col, is_brick);
-            rough = mix(0.92, 0.78, is_brick);
+            rough = mix(0.94, 0.78, is_brick);
+            ao = mix(0.72, 1.0, is_brick);
+
+            // Subtle brick bevel normal perturbation along mortar joints
+            float bx = (f.x < 0.10 ? -1.0 : (f.x > 0.90 ? 1.0 : 0.0)) * (1.0 - is_brick);
+            float by = (f.y < 0.14 ? -1.0 : (f.y > 0.86 ? 1.0 : 0.0)) * (1.0 - is_brick);
+            NORMAL = normalize(NORMAL + vec3(bx, by, 0.0) * 0.22);
         } else {
-            // Jagged fractured terracotta brick + mortar aggregate core
-            vec3 core = mix(vec3(0.56, 0.23, 0.16), vec3(0.42, 0.38, 0.35), smoothstep(0.45, 0.75, n_coarse));
-            albedo = core * (0.72 + 0.50 * n_fine);
-            rough = 0.95;
+            vec3 core = mix(vec3(0.54, 0.21, 0.15), vec3(0.38, 0.35, 0.32), smoothstep(0.42, 0.74, n_coarse));
+            albedo = core * (0.68 + 0.52 * n_fine);
+            rough = 0.96;
+            ao = 0.74 + 0.26 * n_fine;
         }
     } else if (mat == 2) {
-        // CONCRETE: architectural cast-in-place exterior vs dark gritty exposed aggregate interior!
+        // CONCRETE: cast architectural concrete outside vs gritty dark-speckled exposed aggregate inside
         if (!interior) {
             vec2 panel_f = fract(v_uv * 0.85);
             float seam = smoothstep(0.012, 0.028, panel_f.x) * smoothstep(0.012, 0.028, panel_f.y);
-            albedo = v_color * (0.86 + 0.26 * n_coarse) * mix(0.78, 1.0, seam);
-            rough = mix(0.76, 0.90, n_fine);
+            albedo = v_color * (0.85 + 0.26 * n_coarse) * mix(0.76, 1.0, seam);
+            rough = mix(0.76, 0.92, n_fine);
+            ao = mix(0.80, 1.0, seam);
         } else {
-            // Exposed craggy fractured concrete aggregate (clearly distinguishes fresh breaks!)
-            float agg = smoothstep(0.55, 0.82, n_micro);
-            vec3 base_core = vec3(0.40, 0.41, 0.43) * (0.75 + 0.45 * n_coarse);
-            albedo = mix(base_core, vec3(0.68, 0.67, 0.65), agg * 0.55);
-            rough = 0.96;
+            float agg = smoothstep(0.54, 0.80, n_micro);
+            vec3 base_core = vec3(0.36, 0.37, 0.39) * (0.72 + 0.48 * n_coarse);
+            albedo = mix(base_core, vec3(0.66, 0.65, 0.63), agg * 0.58);
+            rough = 0.97;
+            ao = 0.72 + 0.28 * n_coarse;
         }
-    } else if (mat == 3) {
-        // STEEL: dark forged metal / barrel hoops / brackets
-        albedo = v_color * (0.82 + 0.32 * n_fine);
-        metal = 0.85;
-        rough = mix(0.28, 0.48, n_coarse);
-        spec = 0.75;
     } else {
-        // GLASS: sleek architectural tinted glass with crisp Fresnel sky reflection!
-        float fres = pow(1.0 - clamp(dot(NORMAL, VIEW), 0.0, 1.0), 3.0);
-        vec3 sky_refl = vec3(0.72, 0.88, 0.98);
-        albedo = mix(vec3(0.32, 0.56, 0.70), sky_refl, 0.35 + 0.55 * fres);
-        if (interior) albedo = vec3(0.78, 0.93, 1.0);
-        metal = 0.25;
-        rough = 0.08;
-        spec = 0.95;
+        // STEEL: dark forged gunmetal hoops & brackets
+        albedo = v_color * (0.82 + 0.32 * n_fine);
+        metal = 0.86;
+        rough = mix(0.28, 0.46, n_coarse);
+        spec = 0.78;
     }
 
-    // Subtle procedural crack fissures on heavily stressed or damaged concrete/brick
-    if (v_stress > 0.75 || v_damage > 0.15) {
+    // Radial blast scorch / soot darkening around recent explosion sites!
+    float scorch = 0.0;
+    for (int s = 0; s < 4; ++s) {
+        float sr = scorch_spots[s].w;
+        if (sr > 0.05) {
+            float d = length(v_struct_pos - scorch_spots[s].xyz);
+            float t = clamp(1.0 - d / sr, 0.0, 1.0);
+            scorch = max(scorch, t * t * (0.65 + 0.35 * n_coarse));
+        }
+    }
+    if (scorch > 0.01) {
+        albedo = mix(albedo, vec3(0.07, 0.06, 0.055), scorch * 0.78);
+        rough = mix(rough, 0.98, scorch * 0.7);
+    }
+
+    // Procedural crack fissures on heavily stressed or damaged chunks
+    if (v_stress > 0.72 || v_damage > 0.15) {
         float crack_val = abs(fbm(v_uv * 9.5) - 0.5);
-        float crack = 1.0 - smoothstep(0.015, 0.045, crack_val);
-        float strength = clamp(max(v_stress - 0.72, v_damage), 0.0, 1.0);
-        albedo = mix(albedo, albedo * 0.22, crack * strength * 0.85);
+        float crack = 1.0 - smoothstep(0.015, 0.048, crack_val);
+        float strength = clamp(max(v_stress - 0.70, v_damage), 0.0, 1.0);
+        albedo = mix(albedo, albedo * 0.18, crack * strength * 0.88);
     }
 
-    // Optional live 6-DOF Structural Load Heat-Map Overlay (Emerald -> Amber -> Crimson)
+    // Optional live 6-DOF Structural Load Heat-Map Overlay
     if (stress_overlay > 0.5 && v_stress > 0.04) {
         float t = clamp((v_stress - 0.05) / 1.05, 0.0, 1.0);
         vec3 heat = (t < 0.5)
@@ -178,15 +195,16 @@ void fragment() {
         }
     }
 
-    // Micro-relief normal perturbation on rough interior fracture planes so broken facets pop!
-    if (interior && mat != 4) {
-        float gx = noise2(v_uv * 32.0 + vec2(0.08, 0.0)) - noise2(v_uv * 32.0 - vec2(0.08, 0.0));
-        float gy = noise2(v_uv * 32.0 + vec2(0.0, 0.08)) - noise2(v_uv * 32.0 - vec2(0.0, 0.08));
-        NORMAL = normalize(NORMAL + vec3(gx, gy, 0.0) * 0.45);
+    // Craggy rocky normal perturbation on interior fracture planes
+    if (interior) {
+        float gx = noise2(v_uv * 34.0 + vec2(0.07, 0.0)) - noise2(v_uv * 34.0 - vec2(0.07, 0.0));
+        float gy = noise2(v_uv * 34.0 + vec2(0.0, 0.07)) - noise2(v_uv * 34.0 - vec2(0.0, 0.07));
+        NORMAL = normalize(NORMAL + vec3(gx, gy, 0.0) * 0.52);
     }
 
     ALBEDO = albedo;
     ROUGHNESS = rough;
     METALLIC = metal;
     SPECULAR = spec;
+    AO = ao;
 }

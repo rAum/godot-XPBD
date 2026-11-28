@@ -204,11 +204,30 @@ struct DynamicIsland {
     float friction = 0.72f;
 
     bool sleeping = false;
+    bool baked_static_collider = false; // True once settled chunks are registered in PhysicsServer3D
     float sleep_timer = 0.0f;
     float age = 0.0f;
     bool alive = true;
 
     std::vector<uint32_t> chunks;
+};
+
+// Compliant Breakable XPBD Structural Hinge Joint:
+// Tethers a partially-supported overhanging DynamicIsland to a surviving static anchor chunk
+// so roofs/floors visibly sag, tilt, and bend rebar around the hinge before snapping mid-swing!
+struct StructuralHingeJoint {
+    uint32_t island_index = 0;
+    uint32_t static_anchor_chunk = 0;
+    Vec3 local_anchor_island{0, 0, 0};  // Anchor point in island local COM frame
+    Vec3 world_anchor_static{0, 0, 0};  // Anchor point in structure space
+    Quat rest_island_rot{0, 0, 0, 1};   // Reference orientation for compliant bending resistance
+    float pos_compliance = 0.00002f;
+    float bend_compliance = 0.0012f;    // Allows visible elastic/plastic sagging tilt under weight
+    float max_force = 450000.0f;
+    float max_tilt_rad = 0.52f;         // ~30 deg plastic rebar snap limit
+    float health = 1.0f;
+    DestructionMaterialType material = DestructionMaterialType::CONCRETE;
+    bool broken = false;
 };
 
 // Layer 2 Visual-Only Debris emission event
@@ -261,13 +280,14 @@ struct RaycastChunkHit {
 struct StructuralDestructionConfig {
     Vec3 gravity{0.0f, -9.81f, 0.0f};
     uint32_t substeps = 4;
-    uint32_t equilibrium_iterations = 20;      // 6-DOF Primal-Dual force/moment relaxation iterations
-    uint32_t max_active_physical_islands = 96; // Steam Deck safety cap; overflow demotes to visual debris!
+    uint32_t equilibrium_iterations = 18;      // 6-DOF Primal-Dual force/moment relaxation iterations
+    uint32_t max_active_physical_islands = 88; // Steam Deck safety cap; overflow demotes to visual debris!
     uint32_t max_cascade_breaks_per_tick = 6;
-    float stress_cascade_rate = 5.5f; // Crisp progressive weight collapse (~0.25-0.45s groaning then rapid failure!)
+    float voronoi_detail_scale = 0.85f;        // Scalability knob: 0.55 (Low) / 0.85 (Steam Deck) / 1.15 (High)
+    float stress_cascade_rate = 5.5f;          // Crisp progressive weight collapse (~0.25-0.45s groaning then failure!)
     float load_scale = 1.0f;
     float cantilever_scale = 1.0f;
-    float impact_fracture_speed = 1.65f; // Heavy masonry/concrete compound islands crumble on ground/rubble slam!
+    float impact_fracture_speed = 1.65f;       // Heavy masonry/concrete compound islands crumble on ground/rubble slam!
     float linear_damping = 0.16f;
     float angular_damping = 0.36f;
     float max_linear_velocity = 28.0f;
@@ -275,11 +295,24 @@ struct StructuralDestructionConfig {
     float sleep_linear_threshold = 0.08f;
     float sleep_angular_threshold = 0.12f;
     float sleep_delay = 0.45f;
+    bool displace_interior_faces = true;       // Rough jagged rocky/splintered interior Voronoi surfaces
+    bool enable_hinge_joints = true;           // Compliant breakable XPBD hinges for sagging/tipping overhangs
+    bool enable_dynamic_static_crushing = true;// Falling islands collide with & crush intact static chunks below!
     bool enable_island_collisions = true;
     bool enable_stress_analysis = true;
     bool enable_stress_visual_jitter = true;
     bool enable_rebar_spawning = true;
     float ground_y = 0.0f;
+
+    void apply_quality(const DestructionQualitySettings& q) {
+        voronoi_detail_scale = q.voronoi_detail_scale;
+        displace_interior_faces = q.displace_interior_faces;
+        enable_hinge_joints = q.enable_hinge_joints;
+        enable_dynamic_static_crushing = q.enable_dynamic_static_crushing;
+        enable_rebar_spawning = q.enable_rebar_spawning;
+        equilibrium_iterations = q.equilibrium_iterations;
+        max_active_physical_islands = q.max_active_physical_islands;
+    }
 };
 
 struct StructuralDestructionStats {
@@ -291,6 +324,8 @@ struct StructuralDestructionStats {
     uint32_t overloaded_bonds = 0;
     uint32_t active_physical_islands = 0;
     uint32_t sleeping_islands = 0;
+    uint32_t active_hinge_joints = 0;
+    uint32_t static_crush_hits = 0;
     uint32_t demoted_visual_chunks = 0;
     uint32_t rebar_stubs = 0;
     uint32_t spawned_debris_this_step = 0;
@@ -388,6 +423,23 @@ public:
         float uv_scale = 0.85f
     ) const;
 
+    // Dual-surface builder: separates opaque masonry/wood/concrete/steel from translucent GLASS shards!
+    void build_unified_chunk_mesh_split(
+        std::vector<PackedChunkVertex>& out_opaque_verts,
+        std::vector<uint32_t>& out_opaque_indices,
+        std::vector<PackedChunkVertex>& out_glass_verts,
+        std::vector<uint32_t>& out_glass_indices,
+        float uv_scale = 0.85f
+    ) const;
+
+    // Drain newly sleeping heavy physical chunks for PhysicsServer3D walkable cover colliders
+    struct SettledRubbleBox {
+        Vec3 pos{0, 0, 0};
+        Quat rot{0, 0, 0, 1};
+        Vec3 half_extents{0.25f, 0.25f, 0.25f};
+    };
+    void collect_newly_settled_rubble(std::vector<SettledRubbleBox>& out_boxes, float min_island_mass = 65.0f);
+
     // Pack 4 x chunk_count RGBAF transform+stress palette texture (16 floats/chunk) for 1-draw-call GPU shader!
     void pack_transform_palette_rgba32f(float* out_rgba) const;
 
@@ -405,6 +457,7 @@ public:
     std::vector<DestructibleChunk>& chunks() { return chunks_; }
     const std::vector<StructuralBond>& bonds() const { return bonds_; }
     const std::vector<DynamicIsland>& islands() const { return islands_; }
+    const std::vector<StructuralHingeJoint>& hinge_joints() const { return hinge_joints_; }
     const std::vector<RebarStub>& rebar_stubs() const { return rebar_stubs_; }
 
     void drain_debris_requests(std::vector<DebrisSpawnRequest>& out);
@@ -417,11 +470,14 @@ private:
     void refresh_stats_counts();
     void solve_6dof_equilibrium(const std::vector<int32_t>& depth, const std::vector<uint8_t>& grounded_reach);
     void step_stress_cascade(float dt);
+    void try_create_hinged_overhangs();
+    void solve_hinge_joints(float h);
     void promote_component_to_island(const std::vector<uint32_t>& comp, const Vec3& extra_impulse, const Vec3& impulse_origin);
     void demote_chunk_to_visual_debris(uint32_t chunk_idx, const Vec3& vel, const Vec3& ang_vel);
     void emit_bond_break_debris(const StructuralBond& b, const Vec3& blast_vel);
     void step_island_physics(float dt);
     void resolve_island_world_collisions(DynamicIsland& isl, float h, float& out_max_impulse, Vec3& out_hit_point);
+    void resolve_island_static_collisions_sat(float h);
     void resolve_island_pair_collisions_sat();
     void split_island_on_impact(uint32_t island_idx, const Vec3& hit_point, float impact_impulse);
     uint32_t active_physical_island_count() const;
@@ -435,6 +491,7 @@ private:
     std::vector<StructuralBond> bonds_;
     std::vector<std::vector<uint32_t>> chunk_bonds_;
     std::vector<DynamicIsland> islands_;
+    std::vector<StructuralHingeJoint> hinge_joints_;
     std::vector<RebarStub> rebar_stubs_;
     std::vector<Collider> colliders_;
 

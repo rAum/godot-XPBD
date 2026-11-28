@@ -18,6 +18,7 @@
 #include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/rid.hpp>
 #include <godot_cpp/variant/vector3.hpp>
+#include <godot_cpp/variant/vector4.hpp>
 
 #include <atomic>
 #include <memory>
@@ -150,6 +151,13 @@ public:
         PRESET_WOODEN_CRATE = 4
     };
 
+    enum QualityOverride {
+        QUALITY_AUTO_FROM_WORLD = 0,
+        QUALITY_LOW_END = 1,
+        QUALITY_BALANCED = 2,
+        QUALITY_HIGH_ULTRA = 3
+    };
+
     XPBDDestructibleStructure3D() = default;
     ~XPBDDestructibleStructure3D() override;
 
@@ -193,6 +201,12 @@ public:
 
     void set_preset(int p);
     int get_preset() const { return static_cast<int>(preset_); }
+
+    void set_quality_override(int q);
+    int get_quality_override() const { return static_cast<int>(quality_override_); }
+
+    void set_enable_walkable_rubble(bool e) { walkable_rubble_override_ = e; }
+    bool get_enable_walkable_rubble() const { return walkable_rubble_override_; }
 
     void set_building_floors(int f) { building_floors_ = std::clamp(f, 1, 3); }
     int get_building_floors() const { return building_floors_; }
@@ -252,15 +266,23 @@ protected:
     static void _bind_methods();
 
 private:
+    void apply_quality_to_solver();
     void setup_voronoi_mesh_and_palette();
     void update_palette_texture();
     void update_rebar_multimesh();
+    void record_scorch_spot(const godot::Vector3& local_center, float radius);
+    void upload_scorch_uniforms();
+    void bake_newly_settled_rubble();
     void sync_visuals_and_debris();
     void update_intact_visibility();
     void free_rendering_resources();
     XPBDDebrisPool3D* resolve_debris_pool();
 
     StructurePreset preset_ = PRESET_TWO_STORY_BUILDING;
+    QualityOverride quality_override_ = QUALITY_AUTO_FROM_WORLD;
+    DestructionQualityTier active_quality_tier_ = DestructionQualityTier::BALANCED;
+    bool walkable_rubble_override_ = true;
+    bool enable_walkable_rubble_ = true;
     int building_floors_ = 2;
     godot::Vector3 building_size_{5.2f, 2.4f, 4.4f}; // width, floor_height, depth
     godot::Vector2i wall_grid_{8, 6};
@@ -280,13 +302,23 @@ private:
     godot::Ref<godot::Mesh> chunk_mesh_;
     godot::Ref<godot::Material> material_;
 
-    // Single-draw-call unified Voronoi ArrayMesh + RGBAF GPU transform palette
+    // Dual-surface unified Voronoi ArrayMesh (Surface 0: opaque PBR, Surface 1: translucent glass)
     godot::Ref<godot::ArrayMesh> unified_mesh_;
     godot::Ref<godot::ShaderMaterial> voronoi_shader_mat_;
+    godot::Ref<godot::ShaderMaterial> glass_shader_mat_;
     godot::Ref<godot::Image> palette_image_;
     godot::Ref<godot::ImageTexture> palette_texture_;
     godot::PackedByteArray palette_bytes_;
     godot::RID instance_rid_;
+
+    // Radial blast scorch ring buffer (uploaded to voronoi_shader_mat_ on blasts)
+    godot::Vector4 scorch_spots_[4];
+    uint32_t scorch_cursor_ = 0;
+
+    // Walkable settled rubble PhysicsServer3D static cover body + baked box shapes
+    godot::RID rubble_body_rid_;
+    std::vector<godot::RID> rubble_shape_rids_;
+    std::vector<StructuralDestructionSolver::SettledRubbleBox> scratch_settled_rubble_;
 
     // Exposed bent steel rebar rods MultiMesh (spawned on fractured concrete)
     godot::Ref<godot::Mesh> rebar_rod_mesh_;
@@ -306,3 +338,4 @@ private:
 
 VARIANT_ENUM_CAST(xpbd::XPBDDebrisPool3D::BackendMode);
 VARIANT_ENUM_CAST(xpbd::XPBDDestructibleStructure3D::StructurePreset);
+VARIANT_ENUM_CAST(xpbd::XPBDDestructibleStructure3D::QualityOverride);

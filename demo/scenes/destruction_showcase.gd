@@ -111,6 +111,7 @@ func _setup_volumetric_dust_pool() -> void:
 	dust_shader.code = """
 shader_type spatial;
 render_mode blend_mix, depth_draw_never, cull_disabled, unshaded;
+uniform sampler2D depth_texture : hint_depth_texture, filter_linear_mipmap;
 varying vec4 v_col;
 float h21(vec2 p) { p = fract(p * vec2(127.1, 311.7)); p += dot(p, p + 34.5); return fract(p.x * p.y); }
 float n2(vec2 p) {
@@ -134,8 +135,12 @@ void fragment() {
     float r = length(d);
     float cloud = n2(UV * 4.5 + v_col.rg * 7.0) * 0.65 + n2(UV * 9.0) * 0.35;
     float radial = smoothstep(1.0, 0.15, r + (cloud - 0.5) * 0.38);
+    float raw_depth = texture(depth_texture, SCREEN_UV).x;
+    vec4 upos = INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, raw_depth, 1.0);
+    float scene_z = upos.z / max(abs(upos.w), 1e-5) * sign(upos.w);
+    float soft_fade = clamp((VERTEX.z - scene_z) * 1.35, 0.0, 1.0);
     ALBEDO = mix(v_col.rgb * 0.78, v_col.rgb * 1.12, cloud);
-    ALPHA = radial * v_col.a;
+    ALPHA = radial * soft_fade * v_col.a;
 }
 """
 	var dmat := ShaderMaterial.new()
@@ -238,9 +243,18 @@ func _on_stress_warning(world_pos: Vector3, intensity: float) -> void:
 	)
 	_spawn_dust_puff(world_pos, 1, 0.55, 0.6)
 
-func _on_bond_broken(world_pos: Vector3, _normal: Vector3, intensity: float, _material: int) -> void:
-	if randf() < 0.22:
+func _on_bond_broken(world_pos: Vector3, normal: Vector3, intensity: float, material: int) -> void:
+	if randf() < 0.24:
 		_spawn_dust_puff(world_pos, 1, 0.75 + intensity * 0.25, 1.4)
+	# Metallic rebar/steel snap spark bursts!
+	if (material == 2 or material == 3) and randf() < 0.35:
+		debris_pool.spawn_burst(
+			world_pos, normal, 4,
+			3.2, 8.8,
+			Vector3(0.022, 0.022, 0.09),
+			Color(1.0, 0.74, 0.24, 1.0),
+			0.55
+		)
 
 func _on_island_detached(world_pos: Vector3, intensity: float) -> void:
 	_shake_amp = maxf(_shake_amp, clampf(intensity * 0.055, 0.02, 0.14))
@@ -344,8 +358,19 @@ func _unhandled_input(event: InputEvent) -> void:
 					s.show_stress_overlay = _stress_overlay
 			KEY_D:
 				debris_pool.backend = 1 if debris_pool.backend == 0 else 0
+			KEY_7:
+				_apply_quality_profile(1) # Low-End PC / Steam Deck 90Hz
+			KEY_8:
+				_apply_quality_profile(0) # Balanced / Steam Deck 60Hz
+			KEY_9:
+				_apply_quality_profile(2) # Desktop High / Ultra
 			KEY_R:
 				_reset_all()
+
+func _apply_quality_profile(profile_idx: int) -> void:
+	world.performance_profile = profile_idx
+	debris_pool.reset_pool()
+	_reset_all()
 
 func _reset_all() -> void:
 	_pillar_stage = 0
@@ -435,23 +460,28 @@ func _process(delta: float) -> void:
 	var total_islands: int = 0
 	var total_chunks: int = 0
 	var total_rebar: int = 0
+	var total_hinges: int = 0
+	var total_crushes: int = 0
+	var total_baked_rubble: int = 0
 	for s in _structures:
 		var st: Dictionary = s.get_stats()
 		total_islands += int(st.get("active_islands", 0))
 		total_chunks += int(st.get("total_chunks", 0))
 		total_rebar += int(st.get("rebar_stubs", 0))
+		total_hinges += int(st.get("active_hinges", 0))
+		total_crushes += int(st.get("static_crush_hits", 0))
+		total_baked_rubble += int(st.get("baked_rubble_shapes", 0))
 
 	stats_label.text = (
-		"FPS: %d  |  XPBD EMA: %.2f ms / %.1f ms  |  Voronoi Polyhedra: %d  |  Exposed Rebar: %d  |  6-DOF Stress: %s\n" % [
-			Engine.get_frames_per_second(), float(tel.get("ema_ms", 0.0)), float(tel.get("budget_ms", 3.5)),
+		"FPS: %d  |  Tier: %s  |  XPBD EMA: %.2f ms / %.1f ms  |  Voronoi Cells: %d  |  Rebar: %d  |  Stress: %s\n" % [
+			Engine.get_frames_per_second(), str(bs.get("quality_tier", "BALANCED")),
+			float(tel.get("ema_ms", 0.0)), float(tel.get("budget_ms", 3.5)),
 			total_chunks, total_rebar, "ON" if _stress_overlay else "OFF"
 		]
-		+ "Building: %d/%d bonds intact (%d overloaded)  |  Wall: %d bonds  |  Active SAT Islands: %d\n" % [
+		+ "Building: %d/%d bonds  |  Active Islands: %d  |  XPBD Hinges: %d  |  Domino Crushes: %d  |  Walkable Rubble: %d\n" % [
 			int(bs.get("intact_bonds", 0)),
 			int(bs.get("intact_bonds", 0)) + int(bs.get("broken_bonds", 0)),
-			int(bs.get("overloaded_bonds", 0)),
-			int(ws.get("intact_bonds", 0)),
-			total_islands
+			total_islands, total_hinges, total_crushes, total_baked_rubble
 		]
 		+ "Layer-2 Jagged GPU Debris [%s]: %d spawned (cap: %d)" % [
 			str(ds.get("backend", "GPU")),

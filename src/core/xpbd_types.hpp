@@ -217,6 +217,66 @@ enum class PerformanceTier : uint8_t {
     DESKTOP_HIGH     = 2  // High-density desktop preset
 };
 
+enum class DestructionQualityTier : uint8_t {
+    LOW_END    = 0, // Low-end PC / Steam Deck 90Hz: coarser Voronoi, flat caps, no hinges/static-crush, aggressive visual spillover
+    BALANCED   = 1, // Steam Deck 60 FPS: rough interiors, XPBD hinges, dynamic-static crushing, walkable rubble, rebar
+    HIGH_ULTRA = 2  // Desktop High: dense Voronoi, full hinges, crushing, walkable rubble, rebar, 4k GPU debris
+};
+
+struct DestructionQualitySettings {
+    DestructionQualityTier tier = DestructionQualityTier::BALANCED;
+    float voronoi_detail_scale = 0.85f;         // Scales chunk counts in procedural/imported Voronoi fracture
+    bool displace_interior_faces = true;        // Subdivide + FBM-displace interior fracture faces for jagged rock/wood
+    bool enable_hinge_joints = true;            // Compliant breakable XPBD structural hinges for tipping/sagging
+    bool enable_dynamic_static_crushing = true; // Falling roofs crush intact lower floors/walls via SAT
+    bool enable_walkable_rubble_colliders = true; // Bake settled heavy rubble into PhysicsServer3D static cover
+    bool enable_rebar_spawning = true;
+    uint32_t equilibrium_iterations = 18;
+    uint32_t max_active_physical_islands = 88;
+    uint32_t max_visual_debris = 2048;
+
+    static DestructionQualitySettings from_tier(DestructionQualityTier q) {
+        DestructionQualitySettings s;
+        s.tier = q;
+        switch (q) {
+            case DestructionQualityTier::LOW_END:
+                s.voronoi_detail_scale = 0.55f;
+                s.displace_interior_faces = false;
+                s.enable_hinge_joints = false;
+                s.enable_dynamic_static_crushing = false;
+                s.enable_walkable_rubble_colliders = false;
+                s.enable_rebar_spawning = false;
+                s.equilibrium_iterations = 10;
+                s.max_active_physical_islands = 40;
+                s.max_visual_debris = 768;
+                break;
+            case DestructionQualityTier::BALANCED:
+                s.voronoi_detail_scale = 0.85f;
+                s.displace_interior_faces = true;
+                s.enable_hinge_joints = true;
+                s.enable_dynamic_static_crushing = true;
+                s.enable_walkable_rubble_colliders = true;
+                s.enable_rebar_spawning = true;
+                s.equilibrium_iterations = 18;
+                s.max_active_physical_islands = 88;
+                s.max_visual_debris = 2048;
+                break;
+            case DestructionQualityTier::HIGH_ULTRA:
+                s.voronoi_detail_scale = 1.15f;
+                s.displace_interior_faces = true;
+                s.enable_hinge_joints = true;
+                s.enable_dynamic_static_crushing = true;
+                s.enable_walkable_rubble_colliders = true;
+                s.enable_rebar_spawning = true;
+                s.equilibrium_iterations = 24;
+                s.max_active_physical_islands = 192;
+                s.max_visual_debris = 4096;
+                break;
+        }
+        return s;
+    }
+};
+
 struct PerformanceProfile {
     PerformanceTier tier = PerformanceTier::STEAM_DECK_60FPS;
     uint32_t max_worker_threads = 6;       // Leave 2 threads for Godot main + render/audio on 8T Zen 2
@@ -229,8 +289,9 @@ struct PerformanceProfile {
     uint32_t max_cpu_fluid_particles = 2048; // Verified <= 3.5 ms on Steam Deck Zen 2 CPU fallback
     uint32_t max_gpu_cloth_resolution = 128; // 128x128 = 16,384 verts on RDNA 2
     uint32_t max_cpu_cloth_resolution = 48;  // 48x48 = 2,304 verts on Zen 2 CPU
-    uint32_t max_active_destruction_islands = 96; // Layer 1 physical rigid islands cap
+    uint32_t max_active_destruction_islands = 88; // Layer 1 physical rigid islands cap
     uint32_t max_visual_debris = 2048;            // Layer 2 GPU/CPU ballistic visual debris pool
+    DestructionQualitySettings destruction_quality = DestructionQualitySettings::from_tier(DestructionQualityTier::BALANCED);
     bool enable_self_collision = false;
     float target_frame_budget_ms = 3.5f;
 
@@ -249,8 +310,9 @@ struct PerformanceProfile {
                 p.max_cpu_fluid_particles = 2048;
                 p.max_gpu_cloth_resolution = 128;
                 p.max_cpu_cloth_resolution = 48;
-                p.max_active_destruction_islands = 96;
-                p.max_visual_debris = 2048;
+                p.destruction_quality = DestructionQualitySettings::from_tier(DestructionQualityTier::BALANCED);
+                p.max_active_destruction_islands = p.destruction_quality.max_active_physical_islands;
+                p.max_visual_debris = p.destruction_quality.max_visual_debris;
                 p.enable_self_collision = false;
                 p.target_frame_budget_ms = 3.5f;
                 break;
@@ -265,8 +327,9 @@ struct PerformanceProfile {
                 p.max_cpu_fluid_particles = 1024;
                 p.max_gpu_cloth_resolution = 96;
                 p.max_cpu_cloth_resolution = 36;
-                p.max_active_destruction_islands = 64;
-                p.max_visual_debris = 1024;
+                p.destruction_quality = DestructionQualitySettings::from_tier(DestructionQualityTier::LOW_END);
+                p.max_active_destruction_islands = p.destruction_quality.max_active_physical_islands;
+                p.max_visual_debris = p.destruction_quality.max_visual_debris;
                 p.enable_self_collision = false;
                 p.target_frame_budget_ms = 2.2f;
                 break;
@@ -281,8 +344,9 @@ struct PerformanceProfile {
                 p.max_cpu_fluid_particles = 8192;
                 p.max_gpu_cloth_resolution = 256;
                 p.max_cpu_cloth_resolution = 80;
-                p.max_active_destruction_islands = 256;
-                p.max_visual_debris = 4096;
+                p.destruction_quality = DestructionQualitySettings::from_tier(DestructionQualityTier::HIGH_ULTRA);
+                p.max_active_destruction_islands = p.destruction_quality.max_active_physical_islands;
+                p.max_visual_debris = p.destruction_quality.max_visual_debris;
                 p.enable_self_collision = true;
                 p.target_frame_budget_ms = 5.0f;
                 break;
