@@ -364,6 +364,64 @@ static void test_xpbd_structural_hinges_domino_crushing_and_walkable_rubble() {
                 initial_wall_bonds - domino.stats().intact_bonds, total_settled_boxes);
 }
 
+static void test_fantasy_materials_watchtower_and_crush_query() {
+    // 1. Verify distinct semi-realistic fantasy material properties
+    const auto stone   = DestructionMaterial::preset(DestructionMaterialType::STONE);
+    const auto cobble  = DestructionMaterial::preset(DestructionMaterialType::COBBLESTONE);
+    const auto timber  = DestructionMaterial::preset(DestructionMaterialType::TIMBER_LOG);
+    const auto ice     = DestructionMaterial::preset(DestructionMaterialType::ICE);
+    const auto crystal = DestructionMaterial::preset(DestructionMaterialType::CRYSTAL);
+
+    CHECK(stone.compressive_strength > 3000000.0f && stone.density > 2500.0f);
+    CHECK(cobble.tensile_strength < stone.tensile_strength); // Weak crumbly lime mortar!
+    CHECK(timber.ductility > 0.20f);                         // Heavy timber sags before splintering!
+    CHECK(ice.friction < 0.10f && is_translucent_material(DestructionMaterialType::ICE));
+    CHECK(crystal.restitution > 0.35f && is_translucent_material(DestructionMaterialType::CRYSTAL));
+
+    // 2. Verify custom material override persists & affects solver physics
+    StructuralDestructionSolver tower;
+    DestructionMaterial mithril = DestructionMaterial::preset(DestructionMaterialType::STEEL);
+    mithril.density = 3200.0f; // Half weight of steel, same strength!
+    tower.set_material(DestructionMaterialType::STEEL, mithril);
+    CHECK(std::abs(tower.get_material(DestructionMaterialType::STEEL).density - 3200.0f) < 1.0f);
+
+    // 3. Build Fantasy Stone + Cobblestone + Timber + Ice + Crystal Watchtower
+    tower.config().apply_quality(DestructionQualitySettings::from_tier(DestructionQualityTier::BALANCED));
+    tower.build_fantasy_watchtower({0, 0, 0});
+    CHECK(tower.is_intact());
+    CHECK(tower.stats().overloaded_bonds == 0u);
+
+    std::vector<PackedChunkVertex> ov, gv;
+    std::vector<uint32_t> oi, gi;
+    tower.build_unified_chunk_mesh_split(ov, oi, gv, gi);
+    CHECK(!ov.empty() && !gv.empty()); // Opaque stone/cobble/timber + translucent ice/crystal!
+
+    // Blast front stone buttresses -> triggers timber/cobblestone collapse & crystal/ice shatter!
+    tower.apply_blast({-0.95f, 1.05f, 0.85f}, 1.75f, 8.2f, 2.8f);
+    tower.apply_blast({ 0.95f, 1.05f, 0.85f}, 1.75f, 8.2f, 2.8f);
+
+    float max_crush_damage = 0.0f;
+    for (int f = 0; f < 120; ++f) {
+        tower.step(1.0f / 60.0f);
+        // Probe an enemy/player standing under the falling tower archway!
+        ImpactMomentumQuery q = tower.query_impact_at_point({0.0f, 1.1f, 0.1f}, 0.95f);
+        if (q.hit) {
+            max_crush_damage = std::max(max_crush_damage, q.damage_hint);
+        }
+        for (const auto& isl : tower.islands()) {
+            if (!isl.alive) continue;
+            CHECK(isl.pos.is_finite());
+            CHECK(isl.rot.is_finite());
+        }
+    }
+    CHECK(!tower.is_intact());
+    CHECK(tower.stats().broken_bonds >= 25u);
+    CHECK(max_crush_damage > 5.0f);
+
+    std::printf("[PASS] test_fantasy_materials_watchtower_and_crush_query (chunks=%zu, opaque_tris=%zu, translucent_tris=%zu, broken=%u, peak_crush_dmg=%.1f)\n",
+                tower.chunks().size(), oi.size() / 3u, gi.size() / 3u, tower.stats().broken_bonds, max_crush_damage);
+}
+
 int main() {
     test_3d_voronoi_volume_conservation_and_dual_faces();
     test_wooden_barrel_voronoi_and_visual_riders();
@@ -374,6 +432,7 @@ int main() {
     test_debris_pool_ring_buffer_and_lifecycle();
     test_scalability_quality_tiers_and_rough_interiors();
     test_xpbd_structural_hinges_domino_crushing_and_walkable_rubble();
+    test_fantasy_materials_watchtower_and_crush_query();
     std::printf("ALL SOTA STRUCTURAL DESTRUCTION TESTS PASSED!\n");
     return 0;
 }

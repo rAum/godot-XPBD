@@ -466,7 +466,7 @@ void XPBDDestructibleStructure3D::_exit_tree() {
 }
 
 void XPBDDestructibleStructure3D::set_preset(int p) {
-    preset_ = static_cast<StructurePreset>(std::clamp(p, 0, 4));
+    preset_ = static_cast<StructurePreset>(std::clamp(p, 0, 5));
     if (is_inside_tree() && !Engine::get_singleton()->is_editor_hint()) {
         rebuild_structure();
     }
@@ -477,6 +477,106 @@ void XPBDDestructibleStructure3D::set_quality_override(int q) {
     if (is_inside_tree() && !Engine::get_singleton()->is_editor_hint() && preset_ != PRESET_CUSTOM) {
         rebuild_structure();
     }
+}
+
+void XPBDDestructibleStructure3D::set_enable_godot_physics_colliders(bool e) {
+    enable_godot_physics_colliders_ = e;
+    if (is_inside_tree() && !Engine::get_singleton()->is_editor_hint()) {
+        PhysicsServer3D* ps = PhysicsServer3D::get_singleton();
+        if (!e && ps && static_body_rid_.is_valid()) {
+            ps->body_set_space(static_body_rid_, RID());
+        } else if (e && solver_ && !solver_->chunks().empty() && !static_body_rid_.is_valid()) {
+            setup_static_physics_body();
+        } else if (e && ps && static_body_rid_.is_valid() && get_world_3d().is_valid()) {
+            ps->body_set_space(static_body_rid_, get_world_3d()->get_space());
+        }
+    }
+}
+
+void XPBDDestructibleStructure3D::set_collision_layer(uint32_t layer) {
+    collision_layer_ = layer;
+    PhysicsServer3D* ps = PhysicsServer3D::get_singleton();
+    if (!ps) return;
+    if (static_body_rid_.is_valid()) ps->body_set_collision_layer(static_body_rid_, layer);
+    if (rubble_body_rid_.is_valid()) ps->body_set_collision_layer(rubble_body_rid_, layer);
+    for (const auto& k : kinematic_slots_) {
+        if (k.body_rid.is_valid()) ps->body_set_collision_layer(k.body_rid, layer);
+    }
+}
+
+void XPBDDestructibleStructure3D::set_collision_mask(uint32_t mask) {
+    collision_mask_ = mask;
+    PhysicsServer3D* ps = PhysicsServer3D::get_singleton();
+    if (!ps) return;
+    if (static_body_rid_.is_valid()) ps->body_set_collision_mask(static_body_rid_, mask);
+    if (rubble_body_rid_.is_valid()) ps->body_set_collision_mask(rubble_body_rid_, mask);
+    for (const auto& k : kinematic_slots_) {
+        if (k.body_rid.is_valid()) ps->body_set_collision_mask(k.body_rid, mask);
+    }
+}
+
+void XPBDDestructibleStructure3D::apply_material_overrides_to_solver() {
+    if (!solver_) return;
+    solver_->reset_materials();
+    for (size_t i = 0; i < has_material_override_.size(); ++i) {
+        if (has_material_override_[i]) {
+            solver_->set_material(static_cast<DestructionMaterialType>(i), material_overrides_[i]);
+        }
+    }
+}
+
+void XPBDDestructibleStructure3D::set_material_properties(int material_type, const Dictionary& props) {
+    int idx = std::clamp(material_type, 0, static_cast<int>(DestructionMaterialType::COUNT) - 1);
+    auto mt = static_cast<DestructionMaterialType>(idx);
+    DestructionMaterial m = has_material_override_[static_cast<size_t>(idx)]
+        ? material_overrides_[static_cast<size_t>(idx)]
+        : DestructionMaterial::preset(mt);
+
+    if (props.has("density")) m.density = std::max(50.0f, static_cast<float>(double(props["density"])));
+    if (props.has("compressive_strength")) m.compressive_strength = std::max(1000.0f, static_cast<float>(double(props["compressive_strength"])));
+    if (props.has("tensile_strength")) m.tensile_strength = std::max(1000.0f, static_cast<float>(double(props["tensile_strength"])));
+    if (props.has("shear_strength")) m.shear_strength = std::max(1000.0f, static_cast<float>(double(props["shear_strength"])));
+    if (props.has("bending_strength")) m.bending_strength = std::max(1000.0f, static_cast<float>(double(props["bending_strength"])));
+    if (props.has("ductility")) m.ductility = std::clamp(static_cast<float>(double(props["ductility"])), 0.0f, 1.0f);
+    if (props.has("restitution")) m.restitution = std::clamp(static_cast<float>(double(props["restitution"])), 0.0f, 0.95f);
+    if (props.has("friction")) m.friction = std::clamp(static_cast<float>(double(props["friction"])), 0.01f, 1.5f);
+    if (props.has("debris_burst_count")) m.debris_burst_count = static_cast<uint8_t>(std::clamp(static_cast<int>(props["debris_burst_count"]), 1, 24));
+    if (props.has("color")) {
+        Color c = props["color"];
+        m.color[0] = c.r; m.color[1] = c.g; m.color[2] = c.b; m.color[3] = c.a;
+    }
+
+    has_material_override_[static_cast<size_t>(idx)] = true;
+    material_overrides_[static_cast<size_t>(idx)] = m;
+    if (solver_) {
+        solver_->set_material(mt, m);
+    }
+}
+
+Dictionary XPBDDestructibleStructure3D::get_material_properties(int material_type) const {
+    int idx = std::clamp(material_type, 0, static_cast<int>(DestructionMaterialType::COUNT) - 1);
+    auto mt = static_cast<DestructionMaterialType>(idx);
+    DestructionMaterial m = solver_
+        ? solver_->get_material(mt)
+        : (has_material_override_[static_cast<size_t>(idx)] ? material_overrides_[static_cast<size_t>(idx)] : DestructionMaterial::preset(mt));
+
+    Dictionary d;
+    d["density"] = m.density;
+    d["compressive_strength"] = m.compressive_strength;
+    d["tensile_strength"] = m.tensile_strength;
+    d["shear_strength"] = m.shear_strength;
+    d["bending_strength"] = m.bending_strength;
+    d["ductility"] = m.ductility;
+    d["restitution"] = m.restitution;
+    d["friction"] = m.friction;
+    d["debris_burst_count"] = static_cast<int>(m.debris_burst_count);
+    d["color"] = Color(m.color[0], m.color[1], m.color[2], m.color[3]);
+    return d;
+}
+
+void XPBDDestructibleStructure3D::reset_material_overrides() {
+    has_material_override_.fill(false);
+    if (solver_) solver_->reset_materials();
 }
 
 void XPBDDestructibleStructure3D::apply_quality_to_solver() {
@@ -495,9 +595,11 @@ void XPBDDestructibleStructure3D::apply_quality_to_solver() {
     }
     active_quality_tier_ = q.tier;
     enable_walkable_rubble_ = walkable_rubble_override_ && q.enable_walkable_rubble_colliders;
+    max_kinematic_physics_bodies_ = q.max_kinematic_physics_bodies;
     solver_->config().apply_quality(q);
     solver_->config().enable_stress_analysis = enable_stress_analysis_;
     solver_->config().load_scale = load_scale_;
+    apply_material_overrides_to_solver();
 }
 
 void XPBDDestructibleStructure3D::set_show_stress_overlay(bool s) {
@@ -529,6 +631,9 @@ void XPBDDestructibleStructure3D::rebuild_structure() {
         case PRESET_WOODEN_CRATE:
             solver_->build_wooden_crate({0, 0, 0}, {0.95f, 0.95f, 0.95f});
             break;
+        case PRESET_FANTASY_WATCHTOWER:
+            solver_->build_fantasy_watchtower({0, 0, 0});
+            break;
         case PRESET_CUSTOM:
             break;
     }
@@ -536,6 +641,7 @@ void XPBDDestructibleStructure3D::rebuild_structure() {
     was_intact_ = true;
     if (!solver_->chunks().empty()) {
         setup_voronoi_mesh_and_palette();
+        setup_static_physics_body();
     }
     update_intact_visibility();
 }
@@ -552,7 +658,7 @@ int XPBDDestructibleStructure3D::add_chunk(
         XPBDWorld3D* world = XPBDWorld3D::find_world(this);
         solver_ = std::make_unique<StructuralDestructionSolver>(world ? world->job_system() : nullptr);
     }
-    auto mat = static_cast<DestructionMaterialType>(std::clamp(material_type, 0, 4));
+    auto mat = static_cast<DestructionMaterialType>(std::clamp(material_type, 0, static_cast<int>(DestructionMaterialType::COUNT) - 1));
     auto role = static_cast<ChunkRole>(std::clamp(chunk_role, 0, 2));
     uint16_t flags = grounded ? CHUNK_GROUNDED : CHUNK_NONE;
     uint32_t id = solver_->add_chunk(
@@ -571,6 +677,7 @@ int XPBDDestructibleStructure3D::build_bonds_auto(float gap_tolerance, float str
     if (!solver_->chunks().empty()) {
         free_rendering_resources();
         setup_voronoi_mesh_and_palette();
+        setup_static_physics_body();
     }
     update_intact_visibility();
     return static_cast<int>(bonds);
@@ -590,7 +697,7 @@ int XPBDDestructibleStructure3D::import_chunks_from_node(
     apply_quality_to_solver();
 
     const Transform3D inv_self = get_global_transform().affine_inverse();
-    auto base_mat = static_cast<DestructionMaterialType>(std::clamp(default_material, 0, 4));
+    auto base_mat = static_cast<DestructionMaterialType>(std::clamp(default_material, 0, static_cast<int>(DestructionMaterialType::COUNT) - 1));
 
     std::vector<Node*> stack;
     stack.push_back(source_root);
@@ -630,6 +737,26 @@ int XPBDDestructibleStructure3D::import_chunks_from_node(
             role = ChunkRole::VISUAL_ONLY;
             pat = FracturePattern::RADIAL_SHARDS;
             sub_cells = 6u;
+        } else if (lname.contains("ice") || lname.contains("frost") || lname.contains("glacier")) {
+            mat = DestructionMaterialType::ICE;
+            role = ChunkRole::PHYSICAL_DEBRIS;
+            pat = FracturePattern::RADIAL_SHARDS;
+            sub_cells = 6u;
+        } else if (lname.contains("crystal") || lname.contains("mana") || lname.contains("gem")) {
+            mat = DestructionMaterialType::CRYSTAL;
+            role = ChunkRole::PHYSICAL_DEBRIS;
+            pat = FracturePattern::RADIAL_SHARDS;
+            sub_cells = 6u;
+        } else if (lname.contains("cobble") || lname.contains("ruin") || lname.contains("fieldstone")) {
+            mat = DestructionMaterialType::COBBLESTONE;
+            role = ChunkRole::PHYSICAL_DEBRIS;
+        } else if (lname.contains("stone") || lname.contains("granite") || lname.contains("castle") || lname.contains("ashlar")) {
+            mat = DestructionMaterialType::STONE;
+            role = ChunkRole::STRUCTURAL;
+        } else if (lname.contains("timber") || lname.contains("log") || lname.contains("rafter")) {
+            mat = DestructionMaterialType::TIMBER_LOG;
+            role = ChunkRole::STRUCTURAL;
+            pat = FracturePattern::WOOD_SPLINTER;
         } else if (lname.contains("visual") || lname.contains("trim") || lname.contains("hoop") || lname.contains("shingle")) {
             role = ChunkRole::VISUAL_ONLY;
             sub_cells = 1u;
@@ -640,7 +767,7 @@ int XPBDDestructibleStructure3D::import_chunks_from_node(
         } else if (lname.contains("brick") || lname.contains("wall")) {
             mat = DestructionMaterialType::BRICK;
             role = ChunkRole::PHYSICAL_DEBRIS;
-        } else if (lname.contains("steel") || lname.contains("metal") || lname.contains("beam")) {
+        } else if (lname.contains("steel") || lname.contains("metal") || lname.contains("beam") || lname.contains("iron")) {
             mat = DestructionMaterialType::STEEL;
             role = ChunkRole::STRUCTURAL;
         }
@@ -692,6 +819,33 @@ Dictionary XPBDDestructibleStructure3D::raycast_world(
     d["normal"] = wn;
     d["role"] = static_cast<int>(ch.role);
     d["material"] = static_cast<int>(ch.material);
+    return d;
+}
+
+Dictionary XPBDDestructibleStructure3D::query_impact_at_point(const Vector3& world_pos, float radius) const {
+    Dictionary d;
+    d["hit"] = false;
+    d["speed"] = 0.0f;
+    d["mass"] = 0.0f;
+    d["momentum"] = 0.0f;
+    d["damage_hint"] = 0.0f;
+    d["material"] = 0;
+    d["velocity"] = Vector3();
+    if (!solver_) return d;
+
+    Transform3D gx = get_global_transform();
+    Vector3 lp = gx.affine_inverse().xform(world_pos);
+    ImpactMomentumQuery q = solver_->query_impact_at_point({lp.x, lp.y, lp.z}, radius);
+    if (!q.hit) return d;
+
+    Vector3 wv = gx.basis.xform(Vector3(q.velocity.x, q.velocity.y, q.velocity.z));
+    d["hit"] = true;
+    d["speed"] = q.speed;
+    d["mass"] = q.mass;
+    d["momentum"] = q.momentum;
+    d["damage_hint"] = q.damage_hint;
+    d["material"] = static_cast<int>(q.material);
+    d["velocity"] = wv;
     return d;
 }
 
@@ -863,6 +1017,132 @@ void XPBDDestructibleStructure3D::upload_scorch_uniforms() {
     voronoi_shader_mat_->set_shader_parameter("scorch_spots", arr);
 }
 
+void XPBDDestructibleStructure3D::setup_static_physics_body() {
+    if (!enable_godot_physics_colliders_ || !solver_) return;
+    PhysicsServer3D* ps = PhysicsServer3D::get_singleton();
+    Ref<World3D> w3d = get_world_3d();
+    if (!ps || !w3d.is_valid()) return;
+
+    const auto& chunks = solver_->chunks();
+    static_chunk_shape_idx_.assign(chunks.size(), -1);
+    static_chunk_disabled_.assign(chunks.size(), 0);
+    active_static_shapes_ = 0;
+
+    static_body_rid_ = ps->body_create();
+    ps->body_set_mode(static_body_rid_, PhysicsServer3D::BODY_MODE_STATIC);
+    ps->body_set_space(static_body_rid_, w3d->get_space());
+    ps->body_set_collision_layer(static_body_rid_, collision_layer_);
+    ps->body_set_collision_mask(static_body_rid_, collision_mask_);
+    ps->body_attach_object_instance_id(static_body_rid_, get_instance_id());
+    ps->body_set_state(static_body_rid_, PhysicsServer3D::BODY_STATE_TRANSFORM, get_global_transform());
+
+    int32_t shape_counter = 0;
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        const auto& ch = chunks[i];
+        if (ch.role == ChunkRole::VISUAL_ONLY || (ch.flags & (CHUNK_DYNAMIC | CHUNK_DEMOTED | CHUNK_DESTROYED))) {
+            continue;
+        }
+        RID shape = ps->box_shape_create();
+        ps->shape_set_data(shape, Vector3(ch.half_extents.x, ch.half_extents.y, ch.half_extents.z));
+        Quaternion q(ch.rest_rot.x, ch.rest_rot.y, ch.rest_rot.z, ch.rest_rot.w);
+        Transform3D local_x(Basis(q.normalized()), Vector3(ch.rest_pos.x, ch.rest_pos.y, ch.rest_pos.z));
+        ps->body_add_shape(static_body_rid_, shape, local_x);
+        static_shape_rids_.push_back(shape);
+        static_chunk_shape_idx_[i] = shape_counter++;
+        ++active_static_shapes_;
+    }
+}
+
+void XPBDDestructibleStructure3D::sync_godot_physics_colliders() {
+    if (!enable_godot_physics_colliders_ || !solver_) return;
+    PhysicsServer3D* ps = PhysicsServer3D::get_singleton();
+    Ref<World3D> w3d = get_world_3d();
+    if (!ps || !w3d.is_valid()) return;
+
+    const Transform3D gx = get_global_transform();
+
+    // 1. Disable any static shape the instant its chunk detaches -> immediate walkable holes for CharacterBody3D & RayCast3D!
+    if (static_body_rid_.is_valid()) {
+        ps->body_set_state(static_body_rid_, PhysicsServer3D::BODY_STATE_TRANSFORM, gx);
+        const auto& chunks = solver_->chunks();
+        const size_t n = std::min(chunks.size(), static_chunk_shape_idx_.size());
+        for (size_t i = 0; i < n; ++i) {
+            int32_t sidx = static_chunk_shape_idx_[i];
+            if (sidx < 0 || static_chunk_disabled_[i]) continue;
+            if (chunks[i].flags & (CHUNK_DYNAMIC | CHUNK_DEMOTED | CHUNK_DESTROYED)) {
+                ps->body_set_shape_disabled(static_body_rid_, sidx, true);
+                static_chunk_disabled_[i] = 1;
+                if (active_static_shapes_ > 0) --active_static_shapes_;
+            }
+        }
+    }
+
+    // 2. Mirror heaviest active non-sleeping falling islands as BODY_MODE_KINEMATIC bodies in PhysicsServer3D
+    //    so falling roofs & stone blocks physically push/block/crush CharacterBody3D players, enemies & RigidBody3D props!
+    if (!enable_active_kinematic_bodies_ || max_kinematic_physics_bodies_ == 0u) return;
+
+    struct ActiveIslRef {
+        uint32_t idx;
+        float mass;
+    };
+    std::vector<ActiveIslRef> active_isls;
+    const auto& islands = solver_->islands();
+    for (uint32_t i = 0; i < islands.size(); ++i) {
+        const auto& isl = islands[i];
+        if (!isl.alive || isl.sleeping || isl.mass < 45.0f) continue;
+        active_isls.push_back({i, isl.mass});
+    }
+    if (active_isls.size() > max_kinematic_physics_bodies_) {
+        std::partial_sort(
+            active_isls.begin(),
+            active_isls.begin() + max_kinematic_physics_bodies_,
+            active_isls.end(),
+            [](const ActiveIslRef& a, const ActiveIslRef& b) { return a.mass > b.mass; }
+        );
+        active_isls.resize(max_kinematic_physics_bodies_);
+    }
+
+    // Grow kinematic body pool lazily only up to active count (zero waste on intact structures!)
+    while (kinematic_slots_.size() < active_isls.size()) {
+        KinematicIslandSlot slot;
+        slot.body_rid = ps->body_create();
+        ps->body_set_mode(slot.body_rid, PhysicsServer3D::BODY_MODE_KINEMATIC);
+        ps->body_set_space(slot.body_rid, w3d->get_space());
+        ps->body_set_collision_layer(slot.body_rid, collision_layer_);
+        ps->body_set_collision_mask(slot.body_rid, collision_mask_);
+        ps->body_attach_object_instance_id(slot.body_rid, get_instance_id());
+        slot.shape_rid = ps->box_shape_create();
+        ps->shape_set_data(slot.shape_rid, Vector3(0.25f, 0.25f, 0.25f));
+        ps->body_add_shape(slot.body_rid, slot.shape_rid, Transform3D());
+        slot.active = false;
+        kinematic_slots_.push_back(slot);
+    }
+
+    active_kinematic_bodies_ = static_cast<uint32_t>(active_isls.size());
+    for (size_t s = 0; s < kinematic_slots_.size(); ++s) {
+        auto& slot = kinematic_slots_[s];
+        if (s < active_isls.size()) {
+            const auto& isl = islands[active_isls[s].idx];
+            if (!slot.active) {
+                ps->body_set_shape_disabled(slot.body_rid, 0, false);
+                slot.active = true;
+            }
+            ps->shape_set_data(slot.shape_rid, Vector3(
+                std::max(0.05f, isl.local_half_extents.x * 0.90f),
+                std::max(0.05f, isl.local_half_extents.y * 0.90f),
+                std::max(0.05f, isl.local_half_extents.z * 0.90f)
+            ));
+            Quaternion q(isl.rot.x, isl.rot.y, isl.rot.z, isl.rot.w);
+            Transform3D local_x(Basis(q.normalized()), Vector3(isl.pos.x, isl.pos.y, isl.pos.z));
+            ps->body_set_state(slot.body_rid, PhysicsServer3D::BODY_STATE_TRANSFORM, gx * local_x);
+        } else if (slot.active) {
+            ps->body_set_shape_disabled(slot.body_rid, 0, true);
+            ps->body_set_state(slot.body_rid, PhysicsServer3D::BODY_STATE_TRANSFORM, Transform3D(Basis(), Vector3(0, -5000, 0)));
+            slot.active = false;
+        }
+    }
+}
+
 void XPBDDestructibleStructure3D::bake_newly_settled_rubble() {
     if (!enable_walkable_rubble_ || !solver_) return;
     constexpr size_t kMaxBakedRubbleShapes = 96;
@@ -880,6 +1160,9 @@ void XPBDDestructibleStructure3D::bake_newly_settled_rubble() {
         rubble_body_rid_ = ps->body_create();
         ps->body_set_mode(rubble_body_rid_, PhysicsServer3D::BODY_MODE_STATIC);
         ps->body_set_space(rubble_body_rid_, w3d->get_space());
+        ps->body_set_collision_layer(rubble_body_rid_, collision_layer_);
+        ps->body_set_collision_mask(rubble_body_rid_, collision_mask_);
+        ps->body_attach_object_instance_id(rubble_body_rid_, get_instance_id());
         ps->body_set_state(rubble_body_rid_, PhysicsServer3D::BODY_STATE_TRANSFORM, Transform3D());
     }
 
@@ -1041,6 +1324,7 @@ void XPBDDestructibleStructure3D::sync_visuals_and_debris() {
 
     update_palette_texture();
     update_rebar_multimesh();
+    sync_godot_physics_colliders();
     bake_newly_settled_rubble();
 }
 
@@ -1051,6 +1335,10 @@ void XPBDDestructibleStructure3D::_physics_process(double delta) {
     if (rs) {
         if (instance_rid_.is_valid()) rs->instance_set_transform(instance_rid_, get_global_transform());
         if (rebar_inst_rid_.is_valid()) rs->instance_set_transform(rebar_inst_rid_, get_global_transform());
+    }
+    PhysicsServer3D* ps = PhysicsServer3D::get_singleton();
+    if (ps && static_body_rid_.is_valid()) {
+        ps->body_set_state(static_body_rid_, PhysicsServer3D::BODY_STATE_TRANSFORM, get_global_transform());
     }
 
     XPBDWorld3D* world = XPBDWorld3D::find_world(this);
@@ -1116,6 +1404,8 @@ Dictionary XPBDDestructibleStructure3D::get_stats() const {
     d["active_hinges"] = st.active_hinge_joints;
     d["static_crush_hits"] = st.static_crush_hits;
     d["baked_rubble_shapes"] = static_cast<uint64_t>(rubble_shape_rids_.size());
+    d["static_physics_shapes_active"] = static_cast<uint64_t>(active_static_shapes_);
+    d["kinematic_physics_bodies_active"] = static_cast<uint64_t>(active_kinematic_bodies_);
     d["quality_tier"] = (active_quality_tier_ == DestructionQualityTier::LOW_END)
         ? String("LOW_END")
         : (active_quality_tier_ == DestructionQualityTier::HIGH_ULTRA ? String("HIGH_ULTRA") : String("BALANCED"));
@@ -1136,11 +1426,25 @@ void XPBDDestructibleStructure3D::free_rendering_resources() {
     }
     PhysicsServer3D* ps = PhysicsServer3D::get_singleton();
     if (ps) {
+        if (static_body_rid_.is_valid()) { ps->free_rid(static_body_rid_); static_body_rid_ = RID(); }
+        for (const RID& s : static_shape_rids_) {
+            if (s.is_valid()) ps->free_rid(s);
+        }
+        for (auto& k : kinematic_slots_) {
+            if (k.body_rid.is_valid()) ps->free_rid(k.body_rid);
+            if (k.shape_rid.is_valid()) ps->free_rid(k.shape_rid);
+        }
         if (rubble_body_rid_.is_valid()) { ps->free_rid(rubble_body_rid_); rubble_body_rid_ = RID(); }
         for (const RID& s : rubble_shape_rids_) {
             if (s.is_valid()) ps->free_rid(s);
         }
     }
+    static_shape_rids_.clear();
+    static_chunk_shape_idx_.clear();
+    static_chunk_disabled_.clear();
+    active_static_shapes_ = 0;
+    kinematic_slots_.clear();
+    active_kinematic_bodies_ = 0;
     rubble_shape_rids_.clear();
     unified_mesh_.unref();
     voronoi_shader_mat_.unref();
@@ -1155,6 +1459,18 @@ void XPBDDestructibleStructure3D::_bind_methods() {
     BIND_ENUM_CONSTANT(PRESET_TWO_STORY_BUILDING);
     BIND_ENUM_CONSTANT(PRESET_CUSTOM);
     BIND_ENUM_CONSTANT(PRESET_WOODEN_CRATE);
+    BIND_ENUM_CONSTANT(PRESET_FANTASY_WATCHTOWER);
+
+    BIND_ENUM_CONSTANT(MAT_WOOD);
+    BIND_ENUM_CONSTANT(MAT_BRICK);
+    BIND_ENUM_CONSTANT(MAT_CONCRETE);
+    BIND_ENUM_CONSTANT(MAT_STEEL);
+    BIND_ENUM_CONSTANT(MAT_GLASS);
+    BIND_ENUM_CONSTANT(MAT_STONE);
+    BIND_ENUM_CONSTANT(MAT_TIMBER_LOG);
+    BIND_ENUM_CONSTANT(MAT_ICE);
+    BIND_ENUM_CONSTANT(MAT_CRYSTAL);
+    BIND_ENUM_CONSTANT(MAT_COBBLESTONE);
 
     BIND_ENUM_CONSTANT(QUALITY_AUTO_FROM_WORLD);
     BIND_ENUM_CONSTANT(QUALITY_LOW_END);
@@ -1170,6 +1486,14 @@ void XPBDDestructibleStructure3D::_bind_methods() {
                          &XPBDDestructibleStructure3D::import_chunks_from_node, DEFVAL(2), DEFVAL(0.08f), DEFVAL(0.06f), DEFVAL(1.0f));
     ClassDB::bind_method(D_METHOD("raycast_world", "world_origin", "world_dir", "max_dist"),
                          &XPBDDestructibleStructure3D::raycast_world, DEFVAL(100.0f));
+    ClassDB::bind_method(D_METHOD("query_impact_at_point", "world_pos", "radius"),
+                         &XPBDDestructibleStructure3D::query_impact_at_point, DEFVAL(0.65f));
+    ClassDB::bind_method(D_METHOD("set_material_properties", "material_type", "props"),
+                         &XPBDDestructibleStructure3D::set_material_properties);
+    ClassDB::bind_method(D_METHOD("get_material_properties", "material_type"),
+                         &XPBDDestructibleStructure3D::get_material_properties);
+    ClassDB::bind_method(D_METHOD("reset_material_overrides"),
+                         &XPBDDestructibleStructure3D::reset_material_overrides);
     ClassDB::bind_method(D_METHOD("apply_blast", "world_center", "radius", "impulse_strength", "damage"),
                          &XPBDDestructibleStructure3D::apply_blast, DEFVAL(1.6f));
     ClassDB::bind_method(D_METHOD("apply_impact", "world_point", "world_impulse", "radius", "damage"),
@@ -1179,7 +1503,7 @@ void XPBDDestructibleStructure3D::_bind_methods() {
 
     ClassDB::bind_method(D_METHOD("set_preset", "preset"), &XPBDDestructibleStructure3D::set_preset);
     ClassDB::bind_method(D_METHOD("get_preset"), &XPBDDestructibleStructure3D::get_preset);
-    ADD_PROPERTY(PropertyInfo(Variant::INT, "preset", PROPERTY_HINT_ENUM, "Wooden_Barrel,Brick_Wall,Two_Story_Building,Custom,Wooden_Crate"),
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "preset", PROPERTY_HINT_ENUM, "Wooden_Barrel,Brick_Wall,Two_Story_Building,Custom,Wooden_Crate,Fantasy_Watchtower"),
                  "set_preset", "get_preset");
 
     ClassDB::bind_method(D_METHOD("set_quality_override", "quality"), &XPBDDestructibleStructure3D::set_quality_override);
@@ -1191,6 +1515,26 @@ void XPBDDestructibleStructure3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_enable_walkable_rubble"), &XPBDDestructibleStructure3D::get_enable_walkable_rubble);
     ADD_PROPERTY(PropertyInfo(Variant::BOOL, "enable_walkable_rubble"),
                  "set_enable_walkable_rubble", "get_enable_walkable_rubble");
+
+    ClassDB::bind_method(D_METHOD("set_enable_godot_physics_colliders", "enabled"), &XPBDDestructibleStructure3D::set_enable_godot_physics_colliders);
+    ClassDB::bind_method(D_METHOD("get_enable_godot_physics_colliders"), &XPBDDestructibleStructure3D::get_enable_godot_physics_colliders);
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "enable_godot_physics_colliders"),
+                 "set_enable_godot_physics_colliders", "get_enable_godot_physics_colliders");
+
+    ClassDB::bind_method(D_METHOD("set_enable_active_kinematic_bodies", "enabled"), &XPBDDestructibleStructure3D::set_enable_active_kinematic_bodies);
+    ClassDB::bind_method(D_METHOD("get_enable_active_kinematic_bodies"), &XPBDDestructibleStructure3D::get_enable_active_kinematic_bodies);
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "enable_active_kinematic_bodies"),
+                 "set_enable_active_kinematic_bodies", "get_enable_active_kinematic_bodies");
+
+    ClassDB::bind_method(D_METHOD("set_collision_layer", "layer"), &XPBDDestructibleStructure3D::set_collision_layer);
+    ClassDB::bind_method(D_METHOD("get_collision_layer"), &XPBDDestructibleStructure3D::get_collision_layer);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "collision_layer", PROPERTY_HINT_LAYERS_3D_PHYSICS),
+                 "set_collision_layer", "get_collision_layer");
+
+    ClassDB::bind_method(D_METHOD("set_collision_mask", "mask"), &XPBDDestructibleStructure3D::set_collision_mask);
+    ClassDB::bind_method(D_METHOD("get_collision_mask"), &XPBDDestructibleStructure3D::get_collision_mask);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "collision_mask", PROPERTY_HINT_LAYERS_3D_PHYSICS),
+                 "set_collision_mask", "get_collision_mask");
 
     ClassDB::bind_method(D_METHOD("set_building_floors", "floors"), &XPBDDestructibleStructure3D::set_building_floors);
     ClassDB::bind_method(D_METHOD("get_building_floors"), &XPBDDestructibleStructure3D::get_building_floors);

@@ -2,9 +2,13 @@ shader_type spatial;
 render_mode cull_back, depth_draw_opaque;
 
 // SOTA Single-Draw-Call GPU Transform-Palette Voronoi Destruction Shader
+// - Zero CPU vertex skinning (4xN RGBAF palette texture fetch per vertex)
+// - Dual Exterior (procedural wood/brick+mortar bump/concrete/steel) vs Craggy Interior PBR
+// - Radial blast scorch/soot charring around up to 4 recent blast sites
+// - Live 6-DOF structural stress fissures + optional Green->Amber->Red load-path overlay
 uniform sampler2D chunk_palette : filter_nearest, repeat_disable;
 uniform float stress_overlay = 0.0;
-uniform vec4 scorch_spots[4];
+uniform vec4 scorch_spots[4]; // xyz = structure-local blast center, w = scorch radius (<=0 unused)
 
 varying vec2 v_uv;
 varying vec3 v_color;
@@ -91,6 +95,7 @@ void fragment() {
     float n_micro = noise2(v_uv * 54.0);
 
     if (mat == 0) {
+        // WOOD: weathered oak grain outside; fresh raw splintered timber on fractured interior
         float grain = sin(v_uv.x * 26.0 + fbm(v_uv * vec2(2.5, 11.0)) * 5.0) * 0.5 + 0.5;
         float plank_line = smoothstep(0.03, 0.06, abs(fract(v_uv.x * 2.8) - 0.5));
         if (!interior) {
@@ -104,6 +109,7 @@ void fragment() {
             ao = 0.84 + 0.16 * n_fine;
         }
     } else if (mat == 1) {
+        // BRICK: running-bond weathered clay bricks + recessed grey mortar + mortar normal relief
         if (!interior) {
             vec2 buv = v_uv * vec2(3.6, 7.2);
             float row = floor(buv.y);
@@ -121,6 +127,7 @@ void fragment() {
             rough = mix(0.94, 0.78, is_brick);
             ao = mix(0.72, 1.0, is_brick);
 
+            // Subtle brick bevel normal perturbation along mortar joints
             float bx = (f.x < 0.10 ? -1.0 : (f.x > 0.90 ? 1.0 : 0.0)) * (1.0 - is_brick);
             float by = (f.y < 0.14 ? -1.0 : (f.y > 0.86 ? 1.0 : 0.0)) * (1.0 - is_brick);
             NORMAL = normalize(NORMAL + vec3(bx, by, 0.0) * 0.22);
@@ -131,6 +138,7 @@ void fragment() {
             ao = 0.74 + 0.26 * n_fine;
         }
     } else if (mat == 2) {
+        // CONCRETE: cast architectural concrete outside vs gritty dark-speckled exposed aggregate inside
         if (!interior) {
             vec2 panel_f = fract(v_uv * 0.85);
             float seam = smoothstep(0.012, 0.028, panel_f.x) * smoothstep(0.012, 0.028, panel_f.y);
@@ -144,13 +152,78 @@ void fragment() {
             rough = 0.97;
             ao = 0.72 + 0.28 * n_coarse;
         }
-    } else {
+    } else if (mat == 3) {
+        // STEEL: dark forged gunmetal hoops & brackets
         albedo = v_color * (0.82 + 0.32 * n_fine);
         metal = 0.86;
         rough = mix(0.28, 0.46, n_coarse);
         spec = 0.78;
+    } else if (mat == 5) {
+        // STONE: chiselled ashlar castle granite blocks outside + speckled mineral granite interior
+        if (!interior) {
+            vec2 suv = v_uv * vec2(1.4, 2.2);
+            float row = floor(suv.y);
+            suv.x += mod(row, 2.0) * 0.5;
+            vec2 cell = floor(suv);
+            vec2 f = fract(suv);
+            float seam_x = smoothstep(0.025, 0.06, f.x) * smoothstep(0.025, 0.06, 1.0 - f.x);
+            float seam_y = smoothstep(0.03, 0.075, f.y) * smoothstep(0.03, 0.075, 1.0 - f.y);
+            float is_block = seam_x * seam_y;
+            float block_v = hash21(cell);
+            vec3 ashlar = v_color * (0.78 + 0.34 * block_v) * (0.84 + 0.28 * n_coarse);
+            // Subtle mossy/weathered tint near stone seams
+            vec3 mortar = vec3(0.32, 0.33, 0.30) * (0.85 + 0.25 * n_fine);
+            albedo = mix(mortar, ashlar, is_block);
+            rough = mix(0.95, 0.82, is_block);
+            ao = mix(0.68, 1.0, is_block);
+            float bx = (f.x < 0.07 ? -1.0 : (f.x > 0.93 ? 1.0 : 0.0)) * (1.0 - is_block);
+            float by = (f.y < 0.09 ? -1.0 : (f.y > 0.91 ? 1.0 : 0.0)) * (1.0 - is_block);
+            NORMAL = normalize(NORMAL + vec3(bx, by, 0.0) * 0.26);
+        } else {
+            float quartz = smoothstep(0.66, 0.86, n_micro);
+            vec3 granite = vec3(0.33, 0.33, 0.34) * (0.70 + 0.52 * n_coarse);
+            albedo = mix(granite, vec3(0.74, 0.75, 0.77), quartz * 0.52);
+            rough = 0.94;
+            ao = 0.72 + 0.28 * n_fine;
+        }
+    } else if (mat == 6) {
+        // TIMBER_LOG: heavy dark medieval oak beams outside + bright fibrous pale splinter core inside
+        float grain = sin(v_uv.x * 22.0 + fbm(v_uv * vec2(2.2, 9.0)) * 5.8) * 0.5 + 0.5;
+        if (!interior) {
+            float ridge = smoothstep(0.18, 0.82, fbm(v_uv * vec2(3.5, 14.0)));
+            albedo = mix(v_color * 0.65, v_color * 1.18, grain * 0.6 + ridge * 0.4);
+            rough = mix(0.72, 0.92, ridge);
+            ao = 0.78 + 0.22 * grain;
+        } else {
+            vec3 fresh_oak = vec3(0.80, 0.62, 0.38);
+            albedo = mix(fresh_oak * 0.72, fresh_oak * 1.14, grain * 0.7 + n_fine * 0.3);
+            rough = 0.93;
+            ao = 0.82 + 0.18 * n_fine;
+        }
+    } else {
+        // COBBLESTONE (mat == 9): rustic fieldstone boulders in sandy warm lime mortar!
+        if (!interior) {
+            vec2 cuv = v_uv * vec2(2.6, 3.2);
+            vec2 cell = floor(cuv);
+            vec2 f = fract(cuv) - 0.5;
+            vec2 jitter = vec2(hash21(cell) - 0.5, hash21(cell + vec2(9.1, 3.7)) - 0.5) * 0.28;
+            float dist_c = length((f - jitter) * vec2(1.0, 1.18));
+            float is_cobble = 1.0 - smoothstep(0.34, 0.44, dist_c + (n_coarse - 0.5) * 0.14);
+            float stone_var = hash21(cell + vec2(4.2, 1.7));
+            vec3 fieldstone = mix(v_color * 0.74, v_color * 1.24, stone_var) * (0.85 + 0.26 * n_fine);
+            vec3 lime_mortar = vec3(0.76, 0.71, 0.60) * (0.88 + 0.22 * n_coarse);
+            albedo = mix(lime_mortar, fieldstone, is_cobble);
+            rough = mix(0.96, 0.84, is_cobble);
+            ao = mix(0.70, 1.0, is_cobble);
+        } else {
+            vec3 rubble_core = mix(vec3(0.46, 0.43, 0.38), vec3(0.72, 0.68, 0.58), smoothstep(0.40, 0.72, n_coarse));
+            albedo = rubble_core * (0.72 + 0.48 * n_fine);
+            rough = 0.96;
+            ao = 0.72 + 0.28 * n_fine;
+        }
     }
 
+    // Radial blast scorch / soot darkening around recent explosion sites!
     float scorch = 0.0;
     for (int s = 0; s < 4; ++s) {
         float sr = scorch_spots[s].w;
@@ -165,6 +238,7 @@ void fragment() {
         rough = mix(rough, 0.98, scorch * 0.7);
     }
 
+    // Procedural crack fissures on heavily stressed or damaged chunks
     if (v_stress > 0.72 || v_damage > 0.15) {
         float crack_val = abs(fbm(v_uv * 9.5) - 0.5);
         float crack = 1.0 - smoothstep(0.015, 0.048, crack_val);
@@ -172,6 +246,7 @@ void fragment() {
         albedo = mix(albedo, albedo * 0.18, crack * strength * 0.88);
     }
 
+    // Optional live 6-DOF Structural Load Heat-Map Overlay
     if (stress_overlay > 0.5 && v_stress > 0.04) {
         float t = clamp((v_stress - 0.05) / 1.05, 0.0, 1.0);
         vec3 heat = (t < 0.5)
@@ -183,6 +258,7 @@ void fragment() {
         }
     }
 
+    // Craggy rocky normal perturbation on interior fracture planes
     if (interior) {
         float gx = noise2(v_uv * 34.0 + vec2(0.07, 0.0)) - noise2(v_uv * 34.0 - vec2(0.07, 0.0));
         float gy = noise2(v_uv * 34.0 + vec2(0.0, 0.07)) - noise2(v_uv * 34.0 - vec2(0.0, 0.07));

@@ -148,7 +148,21 @@ public:
         PRESET_BRICK_WALL = 1,
         PRESET_TWO_STORY_BUILDING = 2,
         PRESET_CUSTOM = 3,
-        PRESET_WOODEN_CRATE = 4
+        PRESET_WOODEN_CRATE = 4,
+        PRESET_FANTASY_WATCHTOWER = 5
+    };
+
+    enum MaterialType {
+        MAT_WOOD = 0,
+        MAT_BRICK = 1,
+        MAT_CONCRETE = 2,
+        MAT_STEEL = 3,
+        MAT_GLASS = 4,
+        MAT_STONE = 5,
+        MAT_TIMBER_LOG = 6,
+        MAT_ICE = 7,
+        MAT_CRYSTAL = 8,
+        MAT_COBBLESTONE = 9
     };
 
     enum QualityOverride {
@@ -192,6 +206,18 @@ public:
         float max_dist = 100.0f
     ) const;
 
+    // Gameplay crush/impact query for CharacterBody3D players & enemies!
+    // Returns {hit, speed, mass, momentum, damage_hint, material, velocity}
+    godot::Dictionary query_impact_at_point(
+        const godot::Vector3& world_pos,
+        float radius = 0.65f
+    ) const;
+
+    // Semi-realistic fantasy/custom material tuning API (persists across rebuild_structure!)
+    void set_material_properties(int material_type, const godot::Dictionary& props);
+    godot::Dictionary get_material_properties(int material_type) const;
+    void reset_material_overrides();
+
     // Demolition & gameplay interaction API
     int apply_blast(const godot::Vector3& world_center, float radius, float impulse_strength, float damage = 1.6f);
     int apply_impact(const godot::Vector3& world_point, const godot::Vector3& world_impulse, float radius = 0.75f, float damage = 1.25f);
@@ -207,6 +233,18 @@ public:
 
     void set_enable_walkable_rubble(bool e) { walkable_rubble_override_ = e; }
     bool get_enable_walkable_rubble() const { return walkable_rubble_override_; }
+
+    void set_enable_godot_physics_colliders(bool e);
+    bool get_enable_godot_physics_colliders() const { return enable_godot_physics_colliders_; }
+
+    void set_enable_active_kinematic_bodies(bool e) { enable_active_kinematic_bodies_ = e; }
+    bool get_enable_active_kinematic_bodies() const { return enable_active_kinematic_bodies_; }
+
+    void set_collision_layer(uint32_t layer);
+    uint32_t get_collision_layer() const { return collision_layer_; }
+
+    void set_collision_mask(uint32_t mask);
+    uint32_t get_collision_mask() const { return collision_mask_; }
 
     void set_building_floors(int f) { building_floors_ = std::clamp(f, 1, 3); }
     int get_building_floors() const { return building_floors_; }
@@ -267,7 +305,10 @@ protected:
 
 private:
     void apply_quality_to_solver();
+    void apply_material_overrides_to_solver();
     void setup_voronoi_mesh_and_palette();
+    void setup_static_physics_body();
+    void sync_godot_physics_colliders();
     void update_palette_texture();
     void update_rebar_multimesh();
     void record_scorch_spot(const godot::Vector3& local_center, float radius);
@@ -283,6 +324,11 @@ private:
     DestructionQualityTier active_quality_tier_ = DestructionQualityTier::BALANCED;
     bool walkable_rubble_override_ = true;
     bool enable_walkable_rubble_ = true;
+    bool enable_godot_physics_colliders_ = true;
+    bool enable_active_kinematic_bodies_ = true;
+    uint32_t max_kinematic_physics_bodies_ = 16;
+    uint32_t collision_layer_ = 1;
+    uint32_t collision_mask_ = 1;
     int building_floors_ = 2;
     godot::Vector3 building_size_{5.2f, 2.4f, 4.4f}; // width, floor_height, depth
     godot::Vector2i wall_grid_{8, 6};
@@ -315,10 +361,30 @@ private:
     godot::Vector4 scorch_spots_[4];
     uint32_t scorch_cursor_ = 0;
 
+    // Native Godot PhysicsServer3D Breachable Static Structure Body (instant walkable holes + RayCast3D!)
+    godot::RID static_body_rid_;
+    std::vector<godot::RID> static_shape_rids_;
+    std::vector<int32_t> static_chunk_shape_idx_;  // chunk_id -> shape_idx in static_body_rid_ (-1 if none)
+    std::vector<uint8_t> static_chunk_disabled_;
+    uint32_t active_static_shapes_ = 0;
+
+    // Native Godot PhysicsServer3D Active Falling Island Kinematic Bodies (pushes/crushes players & RigidBodies mid-fall!)
+    struct KinematicIslandSlot {
+        godot::RID body_rid;
+        godot::RID shape_rid;
+        bool active = false;
+    };
+    std::vector<KinematicIslandSlot> kinematic_slots_;
+    uint32_t active_kinematic_bodies_ = 0;
+
     // Walkable settled rubble PhysicsServer3D static cover body + baked box shapes
     godot::RID rubble_body_rid_;
     std::vector<godot::RID> rubble_shape_rids_;
     std::vector<StructuralDestructionSolver::SettledRubbleBox> scratch_settled_rubble_;
+
+    // Per-node custom material overrides (persists across rebuild_structure)
+    std::array<bool, static_cast<size_t>(DestructionMaterialType::COUNT)> has_material_override_{};
+    std::array<DestructionMaterial, static_cast<size_t>(DestructionMaterialType::COUNT)> material_overrides_{};
 
     // Exposed bent steel rebar rods MultiMesh (spawned on fractured concrete)
     godot::Ref<godot::Mesh> rebar_rod_mesh_;
@@ -338,4 +404,5 @@ private:
 
 VARIANT_ENUM_CAST(xpbd::XPBDDebrisPool3D::BackendMode);
 VARIANT_ENUM_CAST(xpbd::XPBDDestructibleStructure3D::StructurePreset);
+VARIANT_ENUM_CAST(xpbd::XPBDDestructibleStructure3D::MaterialType);
 VARIANT_ENUM_CAST(xpbd::XPBDDestructibleStructure3D::QualityOverride);

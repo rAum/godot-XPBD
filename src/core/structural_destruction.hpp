@@ -4,6 +4,7 @@
 #include "voronoi_fracture.hpp"
 #include "xpbd_types.hpp"
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -34,12 +35,31 @@ enum class ChunkRole : uint8_t {
 };
 
 enum class DestructionMaterialType : uint8_t {
-    WOOD     = 0,
-    BRICK    = 1,
-    CONCRETE = 2,
-    STEEL    = 3,
-    GLASS    = 4
+    WOOD        = 0, // Oak planks/staves: light, splintery, modest ductility
+    BRICK       = 1, // Clay brick & mortar: crisp masonry fracture, weak mortar tension
+    CONCRETE    = 2, // Reinforced concrete: heavy compression + exposed bent rebar stubs
+    STEEL       = 3, // Forged iron/steel: huge strength, high plastic ductility, spark bursts
+    GLASS       = 4, // Architectural glass: translucent Fresnel, radial spiderweb shards
+    STONE       = 5, // Ashlar castle stone / granite: ultra-high compression, massive crushing weight
+    TIMBER_LOG  = 6, // Heavy medieval timber beams: dense oak, ductile sagging/hinging before snap
+    ICE         = 7, // Enchanted/glacial ice: translucent frosty Fresnel, ultra-low friction (slides!)
+    CRYSTAL     = 8, // Arcane mana crystal: glowing translucent Fresnel, bouncy explosive shatter
+    COBBLESTONE = 9, // Rustic fieldstone & weak lime mortar: dramatic cascading ruin avalanches
+    COUNT       = 10
 };
+
+inline bool is_translucent_material(DestructionMaterialType t) {
+    return t == DestructionMaterialType::GLASS ||
+           t == DestructionMaterialType::ICE ||
+           t == DestructionMaterialType::CRYSTAL;
+}
+
+inline bool is_brittle_masonry_material(DestructionMaterialType t) {
+    return t == DestructionMaterialType::BRICK ||
+           t == DestructionMaterialType::COBBLESTONE ||
+           t == DestructionMaterialType::ICE ||
+           t == DestructionMaterialType::CRYSTAL;
+}
 
 struct DestructionMaterial {
     DestructionMaterialType type = DestructionMaterialType::CONCRETE;
@@ -48,7 +68,7 @@ struct DestructionMaterial {
     float tensile_strength = 65000.0f;      // N/m^2
     float shear_strength = 140000.0f;       // N/m^2
     float bending_strength = 160000.0f;     // N*m / m^2
-    float ductility = 0.0f;                 // 0 = brittle (brick/glass), >0 = plastic sag before snap (steel/rebar)
+    float ductility = 0.0f;                 // 0 = brittle (brick/glass/ice/crystal), >0 = plastic sag before snap
     float restitution = 0.12f;
     float friction = 0.65f;
     float color[4] = {0.62f, 0.60f, 0.56f, 1.0f};
@@ -117,6 +137,72 @@ struct DestructionMaterial {
                 m.friction = 0.40f;
                 m.color[0] = 0.56f; m.color[1] = 0.80f; m.color[2] = 0.92f; m.color[3] = 0.68f;
                 m.debris_burst_count = 10;
+                break;
+            case DestructionMaterialType::STONE:
+                // Heavy chiselled castle granite/ashlar: massive compression load-bearing, crushes timber/cobble below!
+                m.density = 2650.0f;
+                m.compressive_strength = 3400000.0f;
+                m.tensile_strength = 210000.0f;
+                m.shear_strength = 540000.0f;
+                m.bending_strength = 520000.0f;
+                m.ductility = 0.0f;
+                m.restitution = 0.08f;
+                m.friction = 0.82f;
+                m.color[0] = 0.49f; m.color[1] = 0.48f; m.color[2] = 0.45f; m.color[3] = 1.0f;
+                m.debris_burst_count = 7;
+                break;
+            case DestructionMaterialType::TIMBER_LOG:
+                // Heavy medieval oak beams: tough, ductile creaking & sagging before splintering!
+                m.density = 780.0f;
+                m.compressive_strength = 580000.0f;
+                m.tensile_strength = 480000.0f;
+                m.shear_strength = 300000.0f;
+                m.bending_strength = 460000.0f;
+                m.ductility = 0.28f;
+                m.restitution = 0.18f;
+                m.friction = 0.64f;
+                m.color[0] = 0.36f; m.color[1] = 0.23f; m.color[2] = 0.13f; m.color[3] = 1.0f;
+                m.debris_burst_count = 8;
+                break;
+            case DestructionMaterialType::ICE:
+                // Glacial/enchanted ice: translucent cyan Fresnel, ultra-slippery sliding rubble, brittle shatter!
+                m.density = 920.0f;
+                m.compressive_strength = 360000.0f;
+                m.tensile_strength = 95000.0f;
+                m.shear_strength = 120000.0f;
+                m.bending_strength = 110000.0f;
+                m.ductility = 0.0f;
+                m.restitution = 0.22f;
+                m.friction = 0.06f; // Broken ice chunks genuinely slide across the ground!
+                m.color[0] = 0.68f; m.color[1] = 0.90f; m.color[2] = 1.00f; m.color[3] = 0.78f;
+                m.debris_burst_count = 11;
+                break;
+            case DestructionMaterialType::CRYSTAL:
+                // Arcane mana crystal: glowing translucent amethyst, hard until cracked then explosive bouncy shatter!
+                m.density = 2600.0f;
+                m.compressive_strength = 950000.0f;
+                m.tensile_strength = 140000.0f;
+                m.shear_strength = 200000.0f;
+                m.bending_strength = 180000.0f;
+                m.ductility = 0.0f;
+                m.restitution = 0.42f; // Bouncy crystalline shards!
+                m.friction = 0.28f;
+                m.color[0] = 0.72f; m.color[1] = 0.34f; m.color[2] = 0.98f; m.color[3] = 0.85f;
+                m.debris_burst_count = 12;
+                break;
+            case DestructionMaterialType::COBBLESTONE:
+            case DestructionMaterialType::COUNT:
+                // Rustic fieldstone + crumbly weak lime mortar: fun cascading fantasy ruin avalanches!
+                m.density = 2250.0f;
+                m.compressive_strength = 1850000.0f;
+                m.tensile_strength = 115000.0f;
+                m.shear_strength = 290000.0f;
+                m.bending_strength = 280000.0f;
+                m.ductility = 0.0f;
+                m.restitution = 0.10f;
+                m.friction = 0.80f;
+                m.color[0] = 0.55f; m.color[1] = 0.51f; m.color[2] = 0.44f; m.color[3] = 1.0f;
+                m.debris_burst_count = 8;
                 break;
         }
         return m;
@@ -277,6 +363,17 @@ struct RaycastChunkHit {
     Vec3 normal{0, 1, 0};
 };
 
+// Gameplay crush/impact query result for CharacterBody3D players & enemies!
+struct ImpactMomentumQuery {
+    bool hit = false;
+    float speed = 0.0f;
+    float mass = 0.0f;
+    float momentum = 0.0f;     // kg * m/s
+    float damage_hint = 0.0f;  // Normalized gameplay damage hint (0..100+)
+    DestructionMaterialType material = DestructionMaterialType::STONE;
+    Vec3 velocity{0, 0, 0};
+};
+
 struct StructuralDestructionConfig {
     Vec3 gravity{0.0f, -9.81f, 0.0f};
     uint32_t substeps = 4;
@@ -336,7 +433,29 @@ struct StructuralDestructionStats {
 
 class StructuralDestructionSolver {
 public:
-    explicit StructuralDestructionSolver(JobSystem* jobs = nullptr) : jobs_(jobs) {}
+    explicit StructuralDestructionSolver(JobSystem* jobs = nullptr) : jobs_(jobs) {
+        reset_materials();
+    }
+
+    void reset_materials() {
+        for (size_t i = 0; i < materials_.size(); ++i) {
+            materials_[i] = DestructionMaterial::preset(static_cast<DestructionMaterialType>(i));
+        }
+    }
+
+    void set_material(DestructionMaterialType type, const DestructionMaterial& mat) {
+        size_t idx = static_cast<size_t>(type);
+        if (idx < materials_.size()) {
+            materials_[idx] = mat;
+            materials_[idx].type = type;
+        }
+    }
+
+    const DestructionMaterial& get_material(DestructionMaterialType type) const {
+        size_t idx = static_cast<size_t>(type);
+        if (idx >= materials_.size()) idx = static_cast<size_t>(DestructionMaterialType::CONCRETE);
+        return materials_[idx];
+    }
 
     void clear();
 
@@ -398,9 +517,14 @@ public:
         float depth = 4.4f,
         float floor_height = 2.4f
     );
+    // Medieval Fantasy Stone + Cobblestone + Heavy Timber + Ice/Arcane Crystal Watchtower!
+    void build_fantasy_watchtower(const Vec3& origin = {0, 0, 0});
 
     // Exact 3D ray-vs-convex-polyhedron intersection across all visible Voronoi chunks
     RaycastChunkHit raycast(const Vec3& local_origin, const Vec3& local_dir, float max_dist = 100.0f) const;
+
+    // Query active falling debris momentum/crush hazard around a player or enemy capsule position
+    ImpactMomentumQuery query_impact_at_point(const Vec3& local_pos, float radius = 0.65f) const;
 
     // Damage & Demolition API
     uint32_t apply_blast(const Vec3& local_center, float radius, float impulse_strength, float damage = 1.6f);
@@ -486,6 +610,7 @@ private:
     JobSystem* jobs_ = nullptr;
     StructuralDestructionConfig config_;
     StructuralDestructionStats stats_;
+    std::array<DestructionMaterial, static_cast<size_t>(DestructionMaterialType::COUNT)> materials_{};
 
     std::vector<DestructibleChunk> chunks_;
     std::vector<StructuralBond> bonds_;

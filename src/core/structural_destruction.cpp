@@ -172,7 +172,7 @@ uint32_t StructuralDestructionSolver::add_poly_chunk(
     c.parent_chunk = parent_chunk;
     c.cluster_id = cluster_id;
 
-    const auto mat = DestructionMaterial::preset(material);
+    const auto& mat = get_material(material);
     float vol = std::max(1e-4f, finalized_poly.volume);
     c.mass = std::max(0.4f, vol * mat.density);
     for (int i = 0; i < 4; ++i) c.color[i] = mat.color[i];
@@ -272,8 +272,8 @@ uint32_t StructuralDestructionSolver::add_bond(
         return UINT32_MAX;
     }
 
-    const auto ma = DestructionMaterial::preset(ca.material);
-    const auto mb = DestructionMaterial::preset(cb.material);
+    const auto& ma = get_material(ca.material);
+    const auto& mb = get_material(cb.material);
     float area = std::max(0.02f, contact_area);
     float scale = std::max(0.05f, strength_scale);
 
@@ -741,6 +741,140 @@ void StructuralDestructionSolver::build_multi_story_building(
     analyze_structure();
 }
 
+void StructuralDestructionSolver::build_fantasy_watchtower(const Vec3& origin) {
+    clear();
+
+    auto scale_cells = [&](uint32_t base, uint32_t min_c = 2u) -> uint32_t {
+        return std::max(min_c, static_cast<uint32_t>(std::round(static_cast<float>(base) * config_.voronoi_detail_scale)));
+    };
+
+    const float half_w = 1.25f;
+    const float half_d = 1.15f;
+    const float base_h = 2.05f;
+    const float col_w = 0.50f;
+    const float wall_t = 0.34f;
+    const float deck_t = 0.26f;
+    const float ground_eps = origin.y + 0.14f;
+    uint32_t seed = 0xFA7A5100u;
+    uint32_t cluster = 600u;
+
+    // 1. Four massive Ashlar STONE corner buttresses (grounded load-bearing pillars!)
+    const float cx[4] = {-half_w + col_w * 0.5f, half_w - col_w * 0.5f, -half_w + col_w * 0.5f, half_w - col_w * 0.5f};
+    const float cz[4] = {-half_d + col_w * 0.5f, -half_d + col_w * 0.5f, half_d - col_w * 0.5f, half_d - col_w * 0.5f};
+    const uint32_t col_cells = scale_cells(4u, 2u);
+    for (int i = 0; i < 4; ++i) {
+        ConvexPolyhedron col_box = make_convex_box({col_w * 0.5f, base_h * 0.5f, col_w * 0.5f});
+        add_voronoi_element(
+            col_box, origin + Vec3{cx[i], base_h * 0.5f, cz[i]}, col_cells,
+            FracturePattern::ISOTROPIC, DestructionMaterialType::STONE, ChunkRole::STRUCTURAL,
+            ground_eps, 1.55f, seed++, cluster++
+        );
+    }
+
+    // 2. Rustic COBBLESTONE side & back curtain walls (crumbly lime-mortar masonry -> fun avalanches!)
+    const float side_span = (half_d - col_w) * 2.0f + 0.04f;
+    const uint32_t cobble_cells = scale_cells(7u, 3u);
+    for (int side = -1; side <= 1; side += 2) {
+        ConvexPolyhedron sw = make_convex_box({wall_t * 0.5f, base_h * 0.5f, side_span * 0.5f});
+        add_voronoi_element(
+            sw, origin + Vec3{side * (half_w - wall_t * 0.5f), base_h * 0.5f, 0.0f}, cobble_cells,
+            FracturePattern::ISOTROPIC, DestructionMaterialType::COBBLESTONE, ChunkRole::PHYSICAL_DEBRIS,
+            ground_eps, 1.05f, seed++, cluster++
+        );
+    }
+    const float back_span = (half_w - col_w) * 2.0f + 0.04f;
+    ConvexPolyhedron bw = make_convex_box({back_span * 0.5f, base_h * 0.5f, wall_t * 0.5f});
+    add_voronoi_element(
+        bw, origin + Vec3{0.0f, base_h * 0.5f, -half_d + wall_t * 0.5f}, cobble_cells,
+        FracturePattern::ISOTROPIC, DestructionMaterialType::COBBLESTONE, ChunkRole::PHYSICAL_DEBRIS,
+        ground_eps, 1.05f, seed++, cluster++
+    );
+
+    // 3. Heavy Ashlar STONE front archway lintel (leaves open walkable doorway underneath!)
+    ConvexPolyhedron lintel = make_convex_box({back_span * 0.5f + 0.08f, 0.26f, col_w * 0.45f});
+    add_voronoi_element(
+        lintel, origin + Vec3{0.0f, base_h - 0.26f, half_d - col_w * 0.5f}, scale_cells(4u, 2u),
+        FracturePattern::ISOTROPIC, DestructionMaterialType::STONE, ChunkRole::STRUCTURAL,
+        -10.0f, 1.50f, seed++, cluster++
+    );
+
+    // 4. Heavy Medieval TIMBER_LOG deck & battlements (ductile sagging & wood-splinter fracture!)
+    const float deck_y = base_h + deck_t * 0.5f;
+    ConvexPolyhedron deck = make_convex_box({half_w + 0.14f, deck_t * 0.5f, half_d + 0.14f});
+    add_voronoi_element(
+        deck, origin + Vec3{0.0f, deck_y, 0.0f}, scale_cells(8u, 4u),
+        FracturePattern::WOOD_SPLINTER, DestructionMaterialType::TIMBER_LOG, ChunkRole::STRUCTURAL,
+        -10.0f, 1.65f, seed++, cluster++
+    );
+
+    const float para_y = base_h + deck_t + 0.34f;
+    for (int side = -1; side <= 1; side += 2) {
+        ConvexPolyhedron rail = make_convex_box({0.14f, 0.34f, half_d + 0.06f});
+        add_voronoi_element(
+            rail, origin + Vec3{side * (half_w - 0.02f), para_y, 0.0f}, scale_cells(4u, 2u),
+            FracturePattern::WOOD_SPLINTER, DestructionMaterialType::TIMBER_LOG, ChunkRole::PHYSICAL_DEBRIS,
+            -10.0f, 1.15f, seed++, cluster++
+        );
+    }
+
+    // 5. Glacial ICE barricade shield on front parapet (translucent cyan, slides when broken!)
+    ConvexPolyhedron ice_wall = make_convex_box({half_w - 0.22f, 0.36f, 0.13f});
+    add_voronoi_element(
+        ice_wall, origin + Vec3{0.0f, base_h + deck_t + 0.36f, half_d - 0.06f}, scale_cells(6u, 3u),
+        FracturePattern::RADIAL_SHARDS, DestructionMaterialType::ICE, ChunkRole::PHYSICAL_DEBRIS,
+        -10.0f, 1.30f, seed++, cluster++
+    );
+
+    // 6. Glowing Arcane Mana CRYSTAL spire perched at the crown of the timber deck!
+    ConvexPolyhedron spire = make_convex_box({0.34f, 0.72f, 0.34f});
+    add_voronoi_element(
+        spire, origin + Vec3{0.0f, base_h + deck_t + 0.72f, -0.15f}, scale_cells(7u, 3u),
+        FracturePattern::RADIAL_SHARDS, DestructionMaterialType::CRYSTAL, ChunkRole::PHYSICAL_DEBRIS,
+        -10.0f, 1.40f, seed++, cluster++
+    );
+
+    auto_generate_bonds(0.08f, 1.85f);
+    analyze_structure();
+}
+
+ImpactMomentumQuery StructuralDestructionSolver::query_impact_at_point(const Vec3& local_pos, float radius) const {
+    ImpactMomentumQuery best;
+    const float r_pad = std::max(0.05f, radius);
+    for (const auto& isl : islands_) {
+        if (!isl.alive || isl.sleeping) continue;
+        float spd = isl.vel.length();
+        if (spd < 0.75f) continue;
+
+        float broad_r = isl.bounding_radius + r_pad;
+        if ((local_pos - isl.pos).length_sq() > broad_r * broad_r) continue;
+
+        for (uint32_t ci : isl.chunks) {
+            const auto& ch = chunks_[ci];
+            Vec3 d = ch.rot.inv_rotate(local_pos - ch.pos);
+            Vec3 clamped{
+                std::clamp(d.x, -ch.half_extents.x, ch.half_extents.x),
+                std::clamp(d.y, -ch.half_extents.y, ch.half_extents.y),
+                std::clamp(d.z, -ch.half_extents.z, ch.half_extents.z)
+            };
+            if ((d - clamped).length_sq() <= r_pad * r_pad) {
+                float mom = isl.mass * spd;
+                if (mom > best.momentum) {
+                    best.hit = true;
+                    best.speed = spd;
+                    best.mass = isl.mass;
+                    best.momentum = mom;
+                    // Fun semi-realistic damage curve: 500 kg*m/s ~ 15 dmg, 5000 kg*m/s ~ lethal 100+
+                    best.damage_hint = std::clamp(mom * 0.025f, 2.0f, 250.0f);
+                    best.material = ch.material;
+                    best.velocity = isl.vel;
+                }
+                break;
+            }
+        }
+    }
+    return best;
+}
+
 void StructuralDestructionSolver::rebuild_adjacency() {
     chunk_bonds_.assign(chunks_.size(), {});
     for (uint32_t bi = 0; bi < bonds_.size(); ++bi) {
@@ -753,7 +887,7 @@ void StructuralDestructionSolver::rebuild_adjacency() {
 
 void StructuralDestructionSolver::emit_bond_break_debris(const StructuralBond& b, const Vec3& blast_vel) {
     const auto& ca = chunks_[b.chunk_a];
-    const auto mat = DestructionMaterial::preset(ca.material);
+    const auto& mat = get_material(ca.material);
     uint32_t count = mat.debris_burst_count;
 
     DestructionEvent ev;
@@ -802,14 +936,14 @@ void StructuralDestructionSolver::emit_bond_break_debris(const StructuralBond& b
         req.friction = mat.friction;
         req.lifetime = 3.5f + std::abs(next_rand_signed()) * 3.0f;
 
-        if (ca.material == DestructionMaterialType::WOOD) {
-            req.scale = {0.032f + std::abs(next_rand_signed()) * 0.03f,
-                         0.022f,
-                         0.16f + std::abs(next_rand_signed()) * 0.16f};
-        } else if (ca.material == DestructionMaterialType::GLASS) {
-            req.scale = {0.09f + std::abs(next_rand_signed()) * 0.09f,
-                         0.014f,
-                         0.09f + std::abs(next_rand_signed()) * 0.09f};
+        if (ca.material == DestructionMaterialType::WOOD || ca.material == DestructionMaterialType::TIMBER_LOG) {
+            req.scale = {0.032f + std::abs(next_rand_signed()) * 0.035f,
+                         0.024f,
+                         0.18f + std::abs(next_rand_signed()) * 0.18f};
+        } else if (is_translucent_material(ca.material)) {
+            req.scale = {0.09f + std::abs(next_rand_signed()) * 0.10f,
+                         (ca.material == DestructionMaterialType::GLASS) ? 0.014f : 0.055f,
+                         0.09f + std::abs(next_rand_signed()) * 0.10f};
         } else {
             float sz = 0.055f + std::abs(next_rand_signed()) * 0.075f;
             req.scale = {sz, sz * (0.6f + 0.4f * std::abs(next_rand_signed())), sz * (0.7f + 0.5f * std::abs(next_rand_signed()))};
@@ -831,7 +965,7 @@ void StructuralDestructionSolver::demote_chunk_to_visual_debris(
     ch.flags &= ~CHUNK_DYNAMIC;
     ch.island_index = -1;
 
-    const auto mat = DestructionMaterial::preset(ch.material);
+    const auto& mat = get_material(ch.material);
     DebrisSpawnRequest main_req;
     main_req.pos = ch.pos;
     main_req.vel = vel;
@@ -845,7 +979,7 @@ void StructuralDestructionSolver::demote_chunk_to_visual_debris(
     for (int i = 0; i < 4; ++i) main_req.color[i] = ch.color[i];
     pending_debris_.push_back(main_req);
 
-    uint32_t extra = (ch.material == DestructionMaterialType::GLASS) ? 6u : 3u;
+    uint32_t extra = is_translucent_material(ch.material) ? 6u : 3u;
     for (uint32_t k = 0; k < extra; ++k) {
         DebrisSpawnRequest chip = main_req;
         chip.pos = ch.pos + Vec3{
@@ -1009,7 +1143,7 @@ uint32_t StructuralDestructionSolver::apply_blast(
         Vec3 blast_v = (dir + Vec3{0, 0.35f, 0}).normalized() * (impulse_strength * falloff);
 
         if (ch.role == ChunkRole::VISUAL_ONLY) {
-            float thresh = (ch.material == DestructionMaterialType::GLASS) ? 0.10f : 0.38f;
+            float thresh = is_translucent_material(ch.material) ? 0.10f : 0.38f;
             if (damage * falloff >= thresh) {
                 demote_chunk_to_visual_debris(i, blast_v * 1.25f, {next_rand_signed() * 12.0f, next_rand_signed() * 12.0f, next_rand_signed() * 12.0f});
                 intact_ = false;
@@ -1192,7 +1326,7 @@ void StructuralDestructionSolver::promote_component_to_island(
         float cr = r.length() + ch.half_extents.length();
         max_r = std::max(max_r, cr);
 
-        const auto mat = DestructionMaterial::preset(ch.material);
+        const auto& mat = get_material(ch.material);
         rest_sum += mat.restitution;
         fric_sum += mat.friction;
     }
@@ -1740,7 +1874,7 @@ void StructuralDestructionSolver::step_stress_cascade(float dt) {
     for (uint32_t bi : overloaded_idx) {
         auto& b = bonds_[bi];
         float excess = b.stress_ratio - 1.0f;
-        const auto mat = DestructionMaterial::preset(chunks_[b.chunk_a].material);
+        const auto& mat = get_material(chunks_[b.chunk_a].material);
 
         // Ductile materials (reinforced concrete / steel) visibly yield/sag briefly before snapping!
         float yield_rate = config_.stress_cascade_rate / (1.0f + mat.ductility * 2.5f);
@@ -1801,7 +1935,7 @@ void StructuralDestructionSolver::update_visual_riders() {
             parent.island_index < static_cast<int32_t>(islands_.size())) {
             const auto& isl = islands_[static_cast<uint32_t>(parent.island_index)];
             float spd = isl.vel.length();
-            if ((ch.material == DestructionMaterialType::GLASS && spd > 1.4f) || spd > 5.0f) {
+            if ((is_translucent_material(ch.material) && spd > 1.4f) || spd > 5.0f) {
                 demote_chunk_to_visual_debris(
                     i,
                     isl.vel + Vec3{next_rand_signed() * 2.2f, 0.9f, next_rand_signed() * 2.2f},
@@ -1998,7 +2132,9 @@ void StructuralDestructionSolver::resolve_island_static_collisions_sat(float /*h
 
                     // DOMINO CRUSHING: Heavy falling slab slamming into an intact lower wall/floor breaks its bonds!
                     if (!(sc.flags & (CHUNK_GROUNDED | CHUNK_INDESTRUCTIBLE))) {
-                        float crush_thresh = (sc.material == DestructionMaterialType::CONCRETE) ? 3800.0f : 1400.0f;
+                        float crush_thresh = (sc.material == DestructionMaterialType::CONCRETE ||
+                                              sc.material == DestructionMaterialType::STONE ||
+                                              sc.material == DestructionMaterialType::STEEL) ? 3800.0f : 1400.0f;
                         if (jn > crush_thresh) {
                             float crush_dmg = std::clamp((jn - crush_thresh) / crush_thresh, 0.35f, 2.2f);
                             for (uint32_t bi : chunk_bonds_[si]) {
@@ -2143,8 +2279,8 @@ void StructuralDestructionSolver::split_island_on_impact(
             auto& b = bonds_[bi];
             if (b.broken) continue;
             Vec3 bp = (chunks_[b.chunk_a].pos + chunks_[b.chunk_b].pos) * 0.5f;
-            bool brittle = (chunks_[b.chunk_a].material == DestructionMaterialType::BRICK ||
-                            chunks_[b.chunk_b].material == DestructionMaterialType::BRICK);
+            bool brittle = (is_brittle_masonry_material(chunks_[b.chunk_a].material) ||
+                            is_brittle_masonry_material(chunks_[b.chunk_b].material));
             float shatter_r = brittle ? (base_r * 1.35f) : base_r;
             if ((bp - hit_point).length() <= shatter_r) {
                 b.broken = true;
@@ -2368,7 +2504,7 @@ void StructuralDestructionSolver::build_unified_chunk_mesh(
     for (uint32_t i = 0; i < chunks_.size(); ++i) {
         const auto& ch = chunks_[i];
         bool rough = config_.displace_interior_faces && (ch.material != DestructionMaterialType::GLASS);
-        float amp = (ch.material == DestructionMaterialType::WOOD) ? 0.015f : 0.026f;
+        float amp = (ch.material == DestructionMaterialType::WOOD || ch.material == DestructionMaterialType::TIMBER_LOG) ? 0.016f : 0.026f;
         if (!ch.geometry.faces.empty()) {
             append_polyhedron_mesh(ch.geometry, i, ch.color, uv_scale, out_verts, out_indices, rough, amp, ch.rest_pos - ch.geometry.centroid);
         } else {
@@ -2396,11 +2532,13 @@ void StructuralDestructionSolver::build_unified_chunk_mesh_split(
 
     for (uint32_t i = 0; i < chunks_.size(); ++i) {
         const auto& ch = chunks_[i];
-        bool is_glass = (ch.material == DestructionMaterialType::GLASS);
-        auto& dst_v = is_glass ? out_glass_verts : out_opaque_verts;
-        auto& dst_i = is_glass ? out_glass_indices : out_opaque_indices;
-        bool rough = config_.displace_interior_faces && !is_glass;
-        float amp = (ch.material == DestructionMaterialType::WOOD) ? 0.015f : 0.026f;
+        bool is_translucent = is_translucent_material(ch.material);
+        auto& dst_v = is_translucent ? out_glass_verts : out_opaque_verts;
+        auto& dst_i = is_translucent ? out_glass_indices : out_opaque_indices;
+        bool rough = config_.displace_interior_faces && (ch.material != DestructionMaterialType::GLASS);
+        float amp = (ch.material == DestructionMaterialType::WOOD || ch.material == DestructionMaterialType::TIMBER_LOG)
+            ? 0.016f
+            : (is_translucent ? 0.018f : 0.026f);
 
         if (!ch.geometry.faces.empty()) {
             append_polyhedron_mesh(ch.geometry, i, ch.color, uv_scale, dst_v, dst_i, rough, amp, ch.rest_pos - ch.geometry.centroid);

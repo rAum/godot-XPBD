@@ -152,12 +152,75 @@ void fragment() {
             rough = 0.97;
             ao = 0.72 + 0.28 * n_coarse;
         }
-    } else {
+    } else if (mat == 3) {
         // STEEL: dark forged gunmetal hoops & brackets
         albedo = v_color * (0.82 + 0.32 * n_fine);
         metal = 0.86;
         rough = mix(0.28, 0.46, n_coarse);
         spec = 0.78;
+    } else if (mat == 5) {
+        // STONE: chiselled ashlar castle granite blocks outside + speckled mineral granite interior
+        if (!interior) {
+            vec2 suv = v_uv * vec2(1.4, 2.2);
+            float row = floor(suv.y);
+            suv.x += mod(row, 2.0) * 0.5;
+            vec2 cell = floor(suv);
+            vec2 f = fract(suv);
+            float seam_x = smoothstep(0.025, 0.06, f.x) * smoothstep(0.025, 0.06, 1.0 - f.x);
+            float seam_y = smoothstep(0.03, 0.075, f.y) * smoothstep(0.03, 0.075, 1.0 - f.y);
+            float is_block = seam_x * seam_y;
+            float block_v = hash21(cell);
+            vec3 ashlar = v_color * (0.78 + 0.34 * block_v) * (0.84 + 0.28 * n_coarse);
+            // Subtle mossy/weathered tint near stone seams
+            vec3 mortar = vec3(0.32, 0.33, 0.30) * (0.85 + 0.25 * n_fine);
+            albedo = mix(mortar, ashlar, is_block);
+            rough = mix(0.95, 0.82, is_block);
+            ao = mix(0.68, 1.0, is_block);
+            float bx = (f.x < 0.07 ? -1.0 : (f.x > 0.93 ? 1.0 : 0.0)) * (1.0 - is_block);
+            float by = (f.y < 0.09 ? -1.0 : (f.y > 0.91 ? 1.0 : 0.0)) * (1.0 - is_block);
+            NORMAL = normalize(NORMAL + vec3(bx, by, 0.0) * 0.26);
+        } else {
+            float quartz = smoothstep(0.66, 0.86, n_micro);
+            vec3 granite = vec3(0.33, 0.33, 0.34) * (0.70 + 0.52 * n_coarse);
+            albedo = mix(granite, vec3(0.74, 0.75, 0.77), quartz * 0.52);
+            rough = 0.94;
+            ao = 0.72 + 0.28 * n_fine;
+        }
+    } else if (mat == 6) {
+        // TIMBER_LOG: heavy dark medieval oak beams outside + bright fibrous pale splinter core inside
+        float grain = sin(v_uv.x * 22.0 + fbm(v_uv * vec2(2.2, 9.0)) * 5.8) * 0.5 + 0.5;
+        if (!interior) {
+            float ridge = smoothstep(0.18, 0.82, fbm(v_uv * vec2(3.5, 14.0)));
+            albedo = mix(v_color * 0.65, v_color * 1.18, grain * 0.6 + ridge * 0.4);
+            rough = mix(0.72, 0.92, ridge);
+            ao = 0.78 + 0.22 * grain;
+        } else {
+            vec3 fresh_oak = vec3(0.80, 0.62, 0.38);
+            albedo = mix(fresh_oak * 0.72, fresh_oak * 1.14, grain * 0.7 + n_fine * 0.3);
+            rough = 0.93;
+            ao = 0.82 + 0.18 * n_fine;
+        }
+    } else {
+        // COBBLESTONE (mat == 9): rustic fieldstone boulders in sandy warm lime mortar!
+        if (!interior) {
+            vec2 cuv = v_uv * vec2(2.6, 3.2);
+            vec2 cell = floor(cuv);
+            vec2 f = fract(cuv) - 0.5;
+            vec2 jitter = vec2(hash21(cell) - 0.5, hash21(cell + vec2(9.1, 3.7)) - 0.5) * 0.28;
+            float dist_c = length((f - jitter) * vec2(1.0, 1.18));
+            float is_cobble = 1.0 - smoothstep(0.34, 0.44, dist_c + (n_coarse - 0.5) * 0.14);
+            float stone_var = hash21(cell + vec2(4.2, 1.7));
+            vec3 fieldstone = mix(v_color * 0.74, v_color * 1.24, stone_var) * (0.85 + 0.26 * n_fine);
+            vec3 lime_mortar = vec3(0.76, 0.71, 0.60) * (0.88 + 0.22 * n_coarse);
+            albedo = mix(lime_mortar, fieldstone, is_cobble);
+            rough = mix(0.96, 0.84, is_cobble);
+            ao = mix(0.70, 1.0, is_cobble);
+        } else {
+            vec3 rubble_core = mix(vec3(0.46, 0.43, 0.38), vec3(0.72, 0.68, 0.58), smoothstep(0.40, 0.72, n_coarse));
+            albedo = rubble_core * (0.72 + 0.48 * n_fine);
+            rough = 0.96;
+            ao = 0.72 + 0.28 * n_fine;
+        }
     }
 
     // Radial blast scorch / soot darkening around recent explosion sites!

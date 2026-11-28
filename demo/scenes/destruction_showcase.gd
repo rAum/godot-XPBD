@@ -7,6 +7,7 @@ extends Node3D
 @onready var crate_a: XPBDDestructibleStructure3D = $XPBDWorld3D/CrateA
 @onready var brick_wall: XPBDDestructibleStructure3D = $XPBDWorld3D/BrickWall
 @onready var building: XPBDDestructibleStructure3D = $XPBDWorld3D/TwoStoryBuilding
+@onready var fantasy_tower: XPBDDestructibleStructure3D = $XPBDWorld3D/FantasyWatchtower
 @onready var kitbash_arch: XPBDDestructibleStructure3D = $XPBDWorld3D/KitbashArch
 @onready var kitbash_source: Node3D = $XPBDWorld3D/KitbashArch/KitbashSource
 @onready var banner: XPBDCloth3D = $XPBDWorld3D/BuildingBanner
@@ -39,16 +40,25 @@ var _capture_dir: String = ""
 var _capture_frame: int = 0
 var _demo_step: int = 0
 
+# Native Godot CharacterBody3D Hero + RayCast3D proving 100% PhysicsServer3D compatibility!
+var _hero: CharacterBody3D
+var _hero_ray: RayCast3D
+var _hero_blocked_count: int = 0
+var _hero_passed_breach: bool = false
+var _hero_ray_hit_name: String = "None"
+var _hero_max_crush_dmg: float = 0.0
+
 func _ready() -> void:
 	_setup_materials()
 	_setup_volumetric_dust_pool()
 	_build_kitbash_arch()
 	_build_guard_ragdoll()
+	_build_godot_hero_walker()
 
 	world.wind = Vector3(1.9, 0.15, 0.9)
 	world.scan_group_colliders(&"xpbd_collider")
 
-	_structures = [barrel_a, barrel_b, crate_a, brick_wall, building, kitbash_arch]
+	_structures = [barrel_a, barrel_b, crate_a, brick_wall, building, fantasy_tower, kitbash_arch]
 	for s in _structures:
 		s.stress_warning.connect(_on_stress_warning)
 		s.bond_broken.connect(_on_bond_broken)
@@ -233,6 +243,93 @@ func _build_guard_ragdoll() -> void:
 	guard_skel.reset_bone_poses()
 	guard_ragdoll.rebuild_ragdoll()
 
+func _build_godot_hero_walker() -> void:
+	# Standard Godot CharacterBody3D + RayCast3D interacting directly with PhysicsServer3D!
+	_hero = CharacterBody3D.new()
+	_hero.name = "GodotHeroWalker"
+	_hero.position = Vector3(-4.1, 0.95, 0.45) # Starts in front of BrickWall, walks -Z toward it!
+	_hero.add_to_group("xpbd_collider")
+
+	var col := CollisionShape3D.new()
+	var cap := CapsuleShape3D.new()
+	cap.radius = 0.28
+	cap.height = 1.45
+	col.shape = cap
+	_hero.add_child(col)
+
+	var body_mi := MeshInstance3D.new()
+	var cap_mesh := CapsuleMesh.new()
+	cap_mesh.radius = 0.28
+	cap_mesh.height = 1.45
+	var hmat := StandardMaterial3D.new()
+	hmat.albedo_color = Color(0.18, 0.56, 0.92)
+	hmat.metallic = 0.35
+	hmat.roughness = 0.35
+	cap_mesh.material = hmat
+	body_mi.mesh = cap_mesh
+	_hero.add_child(body_mi)
+
+	var visor_mi := MeshInstance3D.new()
+	var vm := BoxMesh.new()
+	vm.size = Vector3(0.32, 0.12, 0.12)
+	var vmat := StandardMaterial3D.new()
+	vmat.albedo_color = Color(0.3, 0.95, 1.0)
+	vmat.emission_enabled = true
+	vmat.emission = Color(0.25, 0.85, 1.0)
+	vmat.emission_energy_multiplier = 1.4
+	vm.material = vmat
+	visor_mi.mesh = vm
+	visor_mi.position = Vector3(0.0, 0.36, -0.25)
+	_hero.add_child(visor_mi)
+
+	_hero_ray = RayCast3D.new()
+	_hero_ray.position = Vector3(0.0, 0.35, 0.0)
+	_hero_ray.target_position = Vector3(0.0, 0.0, -3.5)
+	_hero_ray.enabled = true
+	_hero.add_child(_hero_ray)
+
+	add_child(_hero)
+	world.register_collision_shape(col, 0.35, false)
+
+func _physics_process(delta: float) -> void:
+	if not is_instance_valid(_hero):
+		return
+	# Native Godot RayCast3D query against PhysicsServer3D destructible colliders!
+	_hero_ray.force_raycast_update()
+	if _hero_ray.is_colliding():
+		var col_obj: Object = _hero_ray.get_collider()
+		_hero_ray_hit_name = col_obj.name if col_obj != null else "PhysicsBody"
+	else:
+		_hero_ray_hit_name = "Clear (Breach Open!)"
+
+	# Standard CharacterBody3D walk toward -Z through BrickWall (z = -1.5):
+	# Blocked while wall is intact; walks right through the moment the hole opens!
+	var target_z: float = -3.4
+	var vz: float = -1.65 if _hero.global_position.z > target_z else 0.0
+	_hero.velocity.x = 0.0
+	_hero.velocity.z = vz
+	if not _hero.is_on_floor():
+		_hero.velocity.y -= 9.81 * delta
+	elif _hero.is_on_wall() and not _hero_ray.is_colliding() and _hero.global_position.z > target_z:
+		# Breach is open at chest height -> hop cleanly over the ankle-high broken brick sill!
+		_hero.velocity.y = 4.2
+	else:
+		_hero.velocity.y = 0.0
+	_hero.move_and_slide()
+
+	for i in range(_hero.get_slide_collision_count()):
+		var kc: KinematicCollision3D = _hero.get_slide_collision(i)
+		if kc.get_collider() is XPBDDestructibleStructure3D and absf(kc.get_normal().z) > 0.5:
+			_hero_blocked_count += 1
+	if _hero.global_position.z < -2.1:
+		_hero_passed_breach = true
+
+	# Sample native falling-debris crush momentum around the hero!
+	for s in _structures:
+		var imp: Dictionary = s.query_impact_at_point(_hero.global_position, 0.75)
+		if bool(imp.get("hit", false)):
+			_hero_max_crush_dmg = maxf(_hero_max_crush_dmg, float(imp.get("damage_hint", 0.0)))
+
 func _on_stress_warning(world_pos: Vector3, intensity: float) -> void:
 	debris_pool.spawn_burst(
 		world_pos, Vector3.DOWN, 4,
@@ -254,6 +351,23 @@ func _on_bond_broken(world_pos: Vector3, normal: Vector3, intensity: float, mate
 			Vector3(0.022, 0.022, 0.09),
 			Color(1.0, 0.74, 0.24, 1.0),
 			0.55
+		)
+	# Arcane mana crystal / glacial frost fantasy sparkle bursts!
+	elif material == 8 and randf() < 0.65:
+		debris_pool.spawn_burst(
+			world_pos, normal, 6,
+			2.8, 7.6,
+			Vector3(0.05, 0.05, 0.11),
+			Color(0.76, 0.38, 1.0, 1.0),
+			1.4
+		)
+	elif material == 7 and randf() < 0.55:
+		debris_pool.spawn_burst(
+			world_pos, normal, 5,
+			2.2, 6.2,
+			Vector3(0.06, 0.04, 0.08),
+			Color(0.66, 0.94, 1.0, 1.0),
+			1.6
 		)
 
 func _on_island_detached(world_pos: Vector3, intensity: float) -> void:
@@ -352,6 +466,8 @@ func _unhandled_input(event: InputEvent) -> void:
 				var off: Vector3 = p_offsets[_pillar_stage % p_offsets.size()]
 				_pillar_stage += 1
 				_trigger_blast(building.global_position + off, 1.75, 7.5, 2.8)
+			KEY_4:
+				_trigger_blast(fantasy_tower.global_position + Vector3(-0.95, 1.05, 0.75), 1.65, 8.2, 2.7)
 			KEY_S:
 				_stress_overlay = not _stress_overlay
 				for s in _structures:
@@ -388,19 +504,25 @@ func _reset_all() -> void:
 			s.rebuild_structure()
 	guard_ragdoll.reset_pose()
 	banner.rebuild_cloth()
+	if is_instance_valid(_hero):
+		_hero.global_position = Vector3(-4.1, 0.95, 0.45)
+		_hero.velocity = Vector3.ZERO
+		_hero_blocked_count = 0
+		_hero_passed_breach = false
+		_hero_max_crush_dmg = 0.0
 
 func _run_auto_demo_timeline() -> void:
-	var pan: float = sin(_time * 0.48) * 1.4
-	camera.position = Vector3(0.8 + pan, 3.8 + sin(_time * 0.35) * 0.3, 10.6 - _time * 0.18)
-	camera.look_at(Vector3(0.2, 1.85, -0.45), Vector3.UP)
+	var pan: float = sin(_time * 0.45) * 1.45
+	camera.position = Vector3(1.5 + pan, 4.1 + sin(_time * 0.35) * 0.3, 11.4 - _time * 0.16)
+	camera.look_at(Vector3(1.4, 1.9, -0.3), Vector3.UP)
 
 	if _demo_step == 0 and _time >= 0.45:
 		_demo_step = 1
 		_trigger_blast(barrel_a.global_position + Vector3(0.65, 0.45, 0.2), 1.9, 9.5, 2.5)
 	elif _demo_step == 1 and _time >= 1.50:
 		_demo_step = 2
-		# Irregular jagged Voronoi masonry breach in brick wall (compression arch above!)
-		_trigger_blast(brick_wall.global_position + Vector3(0.0, 0.85, 0.0), 0.98, 7.8, 2.2)
+		# Irregular jagged Voronoi masonry breach down to ground -> Godot CharacterBody3D Hero walks straight through!
+		_trigger_blast(brick_wall.global_position + Vector3(0.0, 0.55, 0.0), 1.30, 8.6, 2.8)
 	elif _demo_step == 2 and _time >= 2.25:
 		_demo_step = 3
 		# Enable live 6-DOF equilibrium stress overlay + demolish front-left concrete pillar!
@@ -410,18 +532,18 @@ func _run_auto_demo_timeline() -> void:
 		_trigger_blast(building.global_position + Vector3(-2.36, 1.1, 1.96), 1.85, 7.2, 3.0)
 	elif _demo_step == 3 and _time >= 2.95:
 		_demo_step = 4
-		# Demolish front-right & back-left columns -> 2nd floor loses support, cracks under its own 22-ton weight & pancakes DOWNWARD!
+		# Demolish front-right & back-left columns -> 2nd floor cracks under its own 22-ton weight & pancakes DOWNWARD!
 		_trigger_blast(building.global_position + Vector3( 2.36, 1.1,  1.96), 1.85, 7.2, 3.0)
 		_trigger_blast(building.global_position + Vector3(-2.36, 1.1, -1.96), 1.85, 7.2, 3.0)
-		# Slice top seam of banner cleanly so it drops onto the collapsing rubble instead of floating in mid-air!
 		var bp: Vector3 = banner.global_position
 		banner.tear_along_segment(bp + Vector3(-0.75, -0.08, 0.0), bp + Vector3(0.75, -0.08, 0.0), 0.22)
-	elif _demo_step == 4 and _time >= 3.65:
+	elif _demo_step == 4 and _time >= 3.40:
 		_demo_step = 5
 		_stress_overlay = false
 		for s in _structures:
 			s.show_stress_overlay = false
-		_trigger_blast(kitbash_arch.global_position + Vector3(-0.7, 0.85, 0.0), 1.15, 7.5, 2.4)
+		# Fireball inside the Fantasy Stone + Cobblestone + Timber + Ice + Arcane Crystal Watchtower!
+		_trigger_blast(fantasy_tower.global_position + Vector3(0.0, 1.35, 0.05), 2.15, 8.8, 3.2)
 
 func _process(delta: float) -> void:
 	_time += delta
@@ -462,6 +584,8 @@ func _process(delta: float) -> void:
 	var total_rebar: int = 0
 	var total_hinges: int = 0
 	var total_crushes: int = 0
+	var total_static_phys: int = 0
+	var total_kin_phys: int = 0
 	var total_baked_rubble: int = 0
 	for s in _structures:
 		var st: Dictionary = s.get_stats()
@@ -470,7 +594,11 @@ func _process(delta: float) -> void:
 		total_rebar += int(st.get("rebar_stubs", 0))
 		total_hinges += int(st.get("active_hinges", 0))
 		total_crushes += int(st.get("static_crush_hits", 0))
+		total_static_phys += int(st.get("static_physics_shapes_active", 0))
+		total_kin_phys += int(st.get("kinematic_physics_bodies_active", 0))
 		total_baked_rubble += int(st.get("baked_rubble_shapes", 0))
+
+	var hero_state: String = "WALKED THROUGH BREACH!" if _hero_passed_breach else ("BLOCKED BY WALL (%d)" % _hero_blocked_count if _hero_blocked_count > 0 else "APPROACHING WALL")
 
 	stats_label.text = (
 		"FPS: %d  |  Tier: %s  |  XPBD EMA: %.2f ms / %.1f ms  |  Voronoi Cells: %d  |  Rebar: %d  |  Stress: %s\n" % [
@@ -478,12 +606,13 @@ func _process(delta: float) -> void:
 			float(tel.get("ema_ms", 0.0)), float(tel.get("budget_ms", 3.5)),
 			total_chunks, total_rebar, "ON" if _stress_overlay else "OFF"
 		]
-		+ "Building: %d/%d bonds  |  Active Islands: %d  |  XPBD Hinges: %d  |  Domino Crushes: %d  |  Walkable Rubble: %d\n" % [
+		+ "Godot PhysicsServer3D: %d static / %d kinematic / %d rubble  |  Hero: %s  |  RayCast3D: %s\n" % [
+			total_static_phys, total_kin_phys, total_baked_rubble, hero_state, _hero_ray_hit_name
+		]
+		+ "Building: %d/%d bonds  |  Active Islands: %d  |  Domino Crushes: %d  |  GPU Debris [%s]: %d (cap: %d)" % [
 			int(bs.get("intact_bonds", 0)),
 			int(bs.get("intact_bonds", 0)) + int(bs.get("broken_bonds", 0)),
-			total_islands, total_hinges, total_crushes, total_baked_rubble
-		]
-		+ "Layer-2 Jagged GPU Debris [%s]: %d spawned (cap: %d)" % [
+			total_islands, total_crushes,
 			str(ds.get("backend", "GPU")),
 			int(ds.get("total_spawned", 0)),
 			int(ds.get("capacity", 2048))

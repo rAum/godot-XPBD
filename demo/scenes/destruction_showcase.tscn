@@ -88,8 +88,12 @@ preset = 2
 building_floors = 2
 building_size = Vector3(5.2, 2.4, 4.4)
 
+[node name="FantasyWatchtower" type="XPBDDestructibleStructure3D" parent="XPBDWorld3D"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 6.7, 0.0, 0.4)
+preset = 5
+
 [node name="KitbashArch" type="XPBDDestructibleStructure3D" parent="XPBDWorld3D"]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 6.6, 0.0, 1.3)
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 9.6, 0.0, 1.9)
 preset = 3
 
 [node name="KitbashSource" type="Node3D" parent="XPBDWorld3D/KitbashArch"]
@@ -125,19 +129,19 @@ debug_draw_capsules = true
 [node name="Panel" type="PanelContainer" parent="HUD"]
 offset_left = 14.0
 offset_top = 14.0
-offset_right = 985.0
-offset_bottom = 158.0
+offset_right = 1040.0
+offset_bottom = 178.0
 
 [node name="VBox" type="VBoxContainer" parent="HUD/Panel"]
 layout_mode = 2
 
 [node name="TitleLabel" type="Label" parent="HUD/Panel/VBox"]
 layout_mode = 2
-text = "SOTA Scalable Voronoi Destruction — Rough Interiors + XPBD Hinges + Domino Crushing + Translucent Glass + GPU Debris"
+text = "SOTA Scalable Voronoi Destruction — Native Godot PhysicsServer3D + Fantasy Materials (Stone/Cobble/Timber/Ice/Crystal)"
 
 [node name="ControlsLabel" type="Label" parent="HUD/Panel/VBox"]
 layout_mode = 2
-text = "LMB: Blast | RMB: Cannonball | [1] Wood | [2] Wall | [3] Pillars | [S] Stress | [D] GPU/CPU | [7/8/9] Low/Med/High | [R] Reset"
+text = "LMB: Blast | RMB: Cannonball | [1] Wood | [2] Wall | [3] Pillars | [4] Fantasy Tower | [S] Stress | [7/8/9] Low/Med/High | [R] Reset"
 
 [node name="StatsLabel" type="Label" parent="HUD/Panel/VBox"]
 layout_mode = 2
