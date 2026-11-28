@@ -379,6 +379,63 @@ static void test_skinned_tethers_teleport_tangents_and_chains() {
                 max_dev, min_z, ortho_dot);
 }
 
+// 6. Verify all cloth vertex-color painting workflows (Green-only, Red+Green, Red-only, white canvas, unpainted)
+static void test_cloth_vertex_color_resolution() {
+    // Case A: Green-only (R = 0 everywhere; G = 0 at belt, 0.15 upper flap, 1.0 hem)
+    {
+        float r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float g[4] = {0.0f, 0.15f, 0.5f, 1.0f};
+        auto res = resolve_cloth_vertex_colors(r, g, 4);
+        EXPECT_TRUE(res.has_explicit_painting, "Green-only tether map detected as explicit painting");
+        EXPECT_TRUE(res.pin_weights[0] > 0.5f, "Green-only G=0 belt vertex hard-pinned (inv_mass=0)");
+        EXPECT_TRUE(res.pin_weights[1] < 0.5f && res.pin_weights[3] < 0.5f, "Non-zero Green vertices stay free");
+        EXPECT_TRUE(std::abs(res.tether_weights[0] - 0.0f) < 1e-5f, "Belt tether weight == 0.0");
+        EXPECT_TRUE(std::abs(res.tether_weights[1] - 0.15f) < 1e-5f, "Upper flap tether weight == 0.15 (not full 1.0)");
+        EXPECT_TRUE(std::abs(res.tether_weights[3] - 1.0f) < 1e-5f, "Hem tether weight == 1.0");
+    }
+
+    // Case B: Green-only non-zero (R = 0 everywhere; G = 0.05..1.0, no vertex hits 0)
+    {
+        float r[3] = {0.0f, 0.0f, 0.0f};
+        float g[3] = {0.05f, 0.35f, 1.0f};
+        auto res = resolve_cloth_vertex_colors(r, g, 3);
+        EXPECT_TRUE(res.has_explicit_painting, "Green-only non-zero tether map suppresses auto_pin_top_band");
+        EXPECT_TRUE(std::abs(res.tether_weights[0] - 0.05f) < 1e-5f, "Belt gets exact 0.05 slack");
+        EXPECT_TRUE(std::abs(res.tether_weights[1] - 0.35f) < 1e-5f, "Mid flap gets exact 0.35 slack");
+    }
+
+    // Case C: Red-only on black canvas (R = 1 pins, G = 0 everywhere)
+    {
+        float r[3] = {1.0f, 0.0f, 0.0f};
+        float g[3] = {0.0f, 0.0f, 0.0f};
+        auto res = resolve_cloth_vertex_colors(r, g, 3);
+        EXPECT_TRUE(res.has_explicit_painting, "Red-only black canvas detected");
+        EXPECT_TRUE(res.pin_weights[0] > 0.5f && res.pin_weights[1] < 0.5f, "Red-only pins only R>0.5");
+        EXPECT_TRUE(std::abs(res.tether_weights[0] - 0.0f) < 1e-5f, "Red pin gets 0 tether");
+        EXPECT_TRUE(std::abs(res.tether_weights[1] - 1.0f) < 1e-5f, "Unpinned vertex falls back to 1.0 - R");
+    }
+
+    // Case D: Red (1,0,0) painted onto default white (1,1,1) Blender canvas
+    {
+        float r[3] = {1.0f, 1.0f, 1.0f};
+        float g[3] = {0.0f, 1.0f, 1.0f};
+        auto res = resolve_cloth_vertex_colors(r, g, 3);
+        EXPECT_TRUE(res.has_explicit_painting, "Red on white canvas detected");
+        EXPECT_TRUE(res.pin_weights[0] > 0.5f && res.pin_weights[1] < 0.5f, "Only (1,0,0) pinned; (1,1,1) stays free");
+        EXPECT_TRUE(std::abs(res.tether_weights[1] - 1.0f) < 1e-5f, "White free vertices get 1.0 tether");
+    }
+
+    // Case E: Uniform unpainted white (1,1,1) -> allows auto_pin_top_band fallback
+    {
+        float r[3] = {1.0f, 1.0f, 1.0f};
+        float g[3] = {1.0f, 1.0f, 1.0f};
+        auto res = resolve_cloth_vertex_colors(r, g, 3);
+        EXPECT_TRUE(!res.has_explicit_painting, "Uniform unpainted white triggers default fallback");
+    }
+
+    std::printf("[PASS] test_cloth_vertex_color_resolution (Green-only, Red-only, Red+Green, white canvas)\n");
+}
+
 int main() {
     std::printf("=== Running Stability & Real-Game Use-Case Soak Tests ===\n");
     test_arbitrary_array_mesh_uv_welding();
@@ -386,6 +443,7 @@ int main() {
     test_adversarial_numeric_stability();
     test_sorted_pbf_fluid_with_moving_obb();
     test_skinned_tethers_teleport_tangents_and_chains();
+    test_cloth_vertex_color_resolution();
 
     if (g_failures == 0) {
         std::printf("\nALL STABILITY & REAL-USE-CASE TESTS PASSED!\n");

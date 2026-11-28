@@ -110,7 +110,15 @@ This emits `demo/bin/libxpbd_physics.linux.template_release.x86_64.so` and `temp
 Copy the self-contained folder `demo/addons/xpbd_physics/` into any Godot 4.7+ project's `addons/` directory and enable **XPBD Physics** in **Project → Project Settings → Plugins**:
 
 - **Automatic `CollisionShape3D` / `PhysicsBody3D` Sync**: Add any `StaticBody3D`, `CharacterBody3D`, `RigidBody3D`, or `CollisionShape3D` (`SphereShape3D`, `CapsuleShape3D`, `BoxShape3D` with full OBB rotation, `WorldBoundaryShape3D`) to the `"xpbd_collider"` group — `XPBDWorld3D` syncs poses every tick with **continuous substep interpolation** and **two-way `RigidBody3D` impulse feedback**.
-- **Arbitrary `ArrayMesh` / GLTF & `Skeleton3D` Skinned Cloth**: Assign any `Mesh` to `XPBDCloth3D.source_mesh` and a `Skeleton3D` to `skeleton_path`. Automatically welds UV seams, packs normal-map octahedral tangents (`ARRAY_TANGENT`), pins vertex-color Red vertices, drives Havok/Chaos-style **max-distance tether & backstop sphere constraints** from vertex-color Green (`max_distance_scale`, `backstop_radius`), auto-handles teleports (`teleport_threshold`), and freezes/scales substeps by camera distance (`lod_medium_distance`, `lod_freeze_distance`).
+- **Arbitrary `ArrayMesh` / GLTF & `Skeleton3D` Skinned Cloth**: Assign any `Mesh` to `XPBDCloth3D.source_mesh` and a `Skeleton3D` to `skeleton_path`. Automatically welds UV seams, packs normal-map octahedral tangents (`ARRAY_TANGENT`), drives Havok/Chaos-style **max-distance tether & backstop sphere constraints** (`max_distance_scale`, `backstop_radius`), auto-handles teleports (`teleport_threshold`), and freezes/scales substeps by camera distance (`lod_medium_distance`, `lod_freeze_distance`).
+  - **Vertex Color Channel Convention (`ARRAY_COLOR`)**:
+    | Painting Style | Red (`R`) | Green (`G`) | Resulting Behavior |
+    |---|---|---|---|
+    | **Red + Green** *(recommended)* | `> 0.5` = hard pin (`inv_mass = 0`) | `0.0..1.0` = tether slack multiplier (`G * max_distance_scale`) | Hard pins follow skinned bones exactly; free vertices get `G * max_distance_scale` slack |
+    | **Green-only** (`R = 0` everywhere) | `0.0` | `≤ 0.005` = hard pin (`inv_mass = 0`), `> 0.005` = `G * max_distance_scale` | Respected directly **without requiring any Red vertices**; disables `auto_pin_top_band` fallback |
+    | **Red-only on black** (`G = 0` everywhere) | `> 0.5` = hard pin | `0.0` (unused) | Tether slack automatically falls back to `1.0 - R` (`0` on pins, `max_distance_scale` on free cloth) |
+    | **Unpainted / uniform white `(1,1,1)`** | — | — | Falls back to pinning the top `auto_pin_top_band` Y-fraction and full `max_distance_scale` slack |
+    Across welded UV seams, the tightest (minimum) Green tether weight wins so seams never pop open.
 - **Production Ropes & Interlocking Metal Chains (`XPBDRope3D`)**: Switch `render_mode` between smooth Bishop-frame **TubeMesh** and single-draw-call instanced **ChainLinks (`MultiMesh`)** with alternating 90° interlocking links. Bind `start_anchor` / `end_anchor` `NodePath`s to any moving `Node3D` / `RigidBody3D` with optional two-way taut-rope tension coupling (`two_way_anchor_tension`).
 
 ## Running the Real-Game Use-Case Demo

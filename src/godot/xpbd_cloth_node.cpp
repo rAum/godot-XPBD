@@ -120,18 +120,22 @@ void XPBDCloth3D::rebuild_cloth() {
             const uint32_t rv_count = static_cast<uint32_t>(pverts.size());
             render_verts.resize(rv_count);
             render_uvs.resize(rv_count * 2, 0.0f);
-            std::vector<float> pin_weights;
+            std::vector<float> red_ch, green_ch;
+            ResolvedClothVertexColors resolved_colors;
             const float* pin_ptr = nullptr;
 
             bool has_colors = (pcols.size() == pverts.size());
-            bool has_green_channel = false;
             if (has_colors) {
-                pin_weights.resize(rv_count);
+                red_ch.resize(rv_count);
+                green_ch.resize(rv_count);
                 for (uint32_t i = 0; i < rv_count; ++i) {
-                    pin_weights[i] = pcols[i].r;
-                    if (pcols[i].g > 0.01f) has_green_channel = true;
+                    red_ch[i] = pcols[i].r;
+                    green_ch[i] = pcols[i].g;
                 }
-                pin_ptr = pin_weights.data();
+                resolved_colors = resolve_cloth_vertex_colors(red_ch.data(), green_ch.data(), rv_count);
+                if (resolved_colors.has_explicit_painting) {
+                    pin_ptr = resolved_colors.pin_weights.data();
+                }
             }
 
             for (uint32_t i = 0; i < rv_count; ++i) {
@@ -151,6 +155,9 @@ void XPBDCloth3D::rebuild_cloth() {
                 for (int64_t i = 0; i < pidx.size(); ++i) render_indices_[i] = static_cast<uint32_t>(pidx[i]);
             }
 
+            // Do not override artist-painted Green/Red vertex color maps with auto_pin_top_band fallback
+            float eff_auto_pin = resolved_colors.has_explicit_painting ? 0.0f : auto_pin_top_band_;
+
             ImportedMeshResult imp = import_arbitrary_cloth_mesh(
                 *solver_,
                 render_verts.data(),
@@ -158,7 +165,7 @@ void XPBDCloth3D::rebuild_cloth() {
                 render_indices_.data(),
                 static_cast<uint32_t>(render_indices_.size()),
                 pin_ptr,
-                auto_pin_top_band_,
+                eff_auto_pin,
                 stretch_compliance_,
                 bend_compliance_,
                 tearing_enabled_ ? break_strain_ : 0.0f
@@ -170,6 +177,7 @@ void XPBDCloth3D::rebuild_cloth() {
             particle_rest_pos_.resize(pcount);
             particle_rest_norm_.assign(pcount, Vec3{0, 0, 1});
             tether_weights.assign(pcount, 1.0f);
+            std::vector<uint8_t> tether_set(pcount, 0u);
 
             for (uint32_t rv = 0; rv < rv_count; ++rv) {
                 uint32_t pid = render_to_particle_[rv];
@@ -179,8 +187,11 @@ void XPBDCloth3D::rebuild_cloth() {
                     Vector3 n = pnorms[rv].normalized();
                     particle_rest_norm_[pid] = {n.x, n.y, n.z};
                 }
-                if (has_colors) {
-                    tether_weights[pid] = has_green_channel ? pcols[rv].g : (1.0f - pcols[rv].r);
+                if (resolved_colors.has_explicit_painting && rv < resolved_colors.tether_weights.size()) {
+                    float tw = resolved_colors.tether_weights[rv];
+                    // Take tightest (minimum) tether across welded UV seams so seams never pop open
+                    tether_weights[pid] = tether_set[pid] ? std::min(tether_weights[pid], tw) : tw;
+                    tether_set[pid] = 1u;
                 }
             }
             for (uint32_t pid = 0; pid < pcount; ++pid) {
@@ -300,10 +311,16 @@ void XPBDCloth3D::rebuild_cloth() {
         solver_->set_skinned_tethers(std::move(tethers));
     }
 
-    // Cache local pin rest positions for world-space attachment
-    for (uint32_t i = 0; i < pts.count; ++i) {
-        if (pts.inv_mass[i] <= 0.0f) {
-            local_pin_rest_positions_.push_back({i, pts.get_pos(i)});
+    // Cache local pin rest positions ONLY for non-skinned world-space cloth.
+    // When Skeleton3D skinning is active, skinned_tethers_ drives pinned vertices with exact
+    // substep-interpolated bone poses — clearing static pins avoids fighting the animated skeleton!
+    if (has_skeleton_skinning_ && !skeleton_path_.is_empty()) {
+        solver_->clear_pins();
+    } else {
+        for (uint32_t i = 0; i < pts.count; ++i) {
+            if (pts.inv_mass[i] <= 0.0f) {
+                local_pin_rest_positions_.push_back({i, pts.get_pos(i)});
+            }
         }
     }
 

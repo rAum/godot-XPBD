@@ -604,6 +604,9 @@ void XPBDSolver::step(float dt) {
         stats_.predict_ms += ms_since(t0);
 
         auto t1 = Clock::now();
+        if (!skinned_tethers_.empty()) {
+            substep_solve_skinned_pins(substep_alpha);
+        }
         substep_solve_constraints(h);
         if (!skinned_tethers_.empty()) {
             substep_solve_skinned_tethers(substep_alpha);
@@ -844,6 +847,32 @@ void XPBDSolver::substep_solve_pins(float inv_h2) {
             Vec3 diff = p - pin.target;
             float scale = w / (w + alpha_tilde);
             particles_.set_pos(i, p - diff * scale);
+        }
+    }
+}
+
+void XPBDSolver::substep_solve_skinned_pins(float substep_alpha) {
+    const uint32_t count = static_cast<uint32_t>(skinned_tethers_.size());
+    if (count == 0) return;
+
+    float* __restrict px = particles_.pos_x.data();
+    float* __restrict py = particles_.pos_y.data();
+    float* __restrict pz = particles_.pos_z.data();
+    const float* __restrict inv_m = particles_.inv_mass.data();
+    const SkinnedTetherConstraint* tethers = skinned_tethers_.data();
+    const uint32_t pcount = particles_.count;
+
+    for (uint32_t k = 0; k < count; ++k) {
+        const SkinnedTetherConstraint& t = tethers[k];
+        const uint32_t i = t.particle;
+        if (i >= pcount) continue;
+        if (t.max_distance == 0.0f || inv_m[i] <= 0.0f) {
+            Vec3 target = t.has_prev
+                ? lerp_vec3(t.prev_target_pos, t.target_pos, substep_alpha)
+                : t.target_pos;
+            px[i] = target.x;
+            py[i] = target.y;
+            pz[i] = target.z;
         }
     }
 }

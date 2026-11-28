@@ -131,6 +131,66 @@ GeneratedMesh build_cloth_grid(
     return out;
 }
 
+ResolvedClothVertexColors resolve_cloth_vertex_colors(
+    const float* red_channel,
+    const float* green_channel,
+    uint32_t vertex_count
+) {
+    ResolvedClothVertexColors out;
+    if (!red_channel || !green_channel || vertex_count == 0) return out;
+
+    float min_r = 1.0f;
+    float max_r = 0.0f;
+    float min_g = 1.0f;
+    float max_g = 0.0f;
+    for (uint32_t i = 0; i < vertex_count; ++i) {
+        float r = std::clamp(red_channel[i], 0.0f, 1.0f);
+        float g = std::clamp(green_channel[i], 0.0f, 1.0f);
+        min_r = std::min(min_r, r);
+        max_r = std::max(max_r, r);
+        min_g = std::min(min_g, g);
+        max_g = std::max(max_g, g);
+    }
+
+    // Distinguish true Red pins from a default white (1,1,1) canvas painted with red (1,0,0)
+    const bool has_red_pins = (max_r > 0.5f) && (min_r < 0.5f || max_g <= 0.005f);
+    // Red-only on a black (0,0,0) canvas: R marks pins, G was left 0 everywhere as unused default.
+    const bool red_only_black_canvas = (has_red_pins && max_g <= 0.005f);
+    // Uniform white (1,1,1) default vertex colors from a 3D exporter with zero actual painting:
+    const bool uniform_unpainted_white = (min_g >= 0.995f && min_r >= 0.995f);
+    // Green channel carries real constraint info whenever any vertex has G < 1.0 (not Red-only black canvas).
+    const bool has_green_constraint = (!red_only_black_canvas && min_g < 0.995f);
+
+    out.pin_weights.resize(vertex_count, 0.0f);
+    out.tether_weights.resize(vertex_count, 1.0f);
+
+    if (uniform_unpainted_white) {
+        // Exported default white vertex colors carry no cloth paint -> treat as unpainted
+        out.has_explicit_painting = false;
+        return out;
+    }
+
+    out.has_explicit_painting = has_red_pins || has_green_constraint;
+
+    for (uint32_t i = 0; i < vertex_count; ++i) {
+        float r = std::clamp(red_channel[i], 0.0f, 1.0f);
+        float g = std::clamp(green_channel[i], 0.0f, 1.0f);
+
+        if (red_only_black_canvas) {
+            out.pin_weights[i] = (r > 0.5f) ? 1.0f : 0.0f;
+            out.tether_weights[i] = 1.0f - r;
+        } else {
+            // Respect Green channel directly even when NO Red vertices were painted!
+            // G <= 0.005 (zero slack) also pins the particle (inv_mass = 0) so colliders never push belt/waist off hips.
+            bool pinned = (has_red_pins && r > 0.5f) || (g <= 0.005f);
+            out.pin_weights[i] = pinned ? 1.0f : 0.0f;
+            out.tether_weights[i] = pinned ? 0.0f : g;
+        }
+    }
+
+    return out;
+}
+
 ImportedMeshResult import_arbitrary_cloth_mesh(
     XPBDSolver& solver,
     const Vec3* render_vertices,

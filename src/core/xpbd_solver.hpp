@@ -122,6 +122,7 @@ private:
     void substep_solve_neohookean_batch(const ColorBatch& batch, float h, float inv_h2);
     void substep_solve_pressure(float inv_h2);
     void substep_solve_pins(float inv_h2);
+    void substep_solve_skinned_pins(float substep_alpha);
     void substep_solve_skinned_tethers(float substep_alpha);
     void substep_solve_collisions(float substep_alpha, float h);
     void substep_solve_self_collisions();

@@ -40,6 +40,20 @@ GeneratedMesh build_cloth_grid(
     float break_strain = 0.0f
 );
 
+// Result of resolving artist-painted RGBA vertex colors on an imported cloth mesh.
+// Supports Red+Green, Green-only (R=0, G=0..1 tether slack), and Red-only (R>0.5 pin, G=0) workflows.
+struct ResolvedClothVertexColors {
+    std::vector<float> pin_weights;      // > 0.5 pins particle (inv_mass = 0)
+    std::vector<float> tether_weights;   // [0..1] multiplier for max_distance_scale
+    bool has_explicit_painting = false;  // When true, disables auto_pin_top_band fallback
+};
+
+ResolvedClothVertexColors resolve_cloth_vertex_colors(
+    const float* red_channel,
+    const float* green_channel,
+    uint32_t vertex_count
+);
+
 // Import ANY triangle mesh into XPBDSolver with automatic UV-seam welding, edge/bending extraction,
 // and vertex-color pinning (pin_weights[v] > 0.5) or automatic top-Y band pinning fallback.
 ImportedMeshResult import_arbitrary_cloth_mesh(
