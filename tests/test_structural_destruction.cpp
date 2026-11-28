@@ -180,6 +180,12 @@ static void test_two_story_voronoi_building_6dof_collapse_and_rebar() {
         solver.step(1.0f / 60.0f);
         solver.drain_debris_requests(total_debris);
         solver.drain_events(total_events);
+        // Critical realism check: heavy building upper-floor islands must NEVER pop upward above roof height!
+        for (const auto& isl : solver.islands()) {
+            if (!isl.alive || isl.mass < 2500.0f) continue;
+            CHECK(isl.pos.y <= 5.6f);
+            CHECK(isl.vel.y <= 2.2f);
+        }
     }
 
     CHECK(!solver.is_intact());

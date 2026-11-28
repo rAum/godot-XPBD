@@ -382,13 +382,15 @@ func _run_auto_demo_timeline() -> void:
 		_stress_overlay = true
 		for s in _structures:
 			s.show_stress_overlay = true
-		_trigger_blast(building.global_position + Vector3(-2.36, 1.1, 1.96), 2.15, 8.2, 3.0)
+		_trigger_blast(building.global_position + Vector3(-2.36, 1.1, 1.96), 1.85, 7.2, 3.0)
 	elif _demo_step == 3 and _time >= 2.95:
 		_demo_step = 4
-		# Demolish back-left + front-right pillars + ground slab hinge -> full dramatic upper-floor collapse!
-		_trigger_blast(building.global_position + Vector3(-2.36, 1.1, -1.96), 2.25, 8.2, 3.2)
-		_trigger_blast(building.global_position + Vector3( 2.36, 1.1,  1.96), 2.25, 8.2, 3.2)
-		_trigger_blast(building.global_position + Vector3( 2.36, 1.1, -1.96), 2.05, 7.5, 3.0)
+		# Demolish front-right & back-left columns -> 2nd floor loses support, cracks under its own 22-ton weight & pancakes DOWNWARD!
+		_trigger_blast(building.global_position + Vector3( 2.36, 1.1,  1.96), 1.85, 7.2, 3.0)
+		_trigger_blast(building.global_position + Vector3(-2.36, 1.1, -1.96), 1.85, 7.2, 3.0)
+		# Slice top seam of banner cleanly so it drops onto the collapsing rubble instead of floating in mid-air!
+		var bp: Vector3 = banner.global_position
+		banner.tear_along_segment(bp + Vector3(-0.75, -0.08, 0.0), bp + Vector3(0.75, -0.08, 0.0), 0.22)
 	elif _demo_step == 4 and _time >= 3.65:
 		_demo_step = 5
 		_stress_overlay = false

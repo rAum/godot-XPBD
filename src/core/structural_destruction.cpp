@@ -692,12 +692,12 @@ void StructuralDestructionSolver::build_multi_story_building(
             slab_box,
             origin + Vec3{0.0f, slab_y, 0.0f},
             12, FracturePattern::ISOTROPIC, DestructionMaterialType::CONCRETE, ChunkRole::STRUCTURAL,
-            -100.0f, 3.20f, seed_counter++, cluster_counter++
+            -100.0f, 2.35f, seed_counter++, cluster_counter++
         );
         for (uint32_t sid : slab_chunks) {
-            chunks_[sid].color[0] = 0.68f;
-            chunks_[sid].color[1] = 0.68f;
-            chunks_[sid].color[2] = 0.70f;
+            chunks_[sid].color[0] = 0.56f;
+            chunks_[sid].color[1] = 0.55f;
+            chunks_[sid].color[2] = 0.54f;
         }
 
         // Layer-3 VISUAL_ONLY dark architectural roof parapet cornice on top floor
@@ -719,14 +719,15 @@ void StructuralDestructionSolver::build_multi_story_building(
                     -100.0f, 1.0f, seed_counter++, cluster_counter++
                 );
                 for (uint32_t pid : p_ids) {
-                    chunks_[pid].color[0] = 0.42f; chunks_[pid].color[1] = 0.43f; chunks_[pid].color[2] = 0.47f;
+                    chunks_[pid].color[0] = 0.42f; chunks_[pid].color[1] = 0.43f; chunks_[pid].color[2] = 0.46f;
                 }
             }
         }
     }
 
-    // Inter-element architectural bonds (connecting columns <-> foundations <-> walls <-> slabs)
-    auto_generate_bonds(0.08f, 2.20f);
+    // Inter-element architectural bonds calibrated so intact 4-column building holds solidly (~0.55 stress),
+    // while blowing out 1-2 corner columns overloads the overhanging 2nd-floor slab & walls under their own weight!
+    auto_generate_bonds(0.08f, 2.05f);
     analyze_structure();
 }
 
@@ -1026,11 +1027,16 @@ uint32_t StructuralDestructionSolver::apply_blast(
         if (!isl.alive) continue;
         Vec3 diff = isl.pos - local_center;
         float dist = diff.length();
-        if (dist > radius * 1.6f) continue;
-        float falloff = 1.0f - dist / (radius * 1.6f);
+        if (dist > radius * 1.45f) continue;
+        float falloff = 1.0f - dist / (radius * 1.45f);
         Vec3 dir = (dist > 1e-4f) ? (diff / dist) : Vec3{0, 1, 0};
-        isl.vel += (dir + Vec3{0, 0.35f, 0}).normalized() * (impulse_strength * falloff);
-        isl.ang_vel += Vec3{next_rand_signed(), next_rand_signed(), next_rand_signed()} * (falloff * 4.5f);
+        // True physical 1/mass blast momentum: small staves/bricks fly out; 20-ton roofs stay heavy and drop down!
+        float mass_factor = std::min(1.1f, 95.0f / std::max(12.0f, isl.mass));
+        float up_lift = (isl.mass > 1200.0f) ? 0.0f : 0.25f;
+        Vec3 push_dir = (dir + Vec3{0, up_lift, 0}).normalized();
+        if (isl.mass > 1200.0f && push_dir.y > 0.0f) push_dir.y *= 0.08f; // Never launch heavy slabs skyward!
+        isl.vel += push_dir * (impulse_strength * falloff * mass_factor);
+        isl.ang_vel += Vec3{next_rand_signed(), next_rand_signed(), next_rand_signed()} * (falloff * 3.5f * mass_factor);
         isl.sleeping = false;
         isl.sleep_timer = 0.0f;
     }
@@ -1044,13 +1050,28 @@ uint32_t StructuralDestructionSolver::apply_blast(
             auto& isl = islands_[k];
             Vec3 diff = isl.pos - local_center;
             float dist = diff.length();
-            float falloff = std::max(0.15f, 1.0f - dist / (radius * 2.2f));
+            if (dist > radius * 1.55f) {
+                // Detached strictly due to losing ground support (gravity collapse!) -> tip gently toward missing support, NO blast pop!
+                Vec3 tip_dir = (local_center - isl.pos);
+                tip_dir.y = 0.0f;
+                if (tip_dir.length_sq() > 1e-4f) {
+                    Vec3 tilt_axis = Vec3{0, 1, 0}.cross(tip_dir.normalized());
+                    isl.ang_vel += tilt_axis * 0.22f;
+                }
+                continue;
+            }
+            float falloff = std::max(0.0f, 1.0f - dist / (radius * 1.55f));
             Vec3 dir = (dist > 1e-4f) ? (diff / dist) : Vec3{0, 1, 0};
-            float mass_damp = std::clamp(220.0f / std::max(40.0f, isl.mass), 0.18f, 1.35f);
-            isl.vel += (dir + Vec3{0, 0.25f, 0}).normalized() * (impulse_strength * falloff * mass_damp);
+            // True physical 1/mass impulse scaling (no artificial floor that would catapult heavy concrete floors!)
+            float mass_factor = std::min(1.25f, 110.0f / std::max(10.0f, isl.mass));
+            float up_lift = (isl.mass > 800.0f) ? 0.0f : 0.28f;
+            Vec3 push_dir = (dir + Vec3{0, up_lift, 0}).normalized();
+            if (isl.mass > 800.0f && push_dir.y > 0.0f) push_dir.y *= 0.06f;
+            isl.vel += push_dir * (impulse_strength * falloff * mass_factor);
             Vec3 lever = isl.pos - local_center;
-            Vec3 torque_dir = lever.cross(dir + Vec3{0, 0.4f, 0});
-            isl.ang_vel += torque_dir * (0.4f * falloff * mass_damp) + Vec3{next_rand_signed(), next_rand_signed(), next_rand_signed()} * (1.2f * mass_damp);
+            Vec3 torque_dir = lever.cross(push_dir);
+            isl.ang_vel += torque_dir * (0.24f * falloff * mass_factor)
+                        + Vec3{next_rand_signed(), next_rand_signed(), next_rand_signed()} * (0.8f * mass_factor);
         }
     }
 
@@ -1607,8 +1628,9 @@ void StructuralDestructionSolver::resolve_island_world_collisions(
             isl.vel += imp_n * isl.inv_mass;
             isl.ang_vel += world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, r.cross(imp_n));
 
-            if (j_n > out_max_impulse) {
-                out_max_impulse = j_n;
+            // Accumulate total slam impulse across all contacting corners (so heavy falling floors shatter on touchdown!)
+            out_max_impulse += j_n;
+            if (j_n > 0.0f) {
                 out_hit_point = pt;
             }
 
@@ -1696,63 +1718,84 @@ void StructuralDestructionSolver::resolve_island_pair_collisions_sat() {
             auto& b = islands_[j];
             if (!b.alive || (a.sleeping && b.sleeping)) continue;
 
-            // Fast bounding-sphere broadphase reject
+            // Broadphase sphere reject
             float r_sum = a.bounding_radius + b.bounding_radius;
             if ((b.pos - a.pos).length_sq() >= r_sum * r_sum) continue;
 
-            // Exact 3D SAT OBB-vs-OBB stacking narrowphase with angular impulse!
-            Vec3 n{0, 1, 0};
-            float pen = 0.0f;
-            Vec3 contact_pt{0, 0, 0};
-            if (!sat_obb_obb(a.pos, a.rot, a.local_half_extents, b.pos, b.rot, b.local_half_extents, n, pen, contact_pt)) {
-                continue;
-            }
+            // Exact PER-CHUNK SAT OBB-vs-OBB collision (critical for hollow/non-convex compound islands like an upper story
+            // so empty room interiors NEVER phantom-eject the 2nd floor upward when debris sits below!)
+            int contacts_resolved = 0;
+            for (uint32_t ca_idx : a.chunks) {
+                if (contacts_resolved >= 3) break;
+                const auto& ca = chunks_[ca_idx];
+                Vec3 pa = a.pos + a.rot.rotate(ca.island_local_pos);
+                Quat ra_q = (a.rot * ca.island_local_rot).normalized();
+                float ra_s = ca.half_extents.length();
 
-            Vec3 ra = contact_pt - a.pos;
-            Vec3 rb = contact_pt - b.pos;
-            Vec3 ran = ra.cross(n);
-            Vec3 rbn = rb.cross(n);
-            float wa = a.inv_mass + ran.dot(world_inv_inertia_mul(a.rot, a.inv_inertia_local, ran));
-            float wb = b.inv_mass + rbn.dot(world_inv_inertia_mul(b.rot, b.inv_inertia_local, rbn));
-            float w_sum = wa + wb;
-            if (w_sum <= 1e-8f) continue;
+                for (uint32_t cb_idx : b.chunks) {
+                    if (contacts_resolved >= 3) break;
+                    const auto& cb = chunks_[cb_idx];
+                    Vec3 pb = b.pos + b.rot.rotate(cb.island_local_pos);
+                    float rb_s = cb.half_extents.length();
+                    float sr = ra_s + rb_s;
+                    if ((pb - pa).length_sq() >= sr * sr) continue;
 
-            // Positional separation (weighted by inverse mass)
-            float corr = (pen * 0.72f) / (a.inv_mass + b.inv_mass);
-            if (!a.sleeping) a.pos -= n * (corr * a.inv_mass);
-            if (!b.sleeping) b.pos += n * (corr * b.inv_mass);
+                    Quat rb_q = (b.rot * cb.island_local_rot).normalized();
+                    Vec3 n{0, 1, 0};
+                    float pen = 0.0f;
+                    Vec3 contact_pt{0, 0, 0};
+                    if (!sat_obb_obb(pa, ra_q, ca.half_extents, pb, rb_q, cb.half_extents, n, pen, contact_pt)) {
+                        continue;
+                    }
 
-            Vec3 va = a.vel + a.ang_vel.cross(ra);
-            Vec3 vb = b.vel + b.ang_vel.cross(rb);
-            Vec3 rv = vb - va;
-            float vn = rv.dot(n);
-            if (vn < 0.0f) {
-                float e = (vn < -1.0f) ? 0.10f : 0.0f;
-                float jn = -(1.0f + e) * vn / w_sum;
-                Vec3 imp_n = n * jn;
-                if (!a.sleeping) {
-                    a.vel -= imp_n * a.inv_mass;
-                    a.ang_vel -= world_inv_inertia_mul(a.rot, a.inv_inertia_local, ra.cross(imp_n));
-                }
-                if (!b.sleeping) {
-                    b.vel += imp_n * b.inv_mass;
-                    b.ang_vel += world_inv_inertia_mul(b.rot, b.inv_inertia_local, rb.cross(imp_n));
-                }
+                    // Clamp per-substep depenetration so sudden overlap never catapults a heavy slab!
+                    float safe_pen = std::min(pen, 0.045f);
+                    Vec3 ra = contact_pt - a.pos;
+                    Vec3 rb = contact_pt - b.pos;
+                    Vec3 ran = ra.cross(n);
+                    Vec3 rbn = rb.cross(n);
+                    float wa = a.inv_mass + ran.dot(world_inv_inertia_mul(a.rot, a.inv_inertia_local, ran));
+                    float wb = b.inv_mass + rbn.dot(world_inv_inertia_mul(b.rot, b.inv_inertia_local, rbn));
+                    float w_sum = wa + wb;
+                    if (w_sum <= 1e-8f) continue;
 
-                // Friction so angular slabs wedge & pile up stably instead of sliding infinitely!
-                Vec3 vt = rv - n * vn;
-                float vt_len = vt.length();
-                if (vt_len > 1e-4f) {
-                    Vec3 t_dir = vt / vt_len;
-                    float jt = std::min(vt_len / std::max(1e-6f, w_sum), 0.65f * jn);
-                    Vec3 imp_t = t_dir * (-jt);
-                    if (!a.sleeping) a.vel -= imp_t * a.inv_mass;
-                    if (!b.sleeping) b.vel += imp_t * b.inv_mass;
-                }
+                    float corr = (safe_pen * 0.65f) / (a.inv_mass + b.inv_mass);
+                    if (!a.sleeping) a.pos -= n * (corr * a.inv_mass);
+                    if (!b.sleeping) b.pos += n * (corr * b.inv_mass);
 
-                if (vn < -0.6f) {
-                    a.sleeping = false; b.sleeping = false;
-                    a.sleep_timer = 0.0f; b.sleep_timer = 0.0f;
+                    Vec3 va = a.vel + a.ang_vel.cross(ra);
+                    Vec3 vb = b.vel + b.ang_vel.cross(rb);
+                    Vec3 rv = vb - va;
+                    float vn = rv.dot(n);
+                    if (vn < 0.0f) {
+                        float e = (vn < -1.2f) ? 0.08f : 0.0f;
+                        float jn = -(1.0f + e) * vn / w_sum;
+                        Vec3 imp_n = n * jn;
+                        if (!a.sleeping) {
+                            a.vel -= imp_n * a.inv_mass;
+                            a.ang_vel -= world_inv_inertia_mul(a.rot, a.inv_inertia_local, ra.cross(imp_n));
+                        }
+                        if (!b.sleeping) {
+                            b.vel += imp_n * b.inv_mass;
+                            b.ang_vel += world_inv_inertia_mul(b.rot, b.inv_inertia_local, rb.cross(imp_n));
+                        }
+
+                        Vec3 vt = rv - n * vn;
+                        float vt_len = vt.length();
+                        if (vt_len > 1e-4f) {
+                            Vec3 t_dir = vt / vt_len;
+                            float jt = std::min(vt_len / std::max(1e-6f, w_sum), 0.72f * jn);
+                            Vec3 imp_t = t_dir * (-jt);
+                            if (!a.sleeping) a.vel -= imp_t * a.inv_mass;
+                            if (!b.sleeping) b.vel += imp_t * b.inv_mass;
+                        }
+
+                        if (vn < -0.6f) {
+                            a.sleeping = false; b.sleeping = false;
+                            a.sleep_timer = 0.0f; b.sleep_timer = 0.0f;
+                        }
+                    }
+                    ++contacts_resolved;
                 }
             }
         }
@@ -1768,7 +1811,8 @@ void StructuralDestructionSolver::split_island_on_impact(
     auto& isl = islands_[island_idx];
     if (!isl.alive || isl.chunks.size() <= 1) return;
 
-    const float shatter_r = std::max(0.85f, isl.bounding_radius * 0.85f);
+    // Wide structural shockwave across a slamming floor/wall (breaks brittle brickwork wider than reinforced concrete!)
+    const float base_r = std::max(1.35f, isl.bounding_radius * 0.72f);
     uint32_t broken_internal = 0;
 
     std::vector<uint32_t> member_chunks = isl.chunks;
@@ -1785,12 +1829,19 @@ void StructuralDestructionSolver::split_island_on_impact(
             auto& b = bonds_[bi];
             if (b.broken) continue;
             Vec3 bp = (chunks_[b.chunk_a].pos + chunks_[b.chunk_b].pos) * 0.5f;
+            bool brittle = (chunks_[b.chunk_a].material == DestructionMaterialType::BRICK ||
+                            chunks_[b.chunk_b].material == DestructionMaterialType::BRICK);
+            float shatter_r = brittle ? (base_r * 1.35f) : base_r;
             if ((bp - hit_point).length() <= shatter_r) {
                 b.broken = true;
                 b.health = 0.0f;
                 b.contact_point = bp;
                 ++broken_internal;
-                emit_bond_break_debris(b, parent_vel * 0.4f + Vec3{0, 1.4f, 0});
+                // Crumble outward & slightly down — never pop skyward!
+                Vec3 out_dir = bp - hit_point;
+                out_dir.y = 0.0f;
+                out_dir = (out_dir.length_sq() > 1e-4f) ? out_dir.normalized() : Vec3{next_rand_signed(), 0, next_rand_signed()};
+                emit_bond_break_debris(b, out_dir * 1.4f + Vec3{0, 0.35f, 0});
             }
         }
     }
@@ -1834,10 +1885,13 @@ void StructuralDestructionSolver::split_island_on_impact(
                 q.push(v);
             }
         }
-        Vec3 scatter{next_rand_signed() * 1.4f, 0.7f, next_rand_signed() * 1.4f};
-        promote_component_to_island(sub, parent_vel * 0.55f + scatter, hit_point);
+        // Inherit heavy downward crushing momentum with gentle outward collapse spread (zero upward pop!)
+        Vec3 sub_vel{parent_vel.x * 0.45f + next_rand_signed() * 0.75f,
+                     std::min(0.25f, parent_vel.y * 0.45f),
+                     parent_vel.z * 0.45f + next_rand_signed() * 0.75f};
+        promote_component_to_island(sub, sub_vel, hit_point);
         if (!islands_.empty() && islands_.back().alive) {
-            islands_.back().ang_vel += parent_ang * 0.5f;
+            islands_.back().ang_vel += parent_ang * 0.4f;
         }
     }
 }
@@ -1890,6 +1944,22 @@ void StructuralDestructionSolver::step_island_physics(float dt) {
         }
 
         resolve_island_pair_collisions_sat();
+    }
+
+    // Crumble large heavy falling floor/wall clusters as they pancake into the lower rubble!
+    for (uint32_t ii = 0; ii < islands_.size(); ++ii) {
+        const auto& isl = islands_[ii];
+        if (!isl.alive || isl.sleeping || isl.chunks.size() <= 4) continue;
+        bool already_queued = false;
+        for (const auto& [qii, _p, _i] : pending_splits) if (qii == ii) { already_queued = true; break; }
+        if (already_queued) continue;
+        // If a massive compound floor/wall (e.g. >12 chunks) is collapsing under gravity, internal shear/impact fractures it progressively!
+        if (isl.age > 0.22f && (isl.pos.y < isl.bounding_radius * 0.92f || isl.chunks.size() > 16)) {
+            Vec3 crush_pt{isl.pos.x + next_rand_signed() * 0.4f,
+                          std::max(0.25f, isl.pos.y - isl.local_half_extents.y * 0.75f),
+                          isl.pos.z + next_rand_signed() * 0.4f};
+            pending_splits.emplace_back(ii, crush_pt, isl.mass * 2.5f);
+        }
     }
 
     for (const auto& [ii, hit_pt, imp] : pending_splits) {

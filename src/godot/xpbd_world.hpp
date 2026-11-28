@@ -78,7 +78,8 @@ public:
     // so they couple two-way with XPBDRagdoll3D, XPBDCloth3D, and XPBDFluid3D!
     void push_transient_colliders(
         const godot::Transform3D& node_to_world,
-        const std::vector<Collider>& local_colliders
+        const std::vector<Collider>& local_colliders,
+        uint64_t source_node_id = 0
     );
 
     // Two-way impulse feedback from XPBD nodes back to synced Godot RigidBody3D nodes
@@ -88,10 +89,12 @@ public:
     );
 
     // Transform world-space colliders (including prev pose, OBB rotation & velocity) into node-local space
+    // Optionally skips transient colliders owned by exclude_source_node_id to prevent self-collision!
     static void transform_colliders_to_local(
         const godot::Transform3D& inv_xform,
         const std::vector<Collider>& world_cols,
-        std::vector<Collider>& out_local
+        std::vector<Collider>& out_local,
+        uint64_t exclude_source_node_id = 0
     );
 
     void report_node_step_ms(double ms);

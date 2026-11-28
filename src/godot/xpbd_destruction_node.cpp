@@ -945,11 +945,13 @@ void XPBDDestructibleStructure3D::_physics_process(double delta) {
 
     XPBDWorld3D* world = XPBDWorld3D::find_world(this);
     Transform3D inv_xform = get_global_transform().affine_inverse();
+    const uint64_t self_id = get_instance_id();
     if (world) {
         Vector3 g = inv_xform.basis.xform(world->get_gravity());
         solver_->config().gravity = {g.x, g.y, g.z};
         solver_->config().max_active_physical_islands = world->profile().max_active_destruction_islands;
-        XPBDWorld3D::transform_colliders_to_local(inv_xform, world->colliders(), local_colliders_);
+        // CRITICAL: Exclude our own exported transient colliders so falling roofs NEVER collide with their own 1-frame-lagged ghost boxes!
+        XPBDWorld3D::transform_colliders_to_local(inv_xform, world->colliders(), local_colliders_, self_id);
     } else {
         local_colliders_.clear();
     }
@@ -978,7 +980,7 @@ void XPBDDestructibleStructure3D::_physics_process(double delta) {
             exported_colliders_.clear();
             solver_->export_active_colliders(exported_colliders_);
             if (!exported_colliders_.empty()) {
-                world->push_transient_colliders(get_global_transform(), exported_colliders_);
+                world->push_transient_colliders(get_global_transform(), exported_colliders_, self_id);
             }
         }
     }

@@ -333,6 +333,7 @@ struct alignas(16) Collider {
     // Linear velocity & two-way RigidBody3D coupling metadata
     Vec3 velocity{0, 0, 0};
     uint64_t body_instance_id = 0; // Non-zero when synced from a dynamic RigidBody3D
+    uint64_t source_node_id = 0;   // Non-zero for transient colliders exported by an XPBD node (prevents self-collision!)
     float feedback_scale = 0.35f;  // Scales two-way reaction impulse for stability
 
     GPUCollider to_gpu() const {

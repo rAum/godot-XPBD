@@ -208,7 +208,8 @@ bool XPBDWorld3D::extract_shape_collider(SyncedShapeEntry& entry, float dt) {
 
 void XPBDWorld3D::push_transient_colliders(
     const Transform3D& node_to_world,
-    const std::vector<Collider>& local_colliders
+    const std::vector<Collider>& local_colliders,
+    uint64_t source_node_id
 ) {
     if (local_colliders.empty()) return;
     constexpr size_t kMaxTransient = 48;
@@ -221,6 +222,7 @@ void XPBDWorld3D::push_transient_colliders(
     for (const auto& lc : local_colliders) {
         if (next_transient_colliders_.size() >= kMaxTransient) break;
         Collider wc = lc;
+        wc.source_node_id = source_node_id;
         Vector3 wp = node_to_world.xform(Vector3(lc.pos_a.x, lc.pos_a.y, lc.pos_a.z));
         Vector3 wv = node_to_world.basis.xform(Vector3(lc.velocity.x, lc.velocity.y, lc.velocity.z));
         wc.pos_a = {wp.x, wp.y, wp.z};
@@ -297,7 +299,8 @@ void XPBDWorld3D::apply_collider_feedback(
 void XPBDWorld3D::transform_colliders_to_local(
     const Transform3D& inv_xform,
     const std::vector<Collider>& world_cols,
-    std::vector<Collider>& out_local
+    std::vector<Collider>& out_local,
+    uint64_t exclude_source_node_id
 ) {
     Quaternion inv_q = inv_xform.basis.orthonormalized().get_rotation_quaternion();
     Quat iq{inv_q.x, inv_q.y, inv_q.z, inv_q.w};
@@ -311,8 +314,12 @@ void XPBDWorld3D::transform_colliders_to_local(
         }.normalized();
     };
 
-    out_local.resize(world_cols.size());
+    out_local.clear();
+    out_local.reserve(world_cols.size());
     for (size_t i = 0; i < world_cols.size(); ++i) {
+        if (exclude_source_node_id != 0 && world_cols[i].source_node_id == exclude_source_node_id) {
+            continue;
+        }
         Collider c = world_cols[i];
         Vector3 lv = inv_xform.basis.xform(Vector3(c.velocity.x, c.velocity.y, c.velocity.z));
         c.velocity = {lv.x, lv.y, lv.z};
@@ -346,7 +353,7 @@ void XPBDWorld3D::transform_colliders_to_local(
             c.rot = mul_quat(iq, c.rot);
             c.prev_rot = mul_quat(iq, c.prev_rot);
         }
-        out_local[i] = c;
+        out_local.push_back(c);
     }
 }
 

@@ -104,7 +104,7 @@ mesh = SubResource("8")
 
 [node name="BuildingBanner" type="XPBDCloth3D" parent="XPBDWorld3D"]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -0.1, 4.75, 1.48)
-backend = 1
+backend = 0
 grid_columns = 18
 grid_rows = 24
 cloth_width = 1.1

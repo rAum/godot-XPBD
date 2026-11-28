@@ -263,11 +263,11 @@ struct StructuralDestructionConfig {
     uint32_t substeps = 4;
     uint32_t equilibrium_iterations = 20;      // 6-DOF Primal-Dual force/moment relaxation iterations
     uint32_t max_active_physical_islands = 96; // Steam Deck safety cap; overflow demotes to visual debris!
-    uint32_t max_cascade_breaks_per_tick = 4;
-    float stress_cascade_rate = 2.6f;
+    uint32_t max_cascade_breaks_per_tick = 6;
+    float stress_cascade_rate = 5.5f; // Crisp progressive weight collapse (~0.25-0.45s groaning then rapid failure!)
     float load_scale = 1.0f;
     float cantilever_scale = 1.0f;
-    float impact_fracture_speed = 3.8f;
+    float impact_fracture_speed = 1.65f; // Heavy masonry/concrete compound islands crumble on ground/rubble slam!
     float linear_damping = 0.16f;
     float angular_damping = 0.36f;
     float max_linear_velocity = 28.0f;
