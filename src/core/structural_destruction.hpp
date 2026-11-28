@@ -1,6 +1,7 @@
 #pragma once
 
 #include "job_system.hpp"
+#include "voronoi_fracture.hpp"
 #include "xpbd_types.hpp"
 
 #include <cstdint>
@@ -9,24 +10,26 @@
 namespace xpbd {
 
 // -----------------------------------------------------------------------------
-// Hybrid Physical + Visual-Only Structural Destruction Engine
+// SOTA 3-Layer Hybrid Physical + Visual-Only Structural Destruction Engine
 //
-// Combines three tiers tuned for Steam Deck 60/90 FPS:
-//   Layer 1 (Physical Structural): Load-bearing chunks in a connectivity &
-//           top-down load-flow / cantilever stress graph. Detached clusters
-//           promote into Compound Rigid Body Islands (XPBD-RB style) that tip,
-//           collide, and shatter on heavy ground/wall impact.
-//   Layer 2 (Visual Ballistic Debris): Small/overflow chunks & bond-break chips
-//           emitted as DebrisSpawnRequest events for a pooled GPU/CPU MultiMesh
-//           debris system (zero inter-debris collision).
-//   Layer 3 (Visual-Only Riders): Cosmetic trim, window panes, barrel hoops,
-//           and roof shingles attached to a parent structural chunk with zero
-//           physics cost until their parent detaches or breaks.
+// Upgrades over classic block destruction:
+//   1. Exact 3D Half-Space Convex Voronoi Polyhedra (irregular jagged rubble,
+//      anisotropic wood splinters/staves, radial spiderweb glass shards, smooth
+//      zero-seam exterior normals + rough fractured interior cores)
+//   2. Iterative 6-DOF Primal-Dual Force & Moment Equilibrium Solver
+//      (true compression arches, cantilevers, Rankine/Mohr-Coulomb fracture,
+//      and ductile plastic yield for steel/rebar)
+//   3. Exact Convex-Hull Vertex World Contact + 3D SAT OBB-vs-OBB Island
+//      Stacking + Impact-Driven Sub-Fracture + Protruding Rebar Events
+//   4. Single-Draw-Call GPU Transform-Palette Export (16 floats/chunk RGBAF
+//      texture driving a unified ArrayMesh of all unique Voronoi polyhedra)
+//   5. Hybrid Layer-2 GPU Visual Debris + Layer-3 Visual-Only Riders +
+//      Steam Deck active-island budget spillover!
 // -----------------------------------------------------------------------------
 
 enum class ChunkRole : uint8_t {
     STRUCTURAL      = 0, // Load-bearing column/beam/wall/slab (highest physical priority)
-    PHYSICAL_DEBRIS = 1, // Medium physical chunk (barrel stave, brick, crate board)
+    PHYSICAL_DEBRIS = 1, // Medium physical chunk (barrel stave, masonry chunk, crate board)
     VISUAL_ONLY     = 2  // Cosmetic rider (window glass, barrel iron hoop, roof trim) -> Layer 2 on detach
 };
 
@@ -40,15 +43,16 @@ enum class DestructionMaterialType : uint8_t {
 
 struct DestructionMaterial {
     DestructionMaterialType type = DestructionMaterialType::CONCRETE;
-    float density = 2200.0f;            // kg/m^3
-    float compressive_strength = 45000.0f; // N/m^2 effective game-tuned structural limit
-    float tensile_strength = 6000.0f;      // N/m^2
-    float shear_strength = 14000.0f;       // N/m^2
-    float bending_strength = 18000.0f;     // N*m / m^2 cantilever torque resistance
+    float density = 2200.0f;               // kg/m^3
+    float compressive_strength = 520000.0f; // N/m^2
+    float tensile_strength = 65000.0f;      // N/m^2
+    float shear_strength = 140000.0f;       // N/m^2
+    float bending_strength = 160000.0f;     // N*m / m^2
+    float ductility = 0.0f;                 // 0 = brittle (brick/glass), >0 = plastic sag before snap (steel/rebar)
     float restitution = 0.12f;
     float friction = 0.65f;
     float color[4] = {0.62f, 0.60f, 0.56f, 1.0f};
-    uint8_t debris_burst_count = 6;     // Layer 2 visual chips per broken bond
+    uint8_t debris_burst_count = 6;
 
     static DestructionMaterial preset(DestructionMaterialType t) {
         DestructionMaterial m;
@@ -56,58 +60,63 @@ struct DestructionMaterial {
         switch (t) {
             case DestructionMaterialType::WOOD:
                 m.density = 620.0f;
-                m.compressive_strength = 160000.0f;
-                m.tensile_strength = 130000.0f;
-                m.shear_strength = 85000.0f;
-                m.bending_strength = 120000.0f;
+                m.compressive_strength = 420000.0f;
+                m.tensile_strength = 340000.0f;
+                m.shear_strength = 220000.0f;
+                m.bending_strength = 320000.0f;
+                m.ductility = 0.18f;
                 m.restitution = 0.22f;
                 m.friction = 0.58f;
-                m.color[0] = 0.58f; m.color[1] = 0.38f; m.color[2] = 0.21f; m.color[3] = 1.0f;
+                m.color[0] = 0.56f; m.color[1] = 0.36f; m.color[2] = 0.20f; m.color[3] = 1.0f;
                 m.debris_burst_count = 7;
                 break;
             case DestructionMaterialType::BRICK:
                 m.density = 1800.0f;
-                m.compressive_strength = 320000.0f;
-                m.tensile_strength = 35000.0f;
-                m.shear_strength = 85000.0f;
-                m.bending_strength = 95000.0f;
-                m.restitution = 0.10f;
-                m.friction = 0.72f;
-                m.color[0] = 0.68f; m.color[1] = 0.30f; m.color[2] = 0.22f; m.color[3] = 1.0f;
+                m.compressive_strength = 1350000.0f;
+                m.tensile_strength = 180000.0f;
+                m.shear_strength = 420000.0f;
+                m.bending_strength = 460000.0f;
+                m.ductility = 0.0f;
+                m.restitution = 0.09f;
+                m.friction = 0.76f;
+                m.color[0] = 0.66f; m.color[1] = 0.29f; m.color[2] = 0.21f; m.color[3] = 1.0f;
                 m.debris_burst_count = 6;
                 break;
             case DestructionMaterialType::CONCRETE:
                 m.density = 2400.0f;
-                m.compressive_strength = 520000.0f;
-                m.tensile_strength = 65000.0f;
-                m.shear_strength = 140000.0f;
-                m.bending_strength = 160000.0f;
-                m.restitution = 0.08f;
-                m.friction = 0.74f;
-                m.color[0] = 0.56f; m.color[1] = 0.57f; m.color[2] = 0.59f; m.color[3] = 1.0f;
+                m.compressive_strength = 2200000.0f;
+                m.tensile_strength = 340000.0f;
+                m.shear_strength = 680000.0f;
+                m.bending_strength = 780000.0f;
+                m.ductility = 0.12f; // Reinforced rebar gives brief crack/sag before snap
+                m.restitution = 0.07f;
+                m.friction = 0.78f;
+                m.color[0] = 0.62f; m.color[1] = 0.62f; m.color[2] = 0.63f; m.color[3] = 1.0f;
                 m.debris_burst_count = 8;
                 break;
             case DestructionMaterialType::STEEL:
                 m.density = 7600.0f;
-                m.compressive_strength = 1400000.0f;
-                m.tensile_strength = 1200000.0f;
-                m.shear_strength = 850000.0f;
-                m.bending_strength = 1050000.0f;
-                m.restitution = 0.28f;
+                m.compressive_strength = 4800000.0f;
+                m.tensile_strength = 4200000.0f;
+                m.shear_strength = 3000000.0f;
+                m.bending_strength = 3600000.0f;
+                m.ductility = 0.45f;
+                m.restitution = 0.26f;
                 m.friction = 0.45f;
-                m.color[0] = 0.30f; m.color[1] = 0.33f; m.color[2] = 0.37f; m.color[3] = 1.0f;
+                m.color[0] = 0.26f; m.color[1] = 0.29f; m.color[2] = 0.34f; m.color[3] = 1.0f;
                 m.debris_burst_count = 4;
                 break;
             case DestructionMaterialType::GLASS:
                 m.density = 2500.0f;
-                m.compressive_strength = 40000.0f;
-                m.tensile_strength = 6000.0f;
-                m.shear_strength = 8000.0f;
-                m.bending_strength = 6000.0f;
+                m.compressive_strength = 120000.0f;
+                m.tensile_strength = 18000.0f;
+                m.shear_strength = 24000.0f;
+                m.bending_strength = 18000.0f;
+                m.ductility = 0.0f;
                 m.restitution = 0.15f;
                 m.friction = 0.40f;
-                m.color[0] = 0.55f; m.color[1] = 0.78f; m.color[2] = 0.88f; m.color[3] = 0.75f;
-                m.debris_burst_count = 12;
+                m.color[0] = 0.56f; m.color[1] = 0.80f; m.color[2] = 0.92f; m.color[3] = 0.68f;
+                m.debris_burst_count = 10;
                 break;
         }
         return m;
@@ -115,12 +124,12 @@ struct DestructionMaterial {
 };
 
 enum ChunkFlags : uint16_t {
-    CHUNK_NONE          = 0,
-    CHUNK_GROUNDED      = 1 << 0, // Foundation / anchored to world
-    CHUNK_INDESTRUCTIBLE= 1 << 1, // Cannot be detached or destroyed
-    CHUNK_DYNAMIC       = 1 << 2, // Currently part of a moving DynamicIsland
-    CHUNK_DEMOTED       = 1 << 3, // Demoted to Layer 2 visual debris (no longer rendered in structure MM)
-    CHUNK_DESTROYED     = 1 << 4  // Vaporized/shattered into visual debris directly
+    CHUNK_NONE           = 0,
+    CHUNK_GROUNDED       = 1 << 0,
+    CHUNK_INDESTRUCTIBLE = 1 << 1,
+    CHUNK_DYNAMIC        = 1 << 2,
+    CHUNK_DEMOTED        = 1 << 3,
+    CHUNK_DESTROYED      = 1 << 4
 };
 
 struct DestructibleChunk {
@@ -128,23 +137,28 @@ struct DestructibleChunk {
     Quat rest_rot{0, 0, 0, 1};
     Vec3 half_extents{0.25f, 0.25f, 0.25f};
 
+    // Exact 3D Voronoi convex polyhedron geometry (local COM space)
+    ConvexPolyhedron geometry;
+
     // Live simulation transform (identical to rest while static/intact)
     Vec3 pos{0, 0, 0};
     Quat rot{0, 0, 0, 1};
 
     float mass = 50.0f;
-    float health = 1.0f;        // 1 = intact, <= 0 = shattered directly into visual debris
-    float stress_ratio = 0.0f;  // Max stress ratio across incident bonds (0..2+, for visual stress tint/shake)
+    float health = 1.0f;
+    float stress_ratio = 0.0f;
+    float plastic_sag = 0.0f; // Ductile sag (meters) on yielding concrete/steel before snap!
+    uint32_t cluster_id = 0;  // Hierarchical parent architectural element (e.g. Wall 2, Column 1)
 
     ChunkRole role = ChunkRole::STRUCTURAL;
     DestructionMaterialType material = DestructionMaterialType::CONCRETE;
     uint16_t flags = CHUNK_NONE;
 
-    int32_t parent_chunk = -1;  // For VISUAL_ONLY riders: follows this parent chunk with 0 physics cost!
+    int32_t parent_chunk = -1; // For VISUAL_ONLY riders
     Vec3 rider_local_pos{0, 0, 0};
     Quat rider_local_rot{0, 0, 0, 1};
 
-    int32_t island_index = -1;  // Index into active DynamicIsland array when CHUNK_DYNAMIC
+    int32_t island_index = -1;
     Vec3 island_local_pos{0, 0, 0};
     Quat island_local_rot{0, 0, 0, 1};
 
@@ -155,21 +169,25 @@ struct StructuralBond {
     uint32_t chunk_a = 0;
     uint32_t chunk_b = 0;
     Vec3 contact_point{0, 0, 0};
-    Vec3 contact_normal{0, 1, 0}; // Unit vector from A -> B
+    Vec3 contact_normal{0, 1, 0}; // Unit vector A -> B
     float contact_area = 0.25f;
 
-    float health = 1.0f;          // 1 = intact, <= 0 = snapped
-    float stress_ratio = 0.0f;    // Current static load / limit ratio (>1.0 => overloading)
+    float health = 1.0f;
+    float stress_ratio = 0.0f;
 
-    float max_compression = 25000.0f;
-    float max_tension = 5000.0f;
-    float max_shear = 12000.0f;
-    float max_bending = 16000.0f;
+    // Converged 6-DOF internal reaction force & moment solved by equilibrium solver
+    Vec3 solved_force{0, 0, 0};
+    Vec3 solved_moment{0, 0, 0};
+
+    float max_compression = 250000.0f;
+    float max_tension = 50000.0f;
+    float max_shear = 120000.0f;
+    float max_bending = 160000.0f;
     bool broken = false;
 };
 
 struct DynamicIsland {
-    Vec3 pos{0, 0, 0};            // World/node-local center of mass
+    Vec3 pos{0, 0, 0};
     Vec3 prev_pos{0, 0, 0};
     Vec3 vel{0, 0, 0};
 
@@ -180,19 +198,20 @@ struct DynamicIsland {
     float mass = 100.0f;
     float inv_mass = 0.01f;
     Vec3 inv_inertia_local{1.0f, 1.0f, 1.0f};
+    Vec3 local_half_extents{0.5f, 0.5f, 0.5f}; // Tight island OBB for SAT island-vs-island stacking!
     float bounding_radius = 0.5f;
-    float restitution = 0.12f;
-    float friction = 0.65f;
+    float restitution = 0.10f;
+    float friction = 0.72f;
 
     bool sleeping = false;
     float sleep_timer = 0.0f;
     float age = 0.0f;
     bool alive = true;
 
-    std::vector<uint32_t> chunks; // Member chunk indices (1 = single rigid chunk, >1 = compound cluster!)
+    std::vector<uint32_t> chunks;
 };
 
-// Layer 2 Visual-Only Debris emission event (consumed by DebrisPoolSolver / XPBDDebrisPool3D)
+// Layer 2 Visual-Only Debris emission event
 struct DebrisSpawnRequest {
     Vec3 pos{0, 0, 0};
     Vec3 vel{0, 0, 0};
@@ -206,7 +225,17 @@ struct DebrisSpawnRequest {
     DestructionMaterialType material = DestructionMaterialType::CONCRETE;
 };
 
-// Event emitted when a bond snaps or is heavily stressed (for audio/dust/VFX hooks in Godot)
+// Exposed bent rebar rod spawned when reinforced concrete structural bonds fracture
+struct RebarStub {
+    Vec3 pos{0, 0, 0};
+    Vec3 dir{0, 1, 0};
+    float length = 0.28f;
+    int32_t owner_chunk = -1; // Follows owner chunk transform (or hides if owner demoted)
+    Vec3 owner_local_pos{0, 0, 0};
+    Vec3 owner_local_dir{0, 1, 0};
+};
+
+// Gameplay / Audio / Volumetric Dust VFX event
 struct DestructionEvent {
     enum Type : uint8_t {
         BOND_BROKEN = 0,
@@ -221,17 +250,26 @@ struct DestructionEvent {
     DestructionMaterialType material = DestructionMaterialType::CONCRETE;
 };
 
+struct RaycastChunkHit {
+    bool hit = false;
+    uint32_t chunk_index = 0;
+    float distance = 1e30f;
+    Vec3 point{0, 0, 0};
+    Vec3 normal{0, 1, 0};
+};
+
 struct StructuralDestructionConfig {
     Vec3 gravity{0.0f, -9.81f, 0.0f};
     uint32_t substeps = 4;
+    uint32_t equilibrium_iterations = 20;      // 6-DOF Primal-Dual force/moment relaxation iterations
     uint32_t max_active_physical_islands = 96; // Steam Deck safety cap; overflow demotes to visual debris!
-    uint32_t max_cascade_breaks_per_tick = 3;  // Amortizes chain-reaction collapse across frames
-    float stress_cascade_rate = 2.8f;          // Health/sec drained per unit of (stress_ratio - 1.0)
-    float load_scale = 1.0f;                   // Multiplier on gravity load for tuning realism vs drama
-    float cantilever_scale = 1.0f;             // Multiplier on overhang bending torque
-    float impact_fracture_speed = 4.2f;        // Min island impact speed (m/s) to split compound islands
-    float linear_damping = 0.18f;
-    float angular_damping = 0.40f;
+    uint32_t max_cascade_breaks_per_tick = 4;
+    float stress_cascade_rate = 2.6f;
+    float load_scale = 1.0f;
+    float cantilever_scale = 1.0f;
+    float impact_fracture_speed = 3.8f;
+    float linear_damping = 0.16f;
+    float angular_damping = 0.36f;
     float max_linear_velocity = 28.0f;
     float max_angular_velocity = 22.0f;
     float sleep_linear_threshold = 0.08f;
@@ -240,15 +278,8 @@ struct StructuralDestructionConfig {
     bool enable_island_collisions = true;
     bool enable_stress_analysis = true;
     bool enable_stress_visual_jitter = true;
-    float ground_y = 0.0f;                     // Fallback floor plane Y if no explicit plane collider exists
-};
-
-struct RaycastChunkHit {
-    bool hit = false;
-    uint32_t chunk_index = 0;
-    float distance = 1e30f;
-    Vec3 point{0, 0, 0};
-    Vec3 normal{0, 1, 0};
+    bool enable_rebar_spawning = true;
+    float ground_y = 0.0f;
 };
 
 struct StructuralDestructionStats {
@@ -261,6 +292,7 @@ struct StructuralDestructionStats {
     uint32_t active_physical_islands = 0;
     uint32_t sleeping_islands = 0;
     uint32_t demoted_visual_chunks = 0;
+    uint32_t rebar_stubs = 0;
     uint32_t spawned_debris_this_step = 0;
     double analysis_ms = 0.0;
     double physics_ms = 0.0;
@@ -283,6 +315,32 @@ public:
         int32_t parent_chunk = -1
     );
 
+    uint32_t add_poly_chunk(
+        const ConvexPolyhedron& finalized_poly,
+        const Vec3& world_offset,
+        const Quat& rot,
+        DestructionMaterialType material,
+        ChunkRole role = ChunkRole::STRUCTURAL,
+        uint16_t flags = CHUNK_NONE,
+        int32_t parent_chunk = -1,
+        uint32_t cluster_id = 0
+    );
+
+    // Fracture a convex base shape into exact 3D Voronoi chunks + internal bonds in one call!
+    std::vector<uint32_t> add_voronoi_element(
+        const ConvexPolyhedron& base_shape,
+        const Vec3& world_offset,
+        uint32_t cell_count,
+        FracturePattern pattern,
+        DestructionMaterialType material,
+        ChunkRole role,
+        float ground_y_threshold,
+        float bond_strength_scale = 1.0f,
+        uint32_t rng_seed = 1337u,
+        uint32_t cluster_id = 0,
+        float bond_health = 1.0f
+    );
+
     uint32_t add_bond(
         uint32_t chunk_a,
         uint32_t chunk_b,
@@ -292,13 +350,10 @@ public:
         float strength_scale = 1.0f
     );
 
-    // Automatically detects adjacent physical chunks via OBB proximity + shared face area
-    // and generates StructuralBonds. Also links any VISUAL_ONLY chunk with parent_chunk < 0
-    // to its nearest physical neighbor.
     uint32_t auto_generate_bonds(float gap_tolerance = 0.06f, float strength_scale = 1.0f);
 
-    // Procedural presets (ready for barrels, crates, partial brick walls, and multi-story buildings!)
-    void build_wooden_barrel(const Vec3& origin = {0, 0, 0}, float radius = 0.36f, float height = 0.96f, uint32_t staves = 10);
+    // SOTA 3D Voronoi Procedural Presets!
+    void build_wooden_barrel(const Vec3& origin = {0, 0, 0}, float radius = 0.36f, float height = 0.96f, uint32_t staves = 14);
     void build_wooden_crate(const Vec3& origin = {0, 0, 0}, const Vec3& size = {0.95f, 0.95f, 0.95f});
     void build_brick_wall(const Vec3& origin = {0, 0, 0}, uint32_t cols = 8, uint32_t rows = 6, float brick_w = 0.55f, float brick_h = 0.28f, float brick_d = 0.26f);
     void build_multi_story_building(
@@ -309,30 +364,34 @@ public:
         float floor_height = 2.4f
     );
 
-    // Exact 3D ray-vs-OBB hit query across all visible chunks
+    // Exact 3D ray-vs-convex-polyhedron intersection across all visible Voronoi chunks
     RaycastChunkHit raycast(const Vec3& local_origin, const Vec3& local_dir, float max_dist = 100.0f) const;
 
-    // Damage & Demolition API (returns number of bonds broken)
+    // Damage & Demolition API
     uint32_t apply_blast(const Vec3& local_center, float radius, float impulse_strength, float damage = 1.6f);
     uint32_t apply_impact(const Vec3& local_point, const Vec3& impulse_vec, float radius, float damage = 1.25f);
 
-    // Check fast moving world colliders (e.g. cannonballs / RigidBody3Ds) hitting intact/static chunks
     uint32_t process_dynamic_collider_impacts(
         float min_trigger_speed = 4.5f,
         std::vector<ColliderImpulseFeedback>* out_feedback = nullptr
     );
 
-    // Force immediate connectivity & structural load pass (automatically called on dirty graph during step)
     void analyze_structure();
-
-    // Advance cascading stress failure + compound island rigid body physics
     void step(float dt);
 
-    // Export active physical islands as OBB colliders for two-way XPBDWorld3D coupling
     void export_active_colliders(std::vector<Collider>& out_colliders) const;
 
-    // Pack all live visible chunks into Godot 4 MultiMesh 3D+COLOR buffer (16 floats/instance)
-    // Demoted/destroyed chunks are packed with zero-scale matrices (1 draw call, zero realloc).
+    // Build ONE unified renderable mesh containing all unique jagged 3D Voronoi polyhedra!
+    void build_unified_chunk_mesh(
+        std::vector<PackedChunkVertex>& out_verts,
+        std::vector<uint32_t>& out_indices,
+        float uv_scale = 0.85f
+    ) const;
+
+    // Pack 4 x chunk_count RGBAF transform+stress palette texture (16 floats/chunk) for 1-draw-call GPU shader!
+    void pack_transform_palette_rgba32f(float* out_rgba) const;
+
+    // Legacy MultiMesh buffer packer (still supported for fallback/benchmarking)
     void pack_multimesh_buffer(float* out_floats, bool include_color = true, bool show_stress_tint = false) const;
 
     void set_colliders(const std::vector<Collider>& colliders) { colliders_ = colliders; }
@@ -346,22 +405,24 @@ public:
     std::vector<DestructibleChunk>& chunks() { return chunks_; }
     const std::vector<StructuralBond>& bonds() const { return bonds_; }
     const std::vector<DynamicIsland>& islands() const { return islands_; }
+    const std::vector<RebarStub>& rebar_stubs() const { return rebar_stubs_; }
 
-    // Drain Layer 2 visual debris requests & destruction events produced since last step/blast
     void drain_debris_requests(std::vector<DebrisSpawnRequest>& out);
     void drain_events(std::vector<DestructionEvent>& out);
 
 private:
     void rebuild_adjacency();
     void update_visual_riders();
-    void run_load_flow_analysis(const std::vector<int32_t>& depth, const std::vector<uint8_t>& grounded_reach);
+    void update_rebar_stubs();
+    void refresh_stats_counts();
+    void solve_6dof_equilibrium(const std::vector<int32_t>& depth, const std::vector<uint8_t>& grounded_reach);
     void step_stress_cascade(float dt);
     void promote_component_to_island(const std::vector<uint32_t>& comp, const Vec3& extra_impulse, const Vec3& impulse_origin);
     void demote_chunk_to_visual_debris(uint32_t chunk_idx, const Vec3& vel, const Vec3& ang_vel);
     void emit_bond_break_debris(const StructuralBond& b, const Vec3& blast_vel);
     void step_island_physics(float dt);
     void resolve_island_world_collisions(DynamicIsland& isl, float h, float& out_max_impulse, Vec3& out_hit_point);
-    void resolve_island_pair_collisions();
+    void resolve_island_pair_collisions_sat();
     void split_island_on_impact(uint32_t island_idx, const Vec3& hit_point, float impact_impulse);
     uint32_t active_physical_island_count() const;
     float next_rand_signed();
@@ -372,8 +433,9 @@ private:
 
     std::vector<DestructibleChunk> chunks_;
     std::vector<StructuralBond> bonds_;
-    std::vector<std::vector<uint32_t>> chunk_bonds_; // Adjacency: chunk idx -> bond indices
+    std::vector<std::vector<uint32_t>> chunk_bonds_;
     std::vector<DynamicIsland> islands_;
+    std::vector<RebarStub> rebar_stubs_;
     std::vector<Collider> colliders_;
 
     std::vector<DebrisSpawnRequest> pending_debris_;

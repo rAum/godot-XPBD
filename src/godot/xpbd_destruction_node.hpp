@@ -4,12 +4,17 @@
 #include "../core/structural_destruction.hpp"
 #include "../gpu/rd_debris_compute.hpp"
 
+#include <godot_cpp/classes/array_mesh.hpp>
+#include <godot_cpp/classes/image.hpp>
+#include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/material.hpp>
 #include <godot_cpp/classes/mesh.hpp>
 #include <godot_cpp/classes/node3d.hpp>
+#include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/variant/color.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/node_path.hpp>
+#include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/rid.hpp>
 #include <godot_cpp/variant/vector3.hpp>
@@ -213,7 +218,7 @@ public:
     }
     bool get_enable_stress_analysis() const { return enable_stress_analysis_; }
 
-    void set_show_stress_overlay(bool s) { show_stress_overlay_ = s; }
+    void set_show_stress_overlay(bool s);
     bool get_show_stress_overlay() const { return show_stress_overlay_; }
 
     void set_load_scale(float s) {
@@ -247,7 +252,9 @@ protected:
     static void _bind_methods();
 
 private:
-    void setup_multimesh(uint32_t count);
+    void setup_voronoi_mesh_and_palette();
+    void update_palette_texture();
+    void update_rebar_multimesh();
     void sync_visuals_and_debris();
     void update_intact_visibility();
     void free_rendering_resources();
@@ -273,9 +280,19 @@ private:
     godot::Ref<godot::Mesh> chunk_mesh_;
     godot::Ref<godot::Material> material_;
 
-    godot::RID multimesh_rid_;
+    // Single-draw-call unified Voronoi ArrayMesh + RGBAF GPU transform palette
+    godot::Ref<godot::ArrayMesh> unified_mesh_;
+    godot::Ref<godot::ShaderMaterial> voronoi_shader_mat_;
+    godot::Ref<godot::Image> palette_image_;
+    godot::Ref<godot::ImageTexture> palette_texture_;
+    godot::PackedByteArray palette_bytes_;
     godot::RID instance_rid_;
-    godot::PackedFloat32Array mm_buffer_;
+
+    // Exposed bent steel rebar rods MultiMesh (spawned on fractured concrete)
+    godot::Ref<godot::Mesh> rebar_rod_mesh_;
+    godot::RID rebar_mm_rid_;
+    godot::RID rebar_inst_rid_;
+    godot::PackedFloat32Array rebar_mm_buffer_;
 
     std::unique_ptr<StructuralDestructionSolver> solver_;
     std::vector<Collider> local_colliders_;

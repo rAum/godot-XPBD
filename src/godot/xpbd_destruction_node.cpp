@@ -2,19 +2,28 @@
 #include "xpbd_world.hpp"
 
 #include <godot_cpp/classes/box_mesh.hpp>
+#include <godot_cpp/classes/cylinder_mesh.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
+#include <godot_cpp/classes/resource_loader.hpp>
 #include <godot_cpp/classes/scene_tree.hpp>
+#include <godot_cpp/classes/shader.hpp>
 #include <godot_cpp/classes/standard_material3d.hpp>
 #include <godot_cpp/classes/world3d.hpp>
 #include <godot_cpp/core/class_db.hpp>
+#include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/callable.hpp>
+#include <godot_cpp/variant/packed_color_array.hpp>
+#include <godot_cpp/variant/packed_int32_array.hpp>
+#include <godot_cpp/variant/packed_vector2_array.hpp>
+#include <godot_cpp/variant/packed_vector3_array.hpp>
 #include <godot_cpp/variant/typed_array.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 using namespace godot;
 
@@ -33,6 +42,55 @@ inline float fast_rand_signed(uint32_t& state) {
 inline Quat basis_to_quat(const Basis& b) {
     Quaternion q = b.orthonormalized().get_rotation_quaternion();
     return Quat{q.x, q.y, q.z, q.w}.normalized();
+}
+
+Ref<ArrayMesh> build_jagged_debris_mesh(const Ref<Material>& override_mat) {
+    ConvexPolyhedron poly = make_jagged_debris_polyhedron(0xDEB41577u);
+    std::vector<PackedChunkVertex> verts;
+    std::vector<uint32_t> indices;
+    const float white[4] = {1, 1, 1, 1};
+    append_polyhedron_mesh(poly, 0u, white, 1.5f, verts, indices);
+
+    PackedVector3Array pos_arr;
+    PackedVector3Array norm_arr;
+    PackedVector2Array uv_arr;
+    PackedInt32Array idx_arr;
+    pos_arr.resize(static_cast<int64_t>(verts.size()));
+    norm_arr.resize(static_cast<int64_t>(verts.size()));
+    uv_arr.resize(static_cast<int64_t>(verts.size()));
+    idx_arr.resize(static_cast<int64_t>(indices.size()));
+
+    for (size_t i = 0; i < verts.size(); ++i) {
+        pos_arr[static_cast<int64_t>(i)] = Vector3(verts[i].pos.x, verts[i].pos.y, verts[i].pos.z);
+        norm_arr[static_cast<int64_t>(i)] = Vector3(verts[i].normal.x, verts[i].normal.y, verts[i].normal.z);
+        uv_arr[static_cast<int64_t>(i)] = Vector2(verts[i].u, verts[i].v);
+    }
+    for (size_t i = 0; i < indices.size(); ++i) {
+        idx_arr[static_cast<int64_t>(i)] = static_cast<int32_t>(indices[i]);
+    }
+
+    Array arrays;
+    arrays.resize(Mesh::ARRAY_MAX);
+    arrays[Mesh::ARRAY_VERTEX] = pos_arr;
+    arrays[Mesh::ARRAY_NORMAL] = norm_arr;
+    arrays[Mesh::ARRAY_TEX_UV] = uv_arr;
+    arrays[Mesh::ARRAY_INDEX] = idx_arr;
+
+    Ref<ArrayMesh> mesh;
+    mesh.instantiate();
+    mesh->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, arrays);
+
+    if (override_mat.is_valid()) {
+        mesh->surface_set_material(0, override_mat);
+    } else {
+        Ref<StandardMaterial3D> mat;
+        mat.instantiate();
+        mat->set_flag(BaseMaterial3D::FLAG_ALBEDO_FROM_VERTEX_COLOR, true);
+        mat->set_roughness(0.84f);
+        mat->set_metallic(0.06f);
+        mesh->surface_set_material(0, mat);
+    }
+    return mesh;
 }
 
 } // namespace
@@ -125,21 +183,9 @@ void XPBDDebrisPool3D::setup_multimesh(uint32_t count) {
     RenderingServer* rs = RenderingServer::get_singleton();
     if (!rs) return;
 
+    // Default to a true jagged fractured convex polyhedron mesh (NOT a boxy cube!)
     if (debris_mesh_.is_null()) {
-        Ref<BoxMesh> box;
-        box.instantiate();
-        box->set_size(Vector3(1.0f, 1.0f, 1.0f));
-        Ref<StandardMaterial3D> mat;
-        if (material_.is_valid()) {
-            box->set_material(material_);
-        } else {
-            mat.instantiate();
-            mat->set_flag(BaseMaterial3D::FLAG_ALBEDO_FROM_VERTEX_COLOR, true);
-            mat->set_roughness(0.76f);
-            mat->set_metallic(0.08f);
-            box->set_material(mat);
-        }
-        debris_mesh_ = box;
+        debris_mesh_ = build_jagged_debris_mesh(material_);
     }
 
     multimesh_rid_ = rs->multimesh_create();
@@ -147,7 +193,7 @@ void XPBDDebrisPool3D::setup_multimesh(uint32_t count) {
         multimesh_rid_,
         static_cast<int32_t>(count),
         RenderingServer::MULTIMESH_TRANSFORM_3D,
-        true,  // COLOR (16 floats/instance)
+        true,
         false,
         false
     );
@@ -311,7 +357,6 @@ void XPBDDebrisPool3D::_physics_process(double delta) {
         return;
     }
 
-    // Drain any unused GPU update queue so it doesn't grow in CPU mode
     std::vector<DebrisPoolSolver::SlotUpdate> discard;
     cpu_solver_->drain_gpu_spawn_updates(discard);
 
@@ -403,7 +448,7 @@ void XPBDDebrisPool3D::_bind_methods() {
 }
 
 // =============================================================================
-// XPBDDestructibleStructure3D
+// XPBDDestructibleStructure3D (SOTA Single-Draw-Call GPU-Palette Voronoi Mesh!)
 // =============================================================================
 
 XPBDDestructibleStructure3D::~XPBDDestructibleStructure3D() {
@@ -426,6 +471,14 @@ void XPBDDestructibleStructure3D::set_preset(int p) {
     }
 }
 
+void XPBDDestructibleStructure3D::set_show_stress_overlay(bool s) {
+    show_stress_overlay_ = s;
+    if (voronoi_shader_mat_.is_valid()) {
+        voronoi_shader_mat_->set_shader_parameter("stress_overlay", s ? 1.0f : 0.0f);
+    }
+    update_intact_visibility();
+}
+
 void XPBDDestructibleStructure3D::rebuild_structure() {
     free_rendering_resources();
 
@@ -441,7 +494,7 @@ void XPBDDestructibleStructure3D::rebuild_structure() {
 
     switch (preset_) {
         case PRESET_WOODEN_BARREL:
-            solver_->build_wooden_barrel({0, 0, 0}, barrel_radius_, barrel_height_, 10);
+            solver_->build_wooden_barrel({0, 0, 0}, barrel_radius_, barrel_height_, 14);
             break;
         case PRESET_BRICK_WALL:
             solver_->build_brick_wall({0, 0, 0}, static_cast<uint32_t>(wall_grid_.x), static_cast<uint32_t>(wall_grid_.y));
@@ -458,16 +511,46 @@ void XPBDDestructibleStructure3D::rebuild_structure() {
     }
 
     was_intact_ = true;
-    const uint32_t count = static_cast<uint32_t>(solver_->chunks().size());
-    if (count > 0) {
-        setup_multimesh(count);
-        mm_buffer_.resize(static_cast<int64_t>(count * 16u));
-        solver_->pack_multimesh_buffer(mm_buffer_.ptrw(), true, show_stress_overlay_);
-        if (RenderingServer::get_singleton() && multimesh_rid_.is_valid()) {
-            RenderingServer::get_singleton()->multimesh_set_buffer(multimesh_rid_, mm_buffer_);
-        }
+    if (!solver_->chunks().empty()) {
+        setup_voronoi_mesh_and_palette();
     }
     update_intact_visibility();
+}
+
+int XPBDDestructibleStructure3D::add_chunk(
+    const Vector3& local_pos,
+    const Vector3& half_extents,
+    int material_type,
+    int chunk_role,
+    bool grounded,
+    int parent_chunk
+) {
+    if (!solver_) {
+        XPBDWorld3D* world = XPBDWorld3D::find_world(this);
+        solver_ = std::make_unique<StructuralDestructionSolver>(world ? world->job_system() : nullptr);
+    }
+    auto mat = static_cast<DestructionMaterialType>(std::clamp(material_type, 0, 4));
+    auto role = static_cast<ChunkRole>(std::clamp(chunk_role, 0, 2));
+    uint16_t flags = grounded ? CHUNK_GROUNDED : CHUNK_NONE;
+    uint32_t id = solver_->add_chunk(
+        {local_pos.x, local_pos.y, local_pos.z},
+        Quat{},
+        {half_extents.x, half_extents.y, half_extents.z},
+        mat, role, flags, parent_chunk
+    );
+    return static_cast<int>(id);
+}
+
+int XPBDDestructibleStructure3D::build_bonds_auto(float gap_tolerance, float strength_scale) {
+    if (!solver_) return 0;
+    uint32_t bonds = solver_->auto_generate_bonds(gap_tolerance, strength_scale);
+    solver_->analyze_structure();
+    if (!solver_->chunks().empty()) {
+        free_rendering_resources();
+        setup_voronoi_mesh_and_palette();
+    }
+    update_intact_visibility();
+    return static_cast<int>(bonds);
 }
 
 int XPBDDestructibleStructure3D::import_chunks_from_node(
@@ -493,6 +576,7 @@ int XPBDDestructibleStructure3D::import_chunks_from_node(
     std::vector<Node*> stack;
     stack.push_back(source_root);
     int imported = 0;
+    uint32_t seed_ctr = 0xAA001100u;
 
     while (!stack.empty()) {
         Node* cur = stack.back();
@@ -515,19 +599,25 @@ int XPBDDestructibleStructure3D::import_chunks_from_node(
             std::max(0.015f, local_aabb.size.y * std::abs(sc.y) * 0.5f),
             std::max(0.015f, local_aabb.size.z * std::abs(sc.z) * 0.5f)
         );
-        Quat rot = basis_to_quat(rel.basis);
 
         String lname = mi->get_name().to_lower();
         DestructionMaterialType mat = base_mat;
         ChunkRole role = ChunkRole::STRUCTURAL;
+        FracturePattern pat = FracturePattern::ISOTROPIC;
+        uint32_t sub_cells = 4u;
+
         if (lname.contains("glass") || lname.contains("window")) {
             mat = DestructionMaterialType::GLASS;
             role = ChunkRole::VISUAL_ONLY;
+            pat = FracturePattern::RADIAL_SHARDS;
+            sub_cells = 6u;
         } else if (lname.contains("visual") || lname.contains("trim") || lname.contains("hoop") || lname.contains("shingle")) {
             role = ChunkRole::VISUAL_ONLY;
+            sub_cells = 1u;
         } else if (lname.contains("wood") || lname.contains("plank") || lname.contains("stave")) {
             mat = DestructionMaterialType::WOOD;
             role = ChunkRole::PHYSICAL_DEBRIS;
+            pat = FracturePattern::WOOD_SPLINTER;
         } else if (lname.contains("brick") || lname.contains("wall")) {
             mat = DestructionMaterialType::BRICK;
             role = ChunkRole::PHYSICAL_DEBRIS;
@@ -536,11 +626,13 @@ int XPBDDestructibleStructure3D::import_chunks_from_node(
             role = ChunkRole::STRUCTURAL;
         }
 
-        bool is_grounded = (center.y - he.y) <= ground_epsilon || lname.contains("ground") || lname.contains("foundation");
-        uint16_t flags = (is_grounded && role != ChunkRole::VISUAL_ONLY) ? CHUNK_GROUNDED : CHUNK_NONE;
-
-        solver_->add_chunk({center.x, center.y, center.z}, rot, {he.x, he.y, he.z}, mat, role, flags, -1);
-        ++imported;
+        // Auto-fracture each imported kitbash element into jagged Voronoi polyhedra!
+        ConvexPolyhedron box = make_convex_box({he.x, he.y, he.z});
+        auto ids = solver_->add_voronoi_element(
+            box, {center.x, center.y, center.z}, sub_cells, pat, mat, role,
+            ground_epsilon, strength_scale, seed_ctr++
+        );
+        imported += static_cast<int>(ids.size());
     }
 
     source_root->set_visible(false);
@@ -581,91 +673,168 @@ Dictionary XPBDDestructibleStructure3D::raycast_world(
     return d;
 }
 
-int XPBDDestructibleStructure3D::add_chunk(
-    const Vector3& local_pos,
-    const Vector3& half_extents,
-    int material_type,
-    int chunk_role,
-    bool grounded,
-    int parent_chunk
-) {
-    if (!solver_) {
-        XPBDWorld3D* world = XPBDWorld3D::find_world(this);
-        solver_ = std::make_unique<StructuralDestructionSolver>(world ? world->job_system() : nullptr);
-    }
-    auto mat = static_cast<DestructionMaterialType>(std::clamp(material_type, 0, 4));
-    auto role = static_cast<ChunkRole>(std::clamp(chunk_role, 0, 2));
-    uint16_t flags = grounded ? CHUNK_GROUNDED : CHUNK_NONE;
-    uint32_t id = solver_->add_chunk(
-        {local_pos.x, local_pos.y, local_pos.z},
-        Quat{},
-        {half_extents.x, half_extents.y, half_extents.z},
-        mat, role, flags, parent_chunk
-    );
-    return static_cast<int>(id);
-}
-
-int XPBDDestructibleStructure3D::build_bonds_auto(float gap_tolerance, float strength_scale) {
-    if (!solver_) return 0;
-    uint32_t bonds = solver_->auto_generate_bonds(gap_tolerance, strength_scale);
-    solver_->analyze_structure();
-
-    const uint32_t count = static_cast<uint32_t>(solver_->chunks().size());
-    if (count > 0) {
-        free_rendering_resources();
-        setup_multimesh(count);
-        mm_buffer_.resize(static_cast<int64_t>(count * 16u));
-        solver_->pack_multimesh_buffer(mm_buffer_.ptrw(), true, show_stress_overlay_);
-        if (RenderingServer::get_singleton() && multimesh_rid_.is_valid()) {
-            RenderingServer::get_singleton()->multimesh_set_buffer(multimesh_rid_, mm_buffer_);
-        }
-    }
-    update_intact_visibility();
-    return static_cast<int>(bonds);
-}
-
-void XPBDDestructibleStructure3D::setup_multimesh(uint32_t count) {
+void XPBDDestructibleStructure3D::setup_voronoi_mesh_and_palette() {
     RenderingServer* rs = RenderingServer::get_singleton();
-    if (!rs || count == 0) return;
+    if (!rs || !solver_ || solver_->chunks().empty()) return;
 
-    if (chunk_mesh_.is_null()) {
-        Ref<BoxMesh> box;
-        box.instantiate();
-        box->set_size(Vector3(1.0f, 1.0f, 1.0f));
-        if (material_.is_valid()) {
-            box->set_material(material_);
-        } else {
-            Ref<StandardMaterial3D> mat;
-            mat.instantiate();
-            mat->set_flag(BaseMaterial3D::FLAG_ALBEDO_FROM_VERTEX_COLOR, true);
-            mat->set_roughness(0.78f);
-            mat->set_metallic(0.06f);
-            box->set_material(mat);
-        }
-        chunk_mesh_ = box;
+    const uint32_t chunk_count = static_cast<uint32_t>(solver_->chunks().size());
+
+    // 1. Build ONE unified ArrayMesh holding every unique jagged 3D Voronoi polyhedron!
+    std::vector<PackedChunkVertex> verts;
+    std::vector<uint32_t> indices;
+    solver_->build_unified_chunk_mesh(verts, indices, 0.85f);
+    if (verts.empty() || indices.empty()) return;
+
+    PackedVector3Array pos_arr;
+    PackedVector3Array norm_arr;
+    PackedVector2Array uv_arr;
+    PackedVector2Array uv2_arr;
+    PackedColorArray col_arr;
+    PackedInt32Array idx_arr;
+
+    pos_arr.resize(static_cast<int64_t>(verts.size()));
+    norm_arr.resize(static_cast<int64_t>(verts.size()));
+    uv_arr.resize(static_cast<int64_t>(verts.size()));
+    uv2_arr.resize(static_cast<int64_t>(verts.size()));
+    col_arr.resize(static_cast<int64_t>(verts.size()));
+    idx_arr.resize(static_cast<int64_t>(indices.size()));
+
+    for (size_t i = 0; i < verts.size(); ++i) {
+        const auto& v = verts[i];
+        int64_t k = static_cast<int64_t>(i);
+        pos_arr[k] = Vector3(v.pos.x, v.pos.y, v.pos.z);
+        norm_arr[k] = Vector3(v.normal.x, v.normal.y, v.normal.z);
+        uv_arr[k] = Vector2(v.u, v.v);
+        uv2_arr[k] = Vector2(static_cast<float>(v.chunk_id) + 0.5f, v.is_interior);
+        col_arr[k] = Color(v.color[0], v.color[1], v.color[2], v.color[3]);
+    }
+    for (size_t i = 0; i < indices.size(); ++i) {
+        idx_arr[static_cast<int64_t>(i)] = static_cast<int32_t>(indices[i]);
     }
 
-    multimesh_rid_ = rs->multimesh_create();
-    rs->multimesh_allocate_data(
-        multimesh_rid_,
-        static_cast<int32_t>(count),
-        RenderingServer::MULTIMESH_TRANSFORM_3D,
-        true,
-        false,
-        false
+    Array arrays;
+    arrays.resize(Mesh::ARRAY_MAX);
+    arrays[Mesh::ARRAY_VERTEX] = pos_arr;
+    arrays[Mesh::ARRAY_NORMAL] = norm_arr;
+    arrays[Mesh::ARRAY_TEX_UV] = uv_arr;
+    arrays[Mesh::ARRAY_TEX_UV2] = uv2_arr;
+    arrays[Mesh::ARRAY_COLOR] = col_arr;
+    arrays[Mesh::ARRAY_INDEX] = idx_arr;
+
+    unified_mesh_.instantiate();
+    unified_mesh_->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, arrays);
+    // Generous custom AABB so GPU-displaced falling chunks are never frustum-culled!
+    unified_mesh_->set_custom_aabb(godot::AABB(Vector3(-28.0f, -6.0f, -28.0f), Vector3(56.0f, 36.0f, 56.0f)));
+
+    // 2. Allocate tiny 4 x chunk_count RGBAF GPU transform+stress palette texture
+    palette_bytes_.resize(static_cast<int64_t>(chunk_count * 16u * sizeof(float)));
+    solver_->pack_transform_palette_rgba32f(reinterpret_cast<float*>(palette_bytes_.ptrw()));
+    palette_image_ = Image::create_from_data(
+        4, static_cast<int32_t>(chunk_count), false, Image::FORMAT_RGBAF, palette_bytes_
     );
-    rs->multimesh_set_mesh(multimesh_rid_, chunk_mesh_->get_rid());
-    rs->multimesh_set_custom_aabb(
-        multimesh_rid_,
-        godot::AABB(Vector3(-30.0f, -5.0f, -30.0f), Vector3(60.0f, 40.0f, 60.0f))
-    );
+    palette_texture_ = ImageTexture::create_from_image(palette_image_);
+
+    // 3. Bind SOTA procedural exterior/interior PBR Voronoi shader
+    String sh_path = FileAccess::file_exists("res://addons/xpbd_physics/shaders/xpbd_voronoi_structure.gdshader")
+        ? String("res://addons/xpbd_physics/shaders/xpbd_voronoi_structure.gdshader")
+        : String("res://shaders/xpbd_voronoi_structure.gdshader");
+    Ref<Shader> shader = ResourceLoader::get_singleton()->load(sh_path);
+    voronoi_shader_mat_.instantiate();
+    if (shader.is_valid()) {
+        voronoi_shader_mat_->set_shader(shader);
+        voronoi_shader_mat_->set_shader_parameter("chunk_palette", palette_texture_);
+        voronoi_shader_mat_->set_shader_parameter("stress_overlay", show_stress_overlay_ ? 1.0f : 0.0f);
+    }
+    unified_mesh_->surface_set_material(0, material_.is_valid() ? material_ : Ref<Material>(voronoi_shader_mat_));
 
     instance_rid_ = rs->instance_create();
-    rs->instance_set_base(instance_rid_, multimesh_rid_);
+    rs->instance_set_base(instance_rid_, unified_mesh_->get_rid());
     if (get_world_3d().is_valid()) {
         rs->instance_set_scenario(instance_rid_, get_world_3d()->get_scenario());
     }
     rs->instance_set_transform(instance_rid_, get_global_transform());
+
+    // 4. Setup lightweight MultiMesh for exposed bent Steel Rebar Rods (up to 96 rods, 1 draw call)
+    constexpr int32_t kMaxRebar = 96;
+    if (rebar_rod_mesh_.is_null()) {
+        Ref<CylinderMesh> rod;
+        rod.instantiate();
+        rod->set_top_radius(0.015f);
+        rod->set_bottom_radius(0.015f);
+        rod->set_height(1.0f);
+        rod->set_radial_segments(6);
+        Ref<StandardMaterial3D> rmat;
+        rmat.instantiate();
+        rmat->set_albedo(Color(0.32f, 0.23f, 0.19f)); // Dark oxidized steel rebar
+        rmat->set_metallic(0.82f);
+        rmat->set_roughness(0.42f);
+        rod->set_material(rmat);
+        rebar_rod_mesh_ = rod;
+    }
+
+    rebar_mm_rid_ = rs->multimesh_create();
+    rs->multimesh_allocate_data(rebar_mm_rid_, kMaxRebar, RenderingServer::MULTIMESH_TRANSFORM_3D, false, false, false);
+    rs->multimesh_set_mesh(rebar_mm_rid_, rebar_rod_mesh_->get_rid());
+    rs->multimesh_set_custom_aabb(rebar_mm_rid_, godot::AABB(Vector3(-24.0f, -4.0f, -24.0f), Vector3(48.0f, 32.0f, 48.0f)));
+    rebar_mm_buffer_.resize(kMaxRebar * 12);
+    for (int32_t i = 0; i < kMaxRebar; ++i) {
+        for (int k = 0; k < 12; ++k) rebar_mm_buffer_[i * 12 + k] = 0.0f;
+        rebar_mm_buffer_[i * 12 + 7] = -1000.0f;
+    }
+    rs->multimesh_set_buffer(rebar_mm_rid_, rebar_mm_buffer_);
+
+    rebar_inst_rid_ = rs->instance_create();
+    rs->instance_set_base(rebar_inst_rid_, rebar_mm_rid_);
+    if (get_world_3d().is_valid()) {
+        rs->instance_set_scenario(rebar_inst_rid_, get_world_3d()->get_scenario());
+    }
+    rs->instance_set_transform(rebar_inst_rid_, get_global_transform());
+    rs->instance_set_visible(rebar_inst_rid_, false);
+}
+
+void XPBDDestructibleStructure3D::update_palette_texture() {
+    if (!solver_ || palette_image_.is_null() || palette_texture_.is_null()) return;
+    const uint32_t n = static_cast<uint32_t>(solver_->chunks().size());
+    if (n == 0) return;
+    if (static_cast<size_t>(palette_bytes_.size()) != n * 16u * sizeof(float)) return;
+
+    solver_->pack_transform_palette_rgba32f(reinterpret_cast<float*>(palette_bytes_.ptrw()));
+    palette_image_->set_data(4, static_cast<int32_t>(n), false, Image::FORMAT_RGBAF, palette_bytes_);
+    palette_texture_->update(palette_image_);
+}
+
+void XPBDDestructibleStructure3D::update_rebar_multimesh() {
+    RenderingServer* rs = RenderingServer::get_singleton();
+    if (!rs || !solver_ || !rebar_mm_rid_.is_valid() || !rebar_inst_rid_.is_valid()) return;
+
+    const auto& stubs = solver_->rebar_stubs();
+    if (stubs.empty()) {
+        rs->instance_set_visible(rebar_inst_rid_, false);
+        return;
+    }
+    rs->instance_set_visible(rebar_inst_rid_, true);
+    const size_t max_r = static_cast<size_t>(rebar_mm_buffer_.size() / 12);
+    float* dst_base = rebar_mm_buffer_.ptrw();
+
+    for (size_t i = 0; i < max_r; ++i) {
+        float* dst = dst_base + i * 12;
+        if (i >= stubs.size() || stubs[i].length <= 0.01f) {
+            for (int k = 0; k < 12; ++k) dst[k] = 0.0f;
+            dst[7] = -1000.0f;
+            continue;
+        }
+        const auto& s = stubs[i];
+        Vec3 y_axis = s.dir.normalized();
+        Vec3 ref = (std::abs(y_axis.x) < 0.9f) ? Vec3{1, 0, 0} : Vec3{0, 0, 1};
+        Vec3 z_axis = ref.cross(y_axis).normalized();
+        Vec3 x_axis = y_axis.cross(z_axis).normalized();
+        Vec3 center = s.pos + y_axis * (s.length * 0.45f);
+
+        dst[0] = x_axis.x; dst[1] = y_axis.x * s.length; dst[2]  = z_axis.x; dst[3]  = center.x;
+        dst[4] = x_axis.y; dst[5] = y_axis.y * s.length; dst[6]  = z_axis.y; dst[7]  = center.y;
+        dst[8] = x_axis.z; dst[9] = y_axis.z * s.length; dst[10] = z_axis.z; dst[11] = center.z;
+    }
+    rs->multimesh_set_buffer(rebar_mm_rid_, rebar_mm_buffer_);
 }
 
 void XPBDDestructibleStructure3D::update_intact_visibility() {
@@ -681,7 +850,6 @@ void XPBDDestructibleStructure3D::update_intact_visibility() {
         intact_node->set_visible(intact);
     }
     if (RenderingServer::get_singleton() && instance_rid_.is_valid()) {
-        // Hide fractured MultiMesh while intact if an artist intact mesh is provided (Tier-0 optimization!)
         RenderingServer::get_singleton()->instance_set_visible(instance_rid_, !intact || show_stress_overlay_);
     }
 }
@@ -726,7 +894,6 @@ int XPBDDestructibleStructure3D::apply_impact(
 void XPBDDestructibleStructure3D::sync_visuals_and_debris() {
     if (!solver_) return;
 
-    // 1. Intact -> Fractured transition signal + Tier-0 swap
     if (was_intact_ && !solver_->is_intact()) {
         was_intact_ = false;
         update_intact_visibility();
@@ -735,7 +902,6 @@ void XPBDDestructibleStructure3D::sync_visuals_and_debris() {
         update_intact_visibility();
     }
 
-    // 2. Forward Layer-2 visual debris spawns to shared XPBDDebrisPool3D!
     scratch_debris_.clear();
     solver_->drain_debris_requests(scratch_debris_);
     if (!scratch_debris_.empty()) {
@@ -744,7 +910,6 @@ void XPBDDestructibleStructure3D::sync_visuals_and_debris() {
         }
     }
 
-    // 3. Emit Godot gameplay/audio/VFX signals for snapped bonds & stress creaks
     scratch_events_.clear();
     solver_->drain_events(scratch_events_);
     const Transform3D gx = get_global_transform();
@@ -765,22 +930,17 @@ void XPBDDestructibleStructure3D::sync_visuals_and_debris() {
         }
     }
 
-    // 4. Update single-draw-call chunk MultiMesh buffer
-    if (RenderingServer::get_singleton() && multimesh_rid_.is_valid() && !solver_->chunks().empty()) {
-        if (static_cast<size_t>(mm_buffer_.size()) != solver_->chunks().size() * 16u) {
-            mm_buffer_.resize(static_cast<int64_t>(solver_->chunks().size() * 16u));
-        }
-        solver_->pack_multimesh_buffer(mm_buffer_.ptrw(), true, show_stress_overlay_);
-        RenderingServer::get_singleton()->multimesh_set_buffer(multimesh_rid_, mm_buffer_);
-    }
+    update_palette_texture();
+    update_rebar_multimesh();
 }
 
 void XPBDDestructibleStructure3D::_physics_process(double delta) {
     if (Engine::get_singleton()->is_editor_hint() || !solver_) return;
 
     RenderingServer* rs = RenderingServer::get_singleton();
-    if (rs && instance_rid_.is_valid()) {
-        rs->instance_set_transform(instance_rid_, get_global_transform());
+    if (rs) {
+        if (instance_rid_.is_valid()) rs->instance_set_transform(instance_rid_, get_global_transform());
+        if (rebar_inst_rid_.is_valid()) rs->instance_set_transform(rebar_inst_rid_, get_global_transform());
     }
 
     XPBDWorld3D* world = XPBDWorld3D::find_world(this);
@@ -795,7 +955,6 @@ void XPBDDestructibleStructure3D::_physics_process(double delta) {
     }
     solver_->set_colliders(local_colliders_);
 
-    // Check high-speed RigidBody3D / cannonball impacts even while intact!
     if (auto_collider_impacts_ && !local_colliders_.empty()) {
         collider_feedback_.clear();
         uint32_t hit_broken = solver_->process_dynamic_collider_impacts(impact_trigger_speed_, &collider_feedback_);
@@ -807,12 +966,8 @@ void XPBDDestructibleStructure3D::_physics_process(double delta) {
         }
     }
 
-    // Tier-0 zero-cost fast path: untouched intact structure skips rigid-body island physics!
+    // Tier-0 zero-cost fast path: untouched intact structures skip physics & GPU texture uploads!
     if (solver_->is_intact()) {
-        if (show_stress_overlay_ && rs && multimesh_rid_.is_valid()) {
-            solver_->pack_multimesh_buffer(mm_buffer_.ptrw(), true, true);
-            rs->multimesh_set_buffer(multimesh_rid_, mm_buffer_);
-        }
         return;
     }
 
@@ -845,6 +1000,7 @@ Dictionary XPBDDestructibleStructure3D::get_stats() const {
     d["active_islands"] = st.active_physical_islands;
     d["sleeping_islands"] = st.sleeping_islands;
     d["demoted_visual"] = st.demoted_visual_chunks;
+    d["rebar_stubs"] = st.rebar_stubs;
     d["analysis_ms"] = st.analysis_ms;
     d["physics_ms"] = st.physics_ms;
     d["total_ms"] = st.total_ms;
@@ -855,8 +1011,13 @@ void XPBDDestructibleStructure3D::free_rendering_resources() {
     RenderingServer* rs = RenderingServer::get_singleton();
     if (rs) {
         if (instance_rid_.is_valid()) { rs->free_rid(instance_rid_); instance_rid_ = RID(); }
-        if (multimesh_rid_.is_valid()) { rs->free_rid(multimesh_rid_); multimesh_rid_ = RID(); }
+        if (rebar_inst_rid_.is_valid()) { rs->free_rid(rebar_inst_rid_); rebar_inst_rid_ = RID(); }
+        if (rebar_mm_rid_.is_valid()) { rs->free_rid(rebar_mm_rid_); rebar_mm_rid_ = RID(); }
     }
+    unified_mesh_.unref();
+    voronoi_shader_mat_.unref();
+    palette_image_.unref();
+    palette_texture_.unref();
 }
 
 void XPBDDestructibleStructure3D::_bind_methods() {

@@ -22,55 +22,164 @@ var _stress_overlay: bool = false
 var _pillar_stage: int = 0
 var _flash_energy: float = 0.0
 var _shake_amp: float = 0.0
-var _cam_base_pos: Vector3 = Vector3(2.2, 4.3, 11.4)
-var _cam_yaw: float = 0.0
+var _cam_base_pos: Vector3 = Vector3(1.8, 3.9, 10.6)
 var _time: float = 0.0
 
-# Optional automated capture mode (`-- --capture-frames=/abs/dir`) for GIF/screenshot verification
+# Lightweight pooled volumetric dust clouds (soft billowing puffs on blast & collapse!)
+const MAX_DUST := 96
+var _dust_mm: MultiMeshInstance3D
+var _dust_pos: PackedVector3Array = PackedVector3Array()
+var _dust_vel: PackedVector3Array = PackedVector3Array()
+var _dust_age: PackedFloat32Array = PackedFloat32Array()
+var _dust_life: PackedFloat32Array = PackedFloat32Array()
+var _dust_size: PackedFloat32Array = PackedFloat32Array()
+var _dust_cursor: int = 0
+
 var _capture_dir: String = ""
 var _capture_frame: int = 0
 var _demo_step: int = 0
 
 func _ready() -> void:
 	_setup_materials()
+	_setup_volumetric_dust_pool()
 	_build_kitbash_arch()
 	_build_guard_ragdoll()
 
-	world.wind = Vector3(1.8, 0.15, 0.9)
+	world.wind = Vector3(1.9, 0.15, 0.9)
 	world.scan_group_colliders(&"xpbd_collider")
 
 	_structures = [barrel_a, barrel_b, crate_a, brick_wall, building, kitbash_arch]
 	for s in _structures:
 		s.stress_warning.connect(_on_stress_warning)
+		s.bond_broken.connect(_on_bond_broken)
 		s.island_detached.connect(_on_island_detached)
 
-	# Parse optional automated demo capture argument
 	for arg in OS.get_cmdline_user_args():
 		if arg.begins_with("--capture-frames="):
 			_capture_dir = arg.trim_prefix("--capture-frames=")
 			DirAccess.make_dir_recursive_absolute(_capture_dir)
 
 func _setup_materials() -> void:
-	# Subtle procedural checkerboard floor so debris depth & motion read crisply
-	var floor_mat := StandardMaterial3D.new()
-	floor_mat.albedo_color = Color(0.24, 0.26, 0.29)
-	floor_mat.roughness = 0.88
+	# Procedural concrete courtyard paving tiles shader (grounds shadows & rubble crisply!)
+	var floor_shader := Shader.new()
+	floor_shader.code = """
+shader_type spatial;
+varying vec3 wp;
+float h21(vec2 p) { p = fract(p * vec2(127.1, 311.7)); p += dot(p, p + 34.5); return fract(p.x * p.y); }
+void vertex() { wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz; }
+void fragment() {
+    vec2 tile = wp.xz * 0.5;
+    vec2 id = floor(tile);
+    vec2 f = fract(tile);
+    float seam = smoothstep(0.015, 0.04, f.x) * smoothstep(0.015, 0.04, f.y)
+               * smoothstep(0.015, 0.04, 1.0 - f.x) * smoothstep(0.015, 0.04, 1.0 - f.y);
+    float tv = h21(id);
+    vec3 col = mix(vec3(0.24, 0.25, 0.27), vec3(0.32, 0.33, 0.34), tv) * mix(0.68, 1.0, seam);
+    float grime = h21(floor(wp.xz * 6.0));
+    col *= (0.92 + 0.14 * grime);
+    ALBEDO = col;
+    ROUGHNESS = mix(0.92, 0.80, seam);
+}
+"""
+	var floor_mat := ShaderMaterial.new()
+	floor_mat.shader = floor_shader
 	$Floor/FloorMesh.material_override = floor_mat
 
-	# Clean Tier-0 intact barrel proxy mesh (seamless cylinder before first impact!)
-	var barrel_mat := StandardMaterial3D.new()
-	barrel_mat.albedo_color = Color(0.55, 0.34, 0.19)
-	barrel_mat.roughness = 0.72
-	$XPBDWorld3D/BarrelA/IntactBarrelProxy.material_override = barrel_mat
-
 	var banner_mat := StandardMaterial3D.new()
-	banner_mat.albedo_color = Color(0.82, 0.19, 0.18)
+	banner_mat.albedo_color = Color(0.80, 0.16, 0.15)
 	banner_mat.roughness = 0.65
 	banner_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 	banner.material = banner_mat
 
+func _setup_volumetric_dust_pool() -> void:
+	_dust_pos.resize(MAX_DUST)
+	_dust_vel.resize(MAX_DUST)
+	_dust_age.resize(MAX_DUST)
+	_dust_life.resize(MAX_DUST)
+	_dust_size.resize(MAX_DUST)
+	for i in range(MAX_DUST):
+		_dust_life[i] = 0.0
+
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.use_colors = true
+	mm.instance_count = MAX_DUST
+
+	var quad := QuadMesh.new()
+	quad.size = Vector2(1.0, 1.0)
+	var dust_shader := Shader.new()
+	dust_shader.code = """
+shader_type spatial;
+render_mode blend_mix, depth_draw_never, cull_disabled, unshaded;
+varying vec4 v_col;
+float h21(vec2 p) { p = fract(p * vec2(127.1, 311.7)); p += dot(p, p + 34.5); return fract(p.x * p.y); }
+float n2(vec2 p) {
+    vec2 i = floor(p); vec2 f = fract(p); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(h21(i), h21(i + vec2(1,0)), f.x), mix(h21(i + vec2(0,1)), h21(i + vec2(1,1)), f.x), f.y);
+}
+void vertex() {
+    v_col = COLOR;
+    // Camera-facing billboard preserving MultiMesh scale!
+    float sx = length(MODEL_MATRIX[0].xyz);
+    float sy = length(MODEL_MATRIX[1].xyz);
+    MODELVIEW_MATRIX = VIEW_MATRIX * mat4(
+        INV_VIEW_MATRIX[0] * sx,
+        INV_VIEW_MATRIX[1] * sy,
+        INV_VIEW_MATRIX[2] * sx,
+        MODEL_MATRIX[3]
+    );
+}
+void fragment() {
+    vec2 d = UV * 2.0 - 1.0;
+    float r = length(d);
+    float cloud = n2(UV * 4.5 + v_col.rg * 7.0) * 0.65 + n2(UV * 9.0) * 0.35;
+    float radial = smoothstep(1.0, 0.15, r + (cloud - 0.5) * 0.38);
+    ALBEDO = mix(v_col.rgb * 0.78, v_col.rgb * 1.12, cloud);
+    ALPHA = radial * v_col.a;
+}
+"""
+	var dmat := ShaderMaterial.new()
+	dmat.shader = dust_shader
+	quad.material = dmat
+	mm.mesh = quad
+
+	_dust_mm = MultiMeshInstance3D.new()
+	_dust_mm.multimesh = mm
+	add_child(_dust_mm)
+
+func _spawn_dust_puff(world_pos: Vector3, count: int, base_size: float, spread: float) -> void:
+	for k in range(count):
+		var idx: int = _dust_cursor
+		_dust_cursor = (_dust_cursor + 1) % MAX_DUST
+		_dust_pos[idx] = world_pos + Vector3(randf_range(-0.35, 0.35), randf_range(0.0, 0.35), randf_range(-0.35, 0.35))
+		_dust_vel[idx] = Vector3(randf_range(-spread, spread), randf_range(0.5, spread * 1.1), randf_range(-spread, spread))
+		_dust_age[idx] = 0.0
+		_dust_life[idx] = randf_range(1.1, 2.2)
+		_dust_size[idx] = base_size * randf_range(0.75, 1.35)
+
+func _update_dust_pool(delta: float) -> void:
+	var mm: MultiMesh = _dust_mm.multimesh
+	for i in range(MAX_DUST):
+		var life: float = _dust_life[i]
+		if life <= 0.0:
+			mm.set_instance_transform(i, Transform3D(Basis.IDENTITY.scaled(Vector3.ZERO), Vector3(0, -500, 0)))
+			continue
+		var age: float = _dust_age[i] + delta
+		_dust_age[i] = age
+		if age >= life:
+			_dust_life[i] = 0.0
+			mm.set_instance_transform(i, Transform3D(Basis.IDENTITY.scaled(Vector3.ZERO), Vector3(0, -500, 0)))
+			continue
+		var t: float = age / life
+		_dust_vel[i] *= exp(-2.4 * delta)
+		_dust_vel[i].y += 0.35 * delta
+		_dust_pos[i] += _dust_vel[i] * delta
+		var sc: float = _dust_size[i] * (0.45 + 1.45 * sqrt(t))
+		var alpha: float = clampf((1.0 - t) * (1.0 - t) * 0.42, 0.0, 0.45)
+		mm.set_instance_transform(i, Transform3D(Basis.IDENTITY.scaled(Vector3(sc, sc * 0.78, sc)), _dust_pos[i]))
+		mm.set_instance_color(i, Color(0.76, 0.72, 0.66, alpha))
+
 func _build_kitbash_arch() -> void:
-	# Add top stone lintel + visual glass signboard as MeshInstance3D children to test import_chunks_from_node!
 	var lintel := MeshInstance3D.new()
 	lintel.name = "ConcreteLintel"
 	var lm := BoxMesh.new()
@@ -127,9 +236,15 @@ func _on_stress_warning(world_pos: Vector3, intensity: float) -> void:
 		Color(0.78, 0.75, 0.70, 0.92),
 		2.0
 	)
+	_spawn_dust_puff(world_pos, 1, 0.55, 0.6)
 
-func _on_island_detached(_world_pos: Vector3, intensity: float) -> void:
-	_shake_amp = maxf(_shake_amp, clampf(intensity * 0.05, 0.02, 0.14))
+func _on_bond_broken(world_pos: Vector3, _normal: Vector3, intensity: float, _material: int) -> void:
+	if randf() < 0.22:
+		_spawn_dust_puff(world_pos, 1, 0.75 + intensity * 0.25, 1.4)
+
+func _on_island_detached(world_pos: Vector3, intensity: float) -> void:
+	_shake_amp = maxf(_shake_amp, clampf(intensity * 0.055, 0.02, 0.14))
+	_spawn_dust_puff(world_pos, 3, 1.15 + intensity * 0.25, 1.8)
 
 func _trigger_blast(world_pos: Vector3, radius: float, impulse: float, damage: float) -> void:
 	for s in _structures:
@@ -139,13 +254,14 @@ func _trigger_blast(world_pos: Vector3, radius: float, impulse: float, damage: f
 	debris_pool.spawn_burst(
 		world_pos, Vector3.UP, 24,
 		2.8, 8.2,
-		Vector3(0.07, 0.045, 0.09),
-		Color(0.76, 0.66, 0.54, 0.95),
-		3.6
+		Vector3(0.08, 0.05, 0.10),
+		Color(0.74, 0.65, 0.54, 0.95),
+		3.8
 	)
+	_spawn_dust_puff(world_pos, 7, 1.45, 2.8)
 	blast_flash.global_position = world_pos + Vector3(0, 0.6, 0)
-	_flash_energy = 7.5
-	_shake_amp = maxf(_shake_amp, 0.12)
+	_flash_energy = 8.5
+	_shake_amp = maxf(_shake_amp, 0.13)
 
 func _raycast_structures(screen_pos: Vector2) -> Dictionary:
 	var ro: Vector3 = camera.project_ray_origin(screen_pos)
@@ -185,8 +301,6 @@ func _launch_cannonball(target_dir: Vector3) -> void:
 	world.register_collision_shape(col, 0.35, true)
 	rb.linear_velocity = target_dir.normalized() * 19.0 + Vector3(0, 1.5, 0)
 	_cannonballs.append(rb)
-
-	# Keep projectile pool tidy
 	if _cannonballs.size() > 8:
 		var old: RigidBody3D = _cannonballs.pop_front()
 		if is_instance_valid(old):
@@ -211,19 +325,19 @@ func _unhandled_input(event: InputEvent) -> void:
 	elif event is InputEventKey and event.pressed and not event.echo:
 		match event.keycode:
 			KEY_1:
-				_trigger_blast(barrel_a.global_position + Vector3(0.55, 0.45, 0.2), 1.75, 9.5, 2.4)
+				_trigger_blast(barrel_a.global_position + Vector3(0.55, 0.45, 0.2), 1.80, 9.5, 2.4)
 			KEY_2:
-				_trigger_blast(brick_wall.global_position + Vector3(0.0, 0.85, 0.0), 0.95, 7.5, 2.0)
+				_trigger_blast(brick_wall.global_position + Vector3(0.0, 0.85, 0.0), 0.95, 7.8, 2.0)
 			KEY_3:
 				var p_offsets: Array[Vector3] = [
-					Vector3(-2.36, 1.1, -1.96),
-					Vector3( 2.36, 1.1, -1.96),
 					Vector3(-2.36, 1.1,  1.96),
+					Vector3(-2.36, 1.1, -1.96),
 					Vector3( 2.36, 1.1,  1.96),
+					Vector3( 2.36, 1.1, -1.96),
 				]
 				var off: Vector3 = p_offsets[_pillar_stage % p_offsets.size()]
 				_pillar_stage += 1
-				_trigger_blast(building.global_position + off, 1.65, 7.5, 2.6)
+				_trigger_blast(building.global_position + off, 1.75, 7.5, 2.8)
 			KEY_S:
 				_stress_overlay = not _stress_overlay
 				for s in _structures:
@@ -236,6 +350,8 @@ func _unhandled_input(event: InputEvent) -> void:
 func _reset_all() -> void:
 	_pillar_stage = 0
 	debris_pool.clear_debris()
+	for i in range(MAX_DUST):
+		_dust_life[i] = 0.0
 	for rb in _cannonballs:
 		if is_instance_valid(rb):
 			rb.queue_free()
@@ -249,44 +365,42 @@ func _reset_all() -> void:
 	banner.rebuild_cloth()
 
 func _run_auto_demo_timeline() -> void:
-	# Smooth scenic camera sweep across barrels -> brick wall -> 2-story building collapse!
 	var pan: float = sin(_time * 0.48) * 1.4
-	camera.position = Vector3(1.0 + pan, 4.1 + sin(_time * 0.35) * 0.35, 11.4 - _time * 0.18)
-	camera.look_at(Vector3(0.3, 1.8, -0.4), Vector3.UP)
+	camera.position = Vector3(0.8 + pan, 3.8 + sin(_time * 0.35) * 0.3, 10.6 - _time * 0.18)
+	camera.look_at(Vector3(0.2, 1.85, -0.45), Vector3.UP)
 
 	if _demo_step == 0 and _time >= 0.45:
 		_demo_step = 1
-		# Explode barrels + wooden crate cluster (Tier-0 intact swap + physical staves + visual hoops/splinters!)
-		_trigger_blast(barrel_a.global_position + Vector3(0.6, 0.45, 0.2), 1.85, 9.5, 2.5)
-	elif _demo_step == 1 and _time >= 1.55:
+		_trigger_blast(barrel_a.global_position + Vector3(0.65, 0.45, 0.2), 1.9, 9.5, 2.5)
+	elif _demo_step == 1 and _time >= 1.50:
 		_demo_step = 2
-		# Punch clean doorway in center of brick wall (edges remain grounded!)
-		_trigger_blast(brick_wall.global_position + Vector3(0.0, 0.85, 0.0), 0.95, 7.8, 2.0)
-	elif _demo_step == 2 and _time >= 2.35:
+		# Irregular jagged Voronoi masonry breach in brick wall (compression arch above!)
+		_trigger_blast(brick_wall.global_position + Vector3(0.0, 0.85, 0.0), 0.98, 7.8, 2.2)
+	elif _demo_step == 2 and _time >= 2.25:
 		_demo_step = 3
-		# Turn on live structural stress heat-map + blast 1st front-left corner pillar
+		# Enable live 6-DOF equilibrium stress overlay + demolish front-left concrete pillar!
 		_stress_overlay = true
 		for s in _structures:
 			s.show_stress_overlay = true
-		_trigger_blast(building.global_position + Vector3(-2.36, 1.1, 1.96), 1.65, 7.2, 2.6)
-	elif _demo_step == 3 and _time >= 3.00:
+		_trigger_blast(building.global_position + Vector3(-2.36, 1.1, 1.96), 2.15, 8.2, 3.0)
+	elif _demo_step == 3 and _time >= 2.95:
 		_demo_step = 4
-		# Blast back-left & front-right corner columns -> cantilever overload -> full cascading collapse!
-		_trigger_blast(building.global_position + Vector3(-2.36, 1.1, -1.96), 1.65, 7.2, 2.6)
-		_trigger_blast(building.global_position + Vector3( 2.36, 1.1,  1.96), 1.65, 7.2, 2.6)
+		# Demolish back-left + front-right pillars + ground slab hinge -> full dramatic upper-floor collapse!
+		_trigger_blast(building.global_position + Vector3(-2.36, 1.1, -1.96), 2.25, 8.2, 3.2)
+		_trigger_blast(building.global_position + Vector3( 2.36, 1.1,  1.96), 2.25, 8.2, 3.2)
+		_trigger_blast(building.global_position + Vector3( 2.36, 1.1, -1.96), 2.05, 7.5, 3.0)
 	elif _demo_step == 4 and _time >= 3.65:
 		_demo_step = 5
-		# Disable overlay so final rubble collapse & kitbash arch shatter read in natural colors
 		_stress_overlay = false
 		for s in _structures:
 			s.show_stress_overlay = false
-		_trigger_blast(kitbash_arch.global_position + Vector3(-0.7, 0.8, 0.0), 1.1, 7.5, 2.2)
+		_trigger_blast(kitbash_arch.global_position + Vector3(-0.7, 0.85, 0.0), 1.15, 7.5, 2.4)
 
 func _process(delta: float) -> void:
 	_time += delta
+	_update_dust_pool(delta)
 
 	if _capture_dir.is_empty():
-		# Interactive WASD camera movement
 		var move := Vector3.ZERO
 		if Input.is_key_pressed(KEY_W): move.z -= 1.0
 		if Input.is_key_pressed(KEY_S): move.z += 1.0
@@ -303,50 +417,48 @@ func _process(delta: float) -> void:
 			sin(_time * 49.0) * _shake_amp * 0.5
 		)
 		camera.position = _cam_base_pos + shake
-		camera.look_at(Vector3(0.4, 1.8, -0.5), Vector3.UP)
+		camera.look_at(Vector3(0.3, 1.8, -0.5), Vector3.UP)
 	else:
 		_run_auto_demo_timeline()
 
-	# Decay explosion flash & shake
 	_flash_energy = maxf(0.0, _flash_energy - delta * 26.0)
 	blast_flash.light_energy = _flash_energy
 	_shake_amp = maxf(0.0, _shake_amp - delta * 0.42)
 
-	# Update telemetry HUD
 	var tel: Dictionary = world.get_telemetry()
 	var bs: Dictionary = building.get_stats()
 	var ws: Dictionary = brick_wall.get_stats()
 	var ds: Dictionary = debris_pool.get_stats()
 
 	var total_islands: int = 0
-	var total_demoted: int = 0
+	var total_chunks: int = 0
+	var total_rebar: int = 0
 	for s in _structures:
 		var st: Dictionary = s.get_stats()
 		total_islands += int(st.get("active_islands", 0))
-		total_demoted += int(st.get("demoted_visual", 0))
+		total_chunks += int(st.get("total_chunks", 0))
+		total_rebar += int(st.get("rebar_stubs", 0))
 
 	stats_label.text = (
-		"FPS: %d  |  XPBD EMA: %.2f ms / %.1f ms  |  Stress Overlay: %s\n" % [
+		"FPS: %d  |  XPBD EMA: %.2f ms / %.1f ms  |  Voronoi Polyhedra: %d  |  Exposed Rebar: %d  |  6-DOF Stress: %s\n" % [
 			Engine.get_frames_per_second(), float(tel.get("ema_ms", 0.0)), float(tel.get("budget_ms", 3.5)),
-			"ON (Green->Red)" if _stress_overlay else "OFF"
+			total_chunks, total_rebar, "ON" if _stress_overlay else "OFF"
 		]
-		+ "Building: %d/%d bonds intact (%d overloaded)  |  Wall: %d bonds  |  Active Physical Islands: %d\n" % [
+		+ "Building: %d/%d bonds intact (%d overloaded)  |  Wall: %d bonds  |  Active SAT Islands: %d\n" % [
 			int(bs.get("intact_bonds", 0)),
 			int(bs.get("intact_bonds", 0)) + int(bs.get("broken_bonds", 0)),
 			int(bs.get("overloaded_bonds", 0)),
 			int(ws.get("intact_bonds", 0)),
 			total_islands
 		]
-		+ "Layer-2 Visual Debris [%s]: %d spawned (overflow demoted: %d / cap: %d)" % [
+		+ "Layer-2 Jagged GPU Debris [%s]: %d spawned (cap: %d)" % [
 			str(ds.get("backend", "GPU")),
 			int(ds.get("total_spawned", 0)),
-			total_demoted,
 			int(ds.get("capacity", 2048))
 		]
 	)
 
 	if not _capture_dir.is_empty():
-		# Capture every 2nd rendered frame for a crisp ~20-30fps GIF
 		if _capture_frame % 2 == 0:
 			var img: Image = get_viewport().get_texture().get_image()
 			if img != null:
