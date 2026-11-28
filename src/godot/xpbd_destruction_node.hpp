@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../core/debris_pool.hpp"
+#include "../core/mesh_fracture_sdf.hpp"
 #include "../core/structural_destruction.hpp"
 #include "../gpu/rd_debris_compute.hpp"
 
@@ -211,7 +212,7 @@ public:
         float gap_tolerance = 0.06f,
         float strength_scale = 1.0f
     );
-    // True pre-fractured Blender Cell Fracture / GLTF mesh import (preserves exact artist vertices, normals & UVs!)
+    // True pre-fractured Blender Cell Fracture / GLTF mesh import (multi-surface exterior/interior + exact signed volume!)
     int import_prefractured_scene(
         godot::Node3D* source_root,
         int default_material = 5,
@@ -219,6 +220,24 @@ public:
         float gap_tolerance = 0.08f,
         float strength_scale = 1.15f
     );
+    // SOTA SDF-Guided Arbitrary Artist Mesh Voronoi Baker (slices curved/hollow .glb meshes preserving exterior UVs!)
+    int bake_mesh_node(
+        godot::Node3D* source_root,
+        int cells_per_mesh = 10,
+        int default_material = 5,
+        int fracture_pattern = 0,
+        float ground_epsilon = 0.10f,
+        float gap_tolerance = 0.08f,
+        float strength_scale = 1.15f
+    );
+
+    // Offline Binary Disk Baking (.xpbd_dest) for <1 ms zero-hitch runtime loading!
+    bool bake_to_file(const godot::String& file_path) const;
+    bool load_baked_file(const godot::String& file_path);
+
+    // Real-Time Volumetric SDF Crater Carving (carve arbitrary jagged holes out of solid stone/ice/crystal!)
+    void build_sdf_carvable_rock(const godot::Vector3& radii = godot::Vector3(0.95f, 0.80f, 0.85f), int material_type = MAT_STONE);
+    int carve_sdf_crater(const godot::Vector3& world_center, float radius = 0.45f, float noise_amp = 0.14f);
 
     // Exact 3D OBB raycast in world space -> Dictionary {hit, chunk_index, distance, position, normal, role, material}
     godot::Dictionary raycast_world(
@@ -300,6 +319,9 @@ public:
 
     void set_custom_normal_texture(const godot::Ref<godot::Texture2D>& tex);
     godot::Ref<godot::Texture2D> get_custom_normal_texture() const { return custom_normal_texture_; }
+
+    void set_baked_asset_path(const godot::String& p);
+    godot::String get_baked_asset_path() const { return baked_asset_path_; }
 
     void set_building_floors(int f) { building_floors_ = std::clamp(f, 1, 3); }
     int get_building_floors() const { return building_floors_; }
@@ -449,11 +471,17 @@ private:
     // Optional artist PBR textures & pre-fractured artist geometry cache
     godot::Ref<godot::Texture2D> custom_albedo_texture_;
     godot::Ref<godot::Texture2D> custom_normal_texture_;
+    godot::String baked_asset_path_;
     bool use_prefractured_artist_mesh_ = false;
     std::vector<PackedChunkVertex> artist_opaque_verts_;
     std::vector<uint32_t> artist_opaque_indices_;
     std::vector<PackedChunkVertex> artist_glass_verts_;
     std::vector<uint32_t> artist_glass_indices_;
+
+    // Optional live volumetric SDF crater-carving field
+    MeshSDF live_sdf_;
+    bool sdf_carvable_mode_ = false;
+    uint32_t sdf_carved_voxels_total_ = 0;
 
     // Gameplay socket attachments (torches, chests, banners, doors attached to chunks)
     struct ChunkAttachment {

@@ -92,6 +92,10 @@ building_size = Vector3(5.2, 2.4, 4.4)
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 6.7, 0.0, 0.4)
 preset = 5
 
+[node name="SDFBoulder" type="XPBDDestructibleStructure3D" parent="XPBDWorld3D"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -1.65, 0.0, 2.65)
+preset = 3
+
 [node name="KitbashArch" type="XPBDDestructibleStructure3D" parent="XPBDWorld3D"]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 9.6, 0.0, 1.9)
 preset = 3
@@ -137,11 +141,11 @@ layout_mode = 2
 
 [node name="TitleLabel" type="Label" parent="HUD/Panel/VBox"]
 layout_mode = 2
-text = "SOTA Complete Destruction — Convex PhysicsServer3D + Fantasy Materials + Fire Collapse + Sockets + Audio/Nav Hooks"
+text = "SOTA Complete Destruction — SDF Mesh Slicer + Live SDF Crater Carving + Convex PhysicsServer3D + Fantasy Materials + Fire"
 
 [node name="ControlsLabel" type="Label" parent="HUD/Panel/VBox"]
 layout_mode = 2
-text = "LMB: Blast | RMB: Cannonball | [1] Wood | [2] Wall | [3] Pillars | [4] Tower | [F] Fire | [S] Stress | [7/8/9] Low/Med/High | [R] Reset"
+text = "LMB: Blast | RMB: Cannonball | [1] Wood | [2] Wall | [3] Pillars | [4] Tower | [5] Carve SDF | [F] Fire | [7/8/9] Low/Med/High | [R] Reset"
 
 [node name="StatsLabel" type="Label" parent="HUD/Panel/VBox"]
 layout_mode = 2

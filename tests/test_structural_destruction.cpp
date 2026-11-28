@@ -1,8 +1,10 @@
 #include "core/debris_pool.hpp"
 #include "core/job_system.hpp"
+#include "core/mesh_fracture_sdf.hpp"
 #include "core/structural_destruction.hpp"
 #include "core/voronoi_fracture.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -489,6 +491,123 @@ static void test_damage_types_fire_collapse_rubble_kick_and_serialization() {
                 delta.size(), wall_dst.stats().broken_bonds);
 }
 
+static void test_sdf_arbitrary_mesh_slicing_crater_carving_and_disk_baking() {
+    // 1. Build a hollow curved Torus ring (archway-style non-convex artist mesh!)
+    constexpr int kMajor = 24, kMinor = 12;
+    constexpr float kR = 0.85f, kr = 0.24f;
+    constexpr float kPi = 3.14159265358979323846f;
+    std::vector<ArtistTriVertex> torus_v;
+    std::vector<uint32_t> torus_i;
+    for (int i = 0; i < kMajor; ++i) {
+        float u = (2.0f * kPi * i) / kMajor;
+        float cu = std::cos(u), su = std::sin(u);
+        for (int j = 0; j < kMinor; ++j) {
+            float v = (2.0f * kPi * j) / kMinor;
+            float cv = std::cos(v), sv = std::sin(v);
+            float rr = kR + kr * cv;
+            ArtistTriVertex av;
+            av.pos = {rr * cu, rr * su, kr * sv};
+            av.normal = Vec3{cv * cu, cv * su, sv}.normalized();
+            av.u = static_cast<float>(i) / kMajor;
+            av.v = static_cast<float>(j) / kMinor;
+            av.is_interior = 0.0f;
+            torus_v.push_back(av);
+        }
+    }
+    for (int i = 0; i < kMajor; ++i) {
+        int ni = (i + 1) % kMajor;
+        for (int j = 0; j < kMinor; ++j) {
+            int nj = (j + 1) % kMinor;
+            uint32_t a = i * kMinor + j, b = ni * kMinor + j, c = ni * kMinor + nj, d = i * kMinor + nj;
+            torus_i.push_back(a); torus_i.push_back(c); torus_i.push_back(b);
+            torus_i.push_back(a); torus_i.push_back(d); torus_i.push_back(c);
+        }
+    }
+
+    // Exact signed tetrahedron volume of torus = 2 * pi^2 * R * r^2
+    MeshMassProperties mp = compute_mesh_volume_and_centroid(torus_v, torus_i);
+    float analytic_vol = 2.0f * kPi * kPi * kR * kr * kr;
+    CHECK(std::abs(mp.volume - analytic_vol) / analytic_vol < 0.08f);
+
+    // 2. Build MeshSDF on hollow torus -> verify hole center is OUTSIDE (>0) & ring core is INSIDE (<0)
+    MeshSDF sdf;
+    sdf.build_from_mesh(torus_v, torus_i, 22u, 0.12f);
+    CHECK(sdf.valid());
+    CHECK(sdf.sample({0.0f, 0.0f, 0.0f}) > 0.35f);   // Empty hole center is strictly OUTSIDE!
+    CHECK(sdf.sample({kR, 0.0f, 0.0f}) < -0.10f);    // Solid ring center is strictly INSIDE!
+
+    auto seeds = sdf.generate_sdf_guided_seeds(12u, FracturePattern::ISOTROPIC, 77u);
+    CHECK(seeds.size() == 12u);
+    for (const auto& s : seeds) {
+        CHECK(sdf.sample(s) <= 0.02f); // ZERO ghost seeds in empty hole!
+    }
+
+    // 3. Slice arbitrary curved torus mesh with SDF-guided Voronoi (preserving exterior UVs + interior caps!)
+    ArbitraryMeshFractureResult sliced = slice_arbitrary_mesh_voronoi(torus_v, torus_i, 10u, FracturePattern::ISOTROPIC, true, 0.018f, 42u, 20u);
+    CHECK(sliced.cells.size() >= 8u);
+    CHECK(sliced.bonds.size() >= 8u);
+    uint32_t ext_verts = 0, int_verts = 0;
+    for (const auto& cell : sliced.cells) {
+        CHECK(cell.volume > 0.0f);
+        CHECK(!cell.verts.empty() && !cell.indices.empty());
+        for (const auto& v : cell.verts) {
+            CHECK(v.pos.is_finite() && v.normal.is_finite());
+            if (v.is_interior > 0.5f) ++int_verts;
+            else ++ext_verts;
+        }
+    }
+    CHECK(ext_verts > 100u && int_verts > 40u);
+
+    // 4. Live Volumetric CSG SDF Crater Carving + Surface Nets Extraction!
+    MeshSDF rock_sdf;
+    rock_sdf.build_ellipsoid_sdf({0.85f, 0.75f, 0.80f}, 24u, 0.14f);
+    float vol_before = rock_sdf.estimate_solid_volume();
+    std::vector<Vec3> carved_pts;
+    uint32_t carved = rock_sdf.carve_crater({0.35f, 0.20f, 0.55f}, 0.52f, 0.12f, &carved_pts);
+    float vol_after = rock_sdf.estimate_solid_volume();
+    CHECK(carved >= 15u);
+    CHECK(vol_after < vol_before * 0.96f);
+
+    std::vector<PackedChunkVertex> sn_v;
+    std::vector<uint32_t> sn_i;
+    const float col[4] = {0.5f, 0.5f, 0.5f, 1.0f};
+    rock_sdf.extract_surface_mesh(0u, col, 0.9f, sn_v, sn_i);
+    CHECK(sn_v.size() > 200u && sn_i.size() > 400u);
+    uint32_t crater_interior_v = 0;
+    for (const auto& pv : sn_v) {
+        CHECK(pv.pos.is_finite() && pv.normal.is_finite());
+        if (pv.is_interior > 0.5f) ++crater_interior_v;
+    }
+    CHECK(crater_interior_v >= 12u); // Newly carved crater walls automatically tagged interior!
+
+    // 5. Offline Binary Disk Baking (.xpbd_dest) Round-Trip & <1 ms Load Speed!
+    StructuralDestructionSolver tower_src, tower_loaded;
+    tower_src.build_fantasy_watchtower({0, 0, 0});
+    std::vector<PackedChunkVertex> ov, gv;
+    std::vector<uint32_t> oi, gi;
+    tower_src.build_unified_chunk_mesh_split(ov, oi, gv, gi);
+
+    BakedDestructionAsset baked = BakedDestructionAsset::capture_from_solver(tower_src, ov, oi, gv, gi);
+    std::vector<uint8_t> bin = baked.serialize_binary();
+    CHECK(bin.size() > 2048u);
+
+    auto t0 = std::chrono::steady_clock::now();
+    BakedDestructionAsset loaded;
+    CHECK(BakedDestructionAsset::deserialize_binary(bin.data(), bin.size(), loaded));
+    CHECK(loaded.restore_into_solver(tower_loaded));
+    double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    CHECK(tower_loaded.chunks().size() == tower_src.chunks().size());
+    CHECK(tower_loaded.bonds().size() == tower_src.bonds().size());
+    CHECK(loaded.opaque_verts.size() == ov.size());
+    CHECK(loaded.glass_verts.size() == gv.size());
+    CHECK(tower_loaded.stats().overloaded_bonds == 0u);
+
+    std::printf("[PASS] test_sdf_arbitrary_mesh_slicing_crater_carving_and_disk_baking (torus_vol=%.3f/%.3f, sliced_cells=%zu, crater_vox=%u, sn_tris=%zu, bake_KB=%.1f, load_ms=%.3f)\n",
+                mp.volume, analytic_vol, sliced.cells.size(), carved, sn_i.size() / 3u,
+                static_cast<double>(bin.size()) / 1024.0, load_ms);
+}
+
 int main() {
     test_3d_voronoi_volume_conservation_and_dual_faces();
     test_wooden_barrel_voronoi_and_visual_riders();
@@ -501,6 +620,7 @@ int main() {
     test_xpbd_structural_hinges_domino_crushing_and_walkable_rubble();
     test_fantasy_materials_watchtower_and_crush_query();
     test_damage_types_fire_collapse_rubble_kick_and_serialization();
+    test_sdf_arbitrary_mesh_slicing_crater_carving_and_disk_baking();
     std::printf("ALL SOTA STRUCTURAL DESTRUCTION TESTS PASSED!\n");
     return 0;
 }

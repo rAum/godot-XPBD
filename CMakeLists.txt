@@ -28,6 +28,7 @@ add_library(xpbd_core STATIC
     src/core/mesh_generators.cpp
     src/core/vertex_packer.cpp
     src/core/voronoi_fracture.cpp
+    src/core/mesh_fracture_sdf.cpp
     src/core/structural_destruction.cpp
     src/core/debris_pool.cpp
 )

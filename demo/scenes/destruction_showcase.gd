@@ -8,6 +8,7 @@ extends Node3D
 @onready var brick_wall: XPBDDestructibleStructure3D = $XPBDWorld3D/BrickWall
 @onready var building: XPBDDestructibleStructure3D = $XPBDWorld3D/TwoStoryBuilding
 @onready var fantasy_tower: XPBDDestructibleStructure3D = $XPBDWorld3D/FantasyWatchtower
+@onready var sdf_boulder: XPBDDestructibleStructure3D = $XPBDWorld3D/SDFBoulder
 @onready var kitbash_arch: XPBDDestructibleStructure3D = $XPBDWorld3D/KitbashArch
 @onready var kitbash_source: Node3D = $XPBDWorld3D/KitbashArch/KitbashSource
 @onready var banner: XPBDCloth3D = $XPBDWorld3D/BuildingBanner
@@ -56,6 +57,7 @@ func _ready() -> void:
 	_setup_materials()
 	_setup_volumetric_dust_pool()
 	_build_kitbash_arch()
+	sdf_boulder.build_sdf_carvable_rock(Vector3(0.78, 0.68, 0.72), XPBDDestructibleStructure3D.MAT_STONE)
 	_build_guard_ragdoll()
 	_build_godot_hero_walker()
 	_build_attached_wall_torch()
@@ -63,7 +65,7 @@ func _ready() -> void:
 	world.wind = Vector3(1.9, 0.15, 0.9)
 	world.scan_group_colliders(&"xpbd_collider")
 
-	_structures = [barrel_a, barrel_b, crate_a, brick_wall, building, fantasy_tower, kitbash_arch]
+	_structures = [barrel_a, barrel_b, crate_a, brick_wall, building, fantasy_tower, sdf_boulder, kitbash_arch]
 	for s in _structures:
 		s.stress_warning.connect(_on_stress_warning)
 		s.bond_broken.connect(_on_bond_broken)
@@ -219,7 +221,20 @@ func _build_kitbash_arch() -> void:
 	glass_sign.position = Vector3(0.0, 1.24, 0.0)
 	kitbash_source.add_child(glass_sign)
 
-	kitbash_arch.import_prefractured_scene(kitbash_source, 5, 0.10, 0.08, 1.05)
+	# Curved Gothic Stone Arch ring baked via SDF-Guided Arbitrary Triangle-Mesh Voronoi Slicer!
+	var arch_ring := MeshInstance3D.new()
+	arch_ring.name = "StoneArchRing"
+	var tm := TorusMesh.new()
+	tm.inner_radius = 0.52
+	tm.outer_radius = 0.88
+	tm.rings = 16
+	tm.ring_segments = 10
+	arch_ring.mesh = tm
+	arch_ring.position = Vector3(0.0, 1.55, 0.0)
+	arch_ring.rotation = Vector3(PI * 0.5, 0.0, 0.0)
+	kitbash_source.add_child(arch_ring)
+
+	kitbash_arch.bake_mesh_node(kitbash_source, 8, XPBDDestructibleStructure3D.MAT_STONE, 0, 0.12, 0.10, 1.15)
 
 func _build_attached_wall_torch() -> void:
 	# Gameplay socket attachment demo: glowing medieval sconce torch mounted onto the Fantasy Watchtower!
@@ -526,6 +541,11 @@ func _unhandled_input(event: InputEvent) -> void:
 				_trigger_blast(building.global_position + off, 1.75, 7.5, 2.8)
 			KEY_4:
 				_trigger_blast(fantasy_tower.global_position + Vector3(0.0, 1.35, 0.05), 2.15, 8.8, 3.2)
+			KEY_5:
+				# Real-time volumetric CSG SDF crater carving straight out of solid stone boulder!
+				var hit_p: Vector3 = sdf_boulder.global_position + Vector3(randf_range(-0.35, 0.35), randf_range(0.45, 0.95), 0.55)
+				sdf_boulder.carve_sdf_crater(hit_p, 0.42, 0.12)
+				_spawn_dust_puff(hit_p, 3, 0.85, 1.8)
 			KEY_F:
 				# Fantasy Fire spell: ignites timber & crates with spreading embers that weaken & collapse wood!
 				crate_a.ignite_at(crate_a.global_position + Vector3(0.0, 0.5, 0.0), 1.4, 0.95)
@@ -561,7 +581,9 @@ func _reset_all() -> void:
 	_cannonballs.clear()
 	for s in _structures:
 		if s == kitbash_arch:
-			kitbash_arch.import_prefractured_scene(kitbash_source, 5, 0.10, 0.08, 1.05)
+			kitbash_arch.bake_mesh_node(kitbash_source, 8, XPBDDestructibleStructure3D.MAT_STONE, 0, 0.12, 0.10, 1.15)
+		elif s == sdf_boulder:
+			sdf_boulder.build_sdf_carvable_rock(Vector3(0.78, 0.68, 0.72), XPBDDestructibleStructure3D.MAT_STONE)
 		else:
 			s.rebuild_structure()
 	_nav_rebake_count = 0
@@ -583,13 +605,15 @@ func _run_auto_demo_timeline() -> void:
 
 	if _demo_step == 0 and _time >= 0.45:
 		_demo_step = 1
-		# Ignite wooden timber deck of Fantasy Watchtower (glowing embers!) + blast barrels!
+		# Ignite wooden timber deck of Fantasy Watchtower + blast barrels + carve volumetric SDF crater in stone boulder!
 		fantasy_tower.ignite_at(fantasy_tower.global_position + Vector3(0.0, 2.25, 0.0), 2.2, 0.95)
 		_trigger_blast(barrel_a.global_position + Vector3(0.65, 0.45, 0.2), 1.9, 9.5, 2.5)
+		sdf_boulder.carve_sdf_crater(sdf_boulder.global_position + Vector3(0.22, 0.72, 0.56), 0.46, 0.12)
 	elif _demo_step == 1 and _time >= 1.50:
 		_demo_step = 2
-		# Irregular jagged Voronoi masonry breach down to ground -> Godot CharacterBody3D Hero walks straight through!
+		# Irregular jagged Voronoi masonry breach down to ground + second SDF crater carving!
 		_trigger_blast(brick_wall.global_position + Vector3(0.0, 0.55, 0.0), 1.30, 8.6, 2.8)
+		sdf_boulder.carve_sdf_crater(sdf_boulder.global_position + Vector3(-0.32, 0.85, 0.48), 0.40, 0.12)
 	elif _demo_step == 2 and _time >= 2.25:
 		_demo_step = 3
 		# Enable live 6-DOF equilibrium stress overlay + demolish front-left concrete pillar!
@@ -679,10 +703,9 @@ func _process(delta: float) -> void:
 		+ "Godot Physics: %d static / %d kin / %d rubble  |  Hero: %s  |  RayCast3D: %s\n" % [
 			total_static_phys, total_kin_phys, total_baked_rubble, hero_state, _hero_ray_hit_name
 		]
-		+ "Audio Cues: %d (coalesced)  |  Nav Rebakes: %d  |  Domino Crushes: %d  |  GPU Debris: %d (cap: %d)" % [
-			_audio_cue_count, _nav_rebake_count, total_crushes,
-			int(ds.get("total_spawned", 0)),
-			int(ds.get("capacity", 2048))
+		+ "Audio Cues: %d  |  Nav Rebakes: %d  |  SDF Carved: %d vox  |  Crushes: %d  |  GPU Debris: %d (cap: %d)" % [
+			_audio_cue_count, _nav_rebake_count, int(sdf_boulder.get_stats().get("sdf_carved_voxels", 0)),
+			total_crushes, int(ds.get("total_spawned", 0)), int(ds.get("capacity", 2048))
 		]
 	)
 
