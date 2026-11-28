@@ -297,26 +297,27 @@ void XPBDCloth3D::rebuild_cloth() {
             render_verts.resize(rv_count);
             render_norms.assign(rv_count, Vec3{0, 0, 1});
             render_uvs.resize(rv_count * 2, 0.0f);
-            std::vector<float> pin_weights;
+            std::vector<float> red_ch;
+            std::vector<float> green_ch;
+            ResolvedClothVertexColors vcol;
             const float* pin_ptr = nullptr;
 
-            bool has_colors = (pcols.size() == pverts.size());
-            bool has_green_channel = false;
-            if (has_colors) {
-                pin_weights.resize(rv_count);
-                uint32_t red_pinned_verts = 0;
+            if (pcols.size() == pverts.size()) {
+                red_ch.resize(rv_count);
+                green_ch.resize(rv_count);
                 for (uint32_t i = 0; i < rv_count; ++i) {
-                    pin_weights[i] = pcols[i].r;
-                    if (pcols[i].r > 0.5f) red_pinned_verts++;
-                    if (pcols[i].g > 0.01f && pcols[i].g < 0.99f) has_green_channel = true;
+                    red_ch[i] = pcols[i].r;
+                    green_ch[i] = pcols[i].g;
                 }
-                // Guard against unpainted uniform-white GLTF COLOR_0 attributes pinning 100% of the mesh!
-                if (red_pinned_verts > 0 && red_pinned_verts < rv_count) {
-                    pin_ptr = pin_weights.data();
-                } else {
-                    has_colors = false;
+                vcol = resolve_cloth_vertex_colors(red_ch.data(), green_ch.data(), rv_count);
+                if (vcol.pinned_vertex_count > 0) {
+                    pin_ptr = vcol.pin_weights.data();
                 }
             }
+
+            // Do not silently hijack explicitly painted garments (including Green-only non-zero tethers)
+            // with the automatic top-Y band pinning fallback!
+            const float eff_auto_pin = vcol.has_explicit_painting ? 0.0f : auto_pin_top_band_;
 
             for (uint32_t i = 0; i < rv_count; ++i) {
                 Vector3 v = pverts[i];
@@ -346,7 +347,7 @@ void XPBDCloth3D::rebuild_cloth() {
                 render_indices_.data(),
                 static_cast<uint32_t>(render_indices_.size()),
                 pin_ptr,
-                auto_pin_top_band_,
+                eff_auto_pin,
                 stretch_compliance_,
                 bend_compliance_,
                 tearing_enabled_ ? break_strain_ : 0.0f,
@@ -363,6 +364,7 @@ void XPBDCloth3D::rebuild_cloth() {
             particle_rest_pos_.resize(pcount);
             particle_rest_norm_.assign(pcount, Vec3{0, 0, 1});
             tether_weights.assign(pcount, 1.0f);
+            std::vector<uint8_t> tether_written(pcount, 0u);
 
             for (uint32_t rv = 0; rv < rv_count; ++rv) {
                 uint32_t pid = render_to_particle_[rv];
@@ -371,8 +373,15 @@ void XPBDCloth3D::rebuild_cloth() {
                 if (static_cast<int64_t>(rv) < pnorms.size()) {
                     particle_rest_norm_[pid] = render_norms[rv];
                 }
-                if (has_colors) {
-                    tether_weights[pid] = has_green_channel ? pcols[rv].g : (1.0f - pcols[rv].r);
+                if (vcol.has_explicit_painting) {
+                    const float w = vcol.tether_weights[rv];
+                    if (!tether_written[pid]) {
+                        tether_weights[pid] = w;
+                        tether_written[pid] = 1u;
+                    } else {
+                        // Tightest tether constraint wins across coincident welded UV-seam vertices
+                        tether_weights[pid] = std::min(tether_weights[pid], w);
+                    }
                 }
             }
             for (uint32_t pid = 0; pid < pcount; ++pid) {
@@ -511,10 +520,16 @@ void XPBDCloth3D::rebuild_cloth() {
         solver_->set_skinned_tethers(std::move(tethers));
     }
 
-    // Cache local pin rest positions for world-space attachment
-    for (uint32_t i = 0; i < pts.count; ++i) {
-        if (pts.inv_mass[i] <= 0.0f) {
-            local_pin_rest_positions_.push_back({i, pts.get_pos(i)});
+    // For Skeleton3D-driven garments, skinned tethers drive pinned particles every substep;
+    // clear static un-skinned rest-pose pins so world-space pins never fight the skeleton!
+    if (has_skeleton_skinning_ && !skeleton_path_.is_empty()) {
+        solver_->clear_pins();
+    } else {
+        // Cache local pin rest positions for world-space attachment
+        for (uint32_t i = 0; i < pts.count; ++i) {
+            if (pts.inv_mass[i] <= 0.0f) {
+                local_pin_rest_positions_.push_back({i, pts.get_pos(i)});
+            }
         }
     }
 

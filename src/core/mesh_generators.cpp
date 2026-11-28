@@ -131,6 +131,75 @@ GeneratedMesh build_cloth_grid(
     return out;
 }
 
+ResolvedClothVertexColors resolve_cloth_vertex_colors(
+    const float* red_channel,
+    const float* green_channel,
+    uint32_t vertex_count
+) {
+    ResolvedClothVertexColors out;
+    if (!red_channel || !green_channel || vertex_count == 0) {
+        return out;
+    }
+
+    out.pin_weights.assign(vertex_count, 0.0f);
+    out.tether_weights.assign(vertex_count, 1.0f);
+
+    float min_r = 1.0f, max_r = 0.0f;
+    float min_g = 1.0f, max_g = 0.0f;
+    float max_rg_diff = 0.0f;
+    for (uint32_t i = 0; i < vertex_count; ++i) {
+        const float r = std::clamp(std::isfinite(red_channel[i]) ? red_channel[i] : 0.0f, 0.0f, 1.0f);
+        const float g = std::clamp(std::isfinite(green_channel[i]) ? green_channel[i] : 1.0f, 0.0f, 1.0f);
+        min_r = std::min(min_r, r);
+        max_r = std::max(max_r, r);
+        min_g = std::min(min_g, g);
+        max_g = std::max(max_g, g);
+        max_rg_diff = std::max(max_rg_diff, std::abs(r - g));
+    }
+
+    // 1. Guard against unpainted uniform-white (1,1,1) or uniform-black (0,0,0) GLTF COLOR_0 defaults
+    const bool uniform_white = (min_r >= 0.995f && min_g >= 0.995f);
+    const bool uniform_black = (max_r <= 0.005f && max_g <= 0.005f);
+    if (uniform_white || uniform_black) {
+        return out;
+    }
+
+    // 2. Detect explicit Red pins without misclassifying:
+    //    - Red (1,0,0) painted on a default white (1,1,1) canvas (where min_r >= 0.5), or
+    //    - Grayscale weight maps (R == G in [0..1], where 0 = pinned and 1 = free).
+    const bool is_grayscale = (max_rg_diff <= 0.01f);
+    const bool has_red_pins = !is_grayscale && (max_r > 0.5f) && (min_r < 0.5f);
+    const bool red_only_black_canvas = has_red_pins && (max_g <= 0.005f);
+    const bool has_green_tether = !red_only_black_canvas && (min_g < 0.995f);
+
+    out.has_red_pins = has_red_pins;
+    out.has_green_tether = has_green_tether;
+    out.has_explicit_painting = has_red_pins || has_green_tether;
+
+    if (!out.has_explicit_painting) {
+        return out;
+    }
+
+    for (uint32_t i = 0; i < vertex_count; ++i) {
+        const float r = std::clamp(std::isfinite(red_channel[i]) ? red_channel[i] : 0.0f, 0.0f, 1.0f);
+        const float g = std::clamp(std::isfinite(green_channel[i]) ? green_channel[i] : 1.0f, 0.0f, 1.0f);
+
+        if (red_only_black_canvas) {
+            const bool pinned = (r > 0.5f);
+            out.pin_weights[i] = pinned ? 1.0f : 0.0f;
+            out.tether_weights[i] = pinned ? 0.0f : (1.0f - r);
+            if (pinned) out.pinned_vertex_count++;
+        } else {
+            const bool pinned = (has_red_pins && r > 0.5f) || (g <= 0.005f);
+            out.pin_weights[i] = pinned ? 1.0f : 0.0f;
+            out.tether_weights[i] = pinned ? 0.0f : g;
+            if (pinned) out.pinned_vertex_count++;
+        }
+    }
+
+    return out;
+}
+
 ImportedMeshResult import_arbitrary_cloth_mesh(
     XPBDSolver& solver,
     const Vec3* render_vertices,

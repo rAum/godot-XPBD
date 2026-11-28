@@ -110,6 +110,16 @@ Copy the self-contained folder `demo/addons/xpbd_physics/` into any Godot 4.7+ p
 
 - **Automatic `CollisionShape3D` / `PhysicsBody3D` Sync**: Add any `StaticBody3D`, `CharacterBody3D`, `RigidBody3D`, or `CollisionShape3D` (`SphereShape3D`, `CapsuleShape3D`, `BoxShape3D` with full OBB rotation, `WorldBoundaryShape3D`) to the `"xpbd_collider"` group — `XPBDWorld3D` syncs poses every tick with **continuous substep interpolation** and **two-way `RigidBody3D` impulse feedback**.
 - **Arbitrary `ArrayMesh` / GLTF & GPU-Skinned `Skeleton3D` Cloth**: Assign any `Mesh` (+ optional `Skin` & `surface_index`) to `XPBDCloth3D.source_mesh` and a `Skeleton3D` to `skeleton_path` on **either GPU Compute or CPU**. Uses 3×3×3 neighbor-checked UV-seam welding, smooth-hem bending, cross-panel seam stitching (`panel_join_distance`, `panel_join_min_y_ratio`), Havok/Chaos-style **max-distance tether, backstop sphere & hem max-rise cap** (`max_distance_scale`, `backstop_radius`, `max_rise_height`), **standing-safe rest-pose collider relief + bone-attached capsules** (`add_bone_capsule_collider`, `enable_rest_collider_relief`, `standing_collider_scale`), automatic teleport handling, and camera-distance LOD/freeze.
+  - **Vertex Color Channel Convention (`ARRAY_COLOR` / glTF `COLOR_0`)**:
+    | Painting Style | Pinning (`inv_mass = 0`) | Tether Slack (`max_distance = weight * max_distance_scale`) |
+    |---|---|---|
+    | **Green-only** (`R = 0`, `G ∈ [0, 1]`) | `G ≤ 0.005` pins particle | `G` directly (no Red required; `auto_pin_top_band` disabled) |
+    | **Red + Green** (`R > 0.5` pin, `G ∈ [0, 1]` tether) | `R > 0.5` or `G ≤ 0.005` | `0` when pinned, else `G` |
+    | **Red-only on black** (`R ∈ [0, 1]`, `G = 0`) | `R > 0.5` | `1 - R` |
+    | **Red on default white `(1,1,1)`** (`G = 0` where painted) | `G ≤ 0.005` | `G` (unpainted white skirt stays free) |
+    | **Grayscale weight map** (`R ≈ G ∈ [0, 1]`) | `G ≤ 0.005` | `G` (`0` = pinned, `1` = full slack) |
+    | **No colors / uniform `(1,1,1)` or `(0,0,0)`** | Falls back to `auto_pin_top_band` | `1.0` everywhere |
+    > Coincident vertices across welded UV seams take `min(tether_weight)` so the tightest constraint always wins.
 - **Production Ropes & Interlocking Metal Chains (`XPBDRope3D`)**: Switch `render_mode` between smooth Bishop-frame **TubeMesh** and single-draw-call instanced **ChainLinks (`MultiMesh`)** with alternating 90° interlocking links. Bind `start_anchor` / `end_anchor` `NodePath`s to any moving `Node3D` / `RigidBody3D` with optional two-way taut-rope tension coupling (`two_way_anchor_tension`).
 
 ## Running the Real-Game Use-Case Demo

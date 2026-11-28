@@ -545,6 +545,160 @@ static void test_coat_skirt_garment_parity() {
     std::printf("[PASS] test_coat_skirt_garment_parity (3x3x3 weld, panel joins + slit, hem max-rise cap, standing-safe colliders)\n");
 }
 
+static void test_cloth_vertex_color_resolution() {
+    // 1. Green-only tether painting (R=0 everywhere, G=0 at waist/belt -> G=1 at hem):
+    //    MUST NOT be discarded! G<=0.005 pins (inv_mass=0), G>0.005 preserves exact tether slack!
+    {
+        float r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float g[4] = {0.0f, 0.1f, 0.5f, 1.0f};
+        auto res = resolve_cloth_vertex_colors(r, g, 4);
+        EXPECT_TRUE(res.has_explicit_painting, "Green-only map is detected as explicit painting");
+        EXPECT_TRUE(!res.has_red_pins && res.has_green_tether, "Green-only flags set cleanly");
+        EXPECT_TRUE(res.pinned_vertex_count == 1, "G=0 vertex is pinned even without Red");
+        EXPECT_TRUE(res.pin_weights[0] > 0.5f && res.pin_weights[1] < 0.5f && res.pin_weights[3] < 0.5f, "Pin mask matches G<=0.005");
+        EXPECT_TRUE(std::abs(res.tether_weights[0] - 0.0f) < 1e-5f, "G=0 -> tether 0.0");
+        EXPECT_TRUE(std::abs(res.tether_weights[1] - 0.1f) < 1e-5f, "G=0.1 -> tether 0.1 (not discarded to 1.0!)");
+        EXPECT_TRUE(std::abs(res.tether_weights[2] - 0.5f) < 1e-5f, "G=0.5 -> tether 0.5");
+        EXPECT_TRUE(std::abs(res.tether_weights[3] - 1.0f) < 1e-5f, "G=1.0 -> tether 1.0");
+    }
+
+    // 2. Green-only non-zero gradient (R=0, G in [0.05..1.0], no zero vertices):
+    //    Still explicit painting so auto_pin_top_band does NOT hijack the garment, and exact G tethers apply!
+    {
+        float r[3] = {0.0f, 0.0f, 0.0f};
+        float g[3] = {0.05f, 0.3f, 1.0f};
+        auto res = resolve_cloth_vertex_colors(r, g, 3);
+        EXPECT_TRUE(res.has_explicit_painting, "Non-zero Green-only gradient is detected as explicit painting");
+        EXPECT_TRUE(res.pinned_vertex_count == 0, "No vertices falsely pinned when min G > 0.005");
+        EXPECT_TRUE(std::abs(res.tether_weights[0] - 0.05f) < 1e-5f, "G=0.05 preserved");
+        EXPECT_TRUE(std::abs(res.tether_weights[1] - 0.3f) < 1e-5f, "G=0.3 preserved");
+    }
+
+    // 3. Red + Green channel-packed mask (R=1 pins, G=tether)
+    {
+        float r[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+        float g[4] = {0.0f, 0.2f, 0.6f, 1.0f};
+        auto res = resolve_cloth_vertex_colors(r, g, 4);
+        EXPECT_TRUE(res.has_explicit_painting && res.has_red_pins && res.has_green_tether, "Red+Green detected");
+        EXPECT_TRUE(res.pinned_vertex_count == 1 && res.pin_weights[0] > 0.5f, "Red vertex pinned");
+        EXPECT_TRUE(std::abs(res.tether_weights[0] - 0.0f) < 1e-5f, "Red pin tether = 0");
+        EXPECT_TRUE(std::abs(res.tether_weights[1] - 0.2f) < 1e-5f, "G=0.2 tether preserved");
+        EXPECT_TRUE(std::abs(res.tether_weights[3] - 1.0f) < 1e-5f, "G=1.0 tether preserved");
+    }
+
+    // 4. Red-only on black canvas (R in [0..1], G=0 everywhere): R>0.5 pins, tether = 1 - R
+    {
+        float r[3] = {1.0f, 0.25f, 0.0f};
+        float g[3] = {0.0f, 0.0f, 0.0f};
+        auto res = resolve_cloth_vertex_colors(r, g, 3);
+        EXPECT_TRUE(res.has_explicit_painting && res.has_red_pins && !res.has_green_tether, "Red-only on black detected");
+        EXPECT_TRUE(res.pinned_vertex_count == 1 && res.pin_weights[0] > 0.5f, "R=1 pinned, R=0.25/0 free");
+        EXPECT_TRUE(std::abs(res.tether_weights[1] - 0.75f) < 1e-5f, "Red-only tether = 1 - R");
+        EXPECT_TRUE(std::abs(res.tether_weights[2] - 1.0f) < 1e-5f, "R=0 tether = 1.0");
+    }
+
+    // 5. Red painted on default white (1,1,1) canvas: waist (1,0,0), skirt (1,1,1)
+    {
+        float r[3] = {1.0f, 1.0f, 1.0f};
+        float g[3] = {0.0f, 0.4f, 1.0f};
+        auto res = resolve_cloth_vertex_colors(r, g, 3);
+        EXPECT_TRUE(res.has_explicit_painting && !res.has_red_pins && res.has_green_tether, "Red on white uses G channel without pinning white skirt");
+        EXPECT_TRUE(res.pinned_vertex_count == 1 && res.pin_weights[0] > 0.5f && res.pin_weights[2] < 0.5f, "Only red waist pinned, white skirt stays free");
+        EXPECT_TRUE(std::abs(res.tether_weights[1] - 0.4f) < 1e-5f, "Mid blend tether = 0.4");
+    }
+
+    // 6. Grayscale weight map (R == G in [0..1], 0 = pinned waist, 1 = free hem): must NOT invert!
+    {
+        float r[3] = {0.0f, 0.35f, 1.0f};
+        float g[3] = {0.0f, 0.35f, 1.0f};
+        auto res = resolve_cloth_vertex_colors(r, g, 3);
+        EXPECT_TRUE(res.has_explicit_painting && !res.has_red_pins && res.has_green_tether, "Grayscale mask treated as G tether, not inverted Red pins");
+        EXPECT_TRUE(res.pinned_vertex_count == 1 && res.pin_weights[0] > 0.5f && res.pin_weights[2] < 0.5f, "Black waist pinned, white hem free");
+        EXPECT_TRUE(std::abs(res.tether_weights[1] - 0.35f) < 1e-5f, "Grayscale 0.35 tether preserved");
+    }
+
+    // 7. Unpainted uniform white (1,1,1) and uniform black (0,0,0) GLTF defaults: ignored
+    {
+        float rw[3] = {1.0f, 1.0f, 1.0f};
+        float gw[3] = {1.0f, 1.0f, 1.0f};
+        auto resw = resolve_cloth_vertex_colors(rw, gw, 3);
+        EXPECT_TRUE(!resw.has_explicit_painting && resw.pinned_vertex_count == 0, "Uniform white GLTF default ignored");
+
+        float rb[3] = {0.0f, 0.0f, 0.0f};
+        float gb[3] = {0.0f, 0.0f, 0.0f};
+        auto resb = resolve_cloth_vertex_colors(rb, gb, 3);
+        EXPECT_TRUE(!resb.has_explicit_painting && resb.pinned_vertex_count == 0, "Uniform black GLTF default ignored");
+    }
+
+    // 8. End-to-end Green-only flap tether slack verification:
+    //    Upper flap particle painted G=0.1 with max_distance_scale=0.35m MUST stay within 0.035m
+    //    (NOT get discarded to 0.35m!), and G=0 belt pins MUST follow animated skinned pose cleanly.
+    {
+        XPBDSolver solver;
+        solver.config().substeps = 6;
+        solver.config().gravity = {0.0f, -9.81f, 0.0f};
+
+        // 3-row x 2-col vertical front flap: row 0 = belt (G=0), row 1 = upper flap (G=0.1), row 2 = hem (G=1.0)
+        std::vector<Vec3> verts = {
+            {-0.15f, 1.0f, 0.0f}, {0.15f, 1.0f, 0.0f},
+            {-0.15f, 0.7f, 0.0f}, {0.15f, 0.7f, 0.0f},
+            {-0.15f, 0.3f, 0.0f}, {0.15f, 0.3f, 0.0f}
+        };
+        std::vector<uint32_t> idx = {
+            0, 1, 2,  1, 3, 2,
+            2, 3, 4,  3, 5, 4
+        };
+        float r[6] = {0, 0, 0, 0, 0, 0};
+        float g[6] = {0.0f, 0.0f, 0.1f, 0.1f, 1.0f, 1.0f};
+        auto vcol = resolve_cloth_vertex_colors(r, g, 6);
+        EXPECT_TRUE(vcol.has_explicit_painting && vcol.pinned_vertex_count == 2, "Flap belt pinned via G=0");
+
+        auto imp = import_arbitrary_cloth_mesh(
+            solver, verts.data(), 6, idx.data(), static_cast<uint32_t>(idx.size()),
+            vcol.pin_weights.data(), 0.0f, 0.0001f, 0.02f
+        );
+        EXPECT_TRUE(imp.pinned_particle_count == 2, "Importer pins 2 belt particles");
+
+        // Skeleton-driven: clear static rest pins and install skinned tethers with max_distance_scale=0.35
+        solver.clear_pins();
+        std::vector<SkinnedTetherConstraint> tethers;
+        for (uint32_t i = 0; i < solver.particles().count; ++i) {
+            SkinnedTetherConstraint t;
+            t.particle = i;
+            t.target_pos = solver.particles().get_pos(i);
+            t.prev_target_pos = t.target_pos;
+            t.max_distance = (solver.particles().inv_mass[i] <= 0.0f) ? 0.0f : (vcol.tether_weights[i] * 0.35f);
+            tethers.push_back(t);
+        }
+        solver.set_skinned_tethers(std::move(tethers));
+
+        // Blow strong horizontal wind + shift skeleton forward by +0.4m over 20 frames
+        solver.config().wind_velocity = {0.0f, 0.0f, 12.0f};
+        solver.config().wind_drag = 0.08f;
+        for (int f = 1; f <= 20; ++f) {
+            float z_shift = 0.02f * static_cast<float>(f);
+            for (uint32_t k = 0; k < 6; ++k) {
+                Vec3 tp = verts[k] + Vec3{0.0f, 0.0f, z_shift};
+                solver.update_skinned_target(k, tp, {0.0f, 0.0f, 1.0f});
+            }
+            solver.step(1.0f / 60.0f);
+        }
+
+        // Belt pins (0, 1) must match animated target (z = 0.40) within 1e-4m!
+        Vec3 belt0 = solver.particles().get_pos(0);
+        Vec3 belt0_target = verts[0] + Vec3{0.0f, 0.0f, 0.40f};
+        EXPECT_TRUE((belt0 - belt0_target).length() < 1e-4f, "Skinned belt pin tracks animated target with zero static-pin tug-of-war");
+
+        // Upper flap (2, 3) has G=0.1 -> max slack 0.035m (must NOT swing out to 0.35m!)
+        Vec3 flap2 = solver.particles().get_pos(2);
+        Vec3 flap2_target = verts[2] + Vec3{0.0f, 0.0f, 0.40f};
+        float flap_slack = (flap2 - flap2_target).length();
+        EXPECT_TRUE(flap_slack <= 0.036f, "Upper flap (G=0.1) stays clamped within 0.035m tether instead of swinging open to 0.35m");
+    }
+
+    std::printf("[PASS] test_cloth_vertex_color_resolution (Green-only, non-zero G, R+G, R-only, R-on-white, grayscale, uniform defaults, skinned flap)\n");
+}
+
 int main() {
     std::printf("=== Running Stability & Real-Game Use-Case Soak Tests ===\n");
     test_arbitrary_array_mesh_uv_welding();
@@ -553,6 +707,7 @@ int main() {
     test_sorted_pbf_fluid_with_moving_obb();
     test_skinned_tethers_teleport_tangents_and_chains();
     test_coat_skirt_garment_parity();
+    test_cloth_vertex_color_resolution();
 
     if (g_failures == 0) {
         std::printf("\nALL STABILITY & REAL-USE-CASE TESTS PASSED!\n");

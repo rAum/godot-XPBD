@@ -26,6 +26,29 @@ struct ImportedMeshResult {
     uint32_t panel_join_count = 0;
 };
 
+// Resolved per-vertex pinning & skinned tether weights from mesh vertex colors (ARRAY_COLOR).
+// Supports:
+//  - Green-only tether painting (R=0, G in [0..1]; G <= 0.005 pins particle, G > 0.005 scales max_distance_scale)
+//  - Red + Green channel-packed masks (R > 0.5 pins particle, G scales max_distance_scale)
+//  - Red-only on black canvas (R > 0.5 pins particle, 1 - R scales max_distance_scale)
+//  - Red painted on default white (1,1,1) canvas (G drops to 0 at painted red pins -> G pins & tethers)
+//  - Grayscale weight maps (R == G in [0..1]; 0 = pinned, 1 = full tether)
+//  - Unpainted uniform white (1,1,1) or uniform black (0,0,0) GLTF defaults (ignored; allows auto_pin_top_band)
+struct ResolvedClothVertexColors {
+    std::vector<float> pin_weights;     // Per render vertex: > 0.5 pins the welded particle (inv_mass = 0)
+    std::vector<float> tether_weights;  // Per render vertex: [0..1] multiplier for max_distance_scale
+    bool has_explicit_painting = false; // True when non-default R or G weights are present
+    bool has_red_pins = false;
+    bool has_green_tether = false;
+    uint32_t pinned_vertex_count = 0;
+};
+
+ResolvedClothVertexColors resolve_cloth_vertex_colors(
+    const float* red_channel,
+    const float* green_channel,
+    uint32_t vertex_count
+);
+
 GeneratedMesh build_cloth_grid(
     XPBDSolver& solver,
     uint32_t cols,
