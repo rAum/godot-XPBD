@@ -2336,13 +2336,24 @@ void StructuralDestructionSolver::resolve_island_world_collisions(
     };
 
     (void)h;
+    const bool has_terrain = terrain_.valid();
     bool has_plane_collider = false;
     for (const auto& col : colliders_) {
         if (col.type == ColliderType::PLANE) { has_plane_collider = true; break; }
     }
 
     auto test_vertex = [&](const Vec3& pt) {
-        if (!has_plane_collider && pt.y < config_.ground_y) {
+        if (has_terrain) {
+            float h_y = config_.ground_y;
+            Vec3 h_n{0.0f, 1.0f, 0.0f};
+            terrain_.sample_or_flat(pt.x, pt.z, config_.ground_y, h_y, h_n);
+            if (pt.y < h_y) {
+                // Exact orthogonal penetration into the sloped terrain tangent plane: (h_y - pt.y) * n_y
+                float pen = (h_y - pt.y) * std::max(0.12f, h_n.y);
+                pen = std::min(pen, 0.45f);
+                resolve_point(pt, h_n, pen, terrain_.friction, terrain_.restitution, {0, 0, 0});
+            }
+        } else if (!has_plane_collider && pt.y < config_.ground_y) {
             resolve_point(pt, {0, 1, 0}, config_.ground_y - pt.y, 0.76f, 0.07f, {0, 0, 0});
         }
         for (const auto& col : colliders_) {
@@ -2742,9 +2753,12 @@ void StructuralDestructionSolver::step_island_physics(float dt) {
         for (const auto& [qii, _p, _i] : pending_splits) if (qii == ii) { already_queued = true; break; }
         if (already_queued) continue;
         // If a massive compound floor/wall (e.g. >12 chunks) is collapsing under gravity, internal shear/impact fractures it progressively!
-        if (isl.age > 0.22f && (isl.pos.y < isl.bounding_radius * 0.92f || isl.chunks.size() > 16)) {
+        float local_gy = config_.ground_y;
+        Vec3 local_gn{0.0f, 1.0f, 0.0f};
+        sample_ground_surface(isl.pos.x, isl.pos.z, local_gy, local_gn);
+        if (isl.age > 0.22f && ((isl.pos.y - local_gy) < isl.bounding_radius * 0.92f || isl.chunks.size() > 16)) {
             Vec3 crush_pt{isl.pos.x + next_rand_signed() * 0.4f,
-                          std::max(0.25f, isl.pos.y - isl.local_half_extents.y * 0.75f),
+                          std::max(local_gy + 0.25f, isl.pos.y - isl.local_half_extents.y * 0.75f),
                           isl.pos.z + next_rand_signed() * 0.4f};
             pending_splits.emplace_back(ii, crush_pt, isl.mass * 2.5f);
         }
@@ -3066,6 +3080,153 @@ void StructuralDestructionSolver::drain_debris_requests(std::vector<DebrisSpawnR
 void StructuralDestructionSolver::drain_events(std::vector<DestructionEvent>& out) {
     out.insert(out.end(), pending_events_.begin(), pending_events_.end());
     pending_events_.clear();
+}
+
+namespace {
+
+float compute_chunk_bottom_y(const DestructibleChunk& ch) {
+    if (!ch.geometry.unique_verts.empty()) {
+        float min_y = 1e30f;
+        for (const Vec3& v : ch.geometry.unique_verts) {
+            Vec3 wp = ch.pos + ch.rot.rotate(v);
+            min_y = std::min(min_y, wp.y);
+        }
+        return min_y;
+    }
+    Vec3 ax = ch.rot.rotate({ch.half_extents.x, 0.0f, 0.0f});
+    Vec3 ay = ch.rot.rotate({0.0f, ch.half_extents.y, 0.0f});
+    Vec3 az = ch.rot.rotate({0.0f, 0.0f, ch.half_extents.z});
+    return ch.pos.y - (std::abs(ax.y) + std::abs(ay.y) + std::abs(az.y));
+}
+
+} // namespace
+
+uint32_t StructuralDestructionSolver::recompute_grounded_chunks(float ground_epsilon) {
+    uint32_t grounded_count = 0;
+    const float eps = std::max(0.01f, ground_epsilon);
+    for (auto& ch : chunks_) {
+        if (ch.role == ChunkRole::VISUAL_ONLY) continue;
+        if (ch.flags & (CHUNK_DYNAMIC | CHUNK_DEMOTED | CHUNK_DESTROYED)) continue;
+        float gy = config_.ground_y;
+        Vec3 gn{0.0f, 1.0f, 0.0f};
+        sample_ground_surface(ch.pos.x, ch.pos.z, gy, gn);
+        const float min_y = compute_chunk_bottom_y(ch);
+        if (min_y <= gy + eps) {
+            ch.flags |= CHUNK_GROUNDED;
+            ++grounded_count;
+        } else {
+            ch.flags &= ~CHUNK_GROUNDED;
+        }
+    }
+    graph_dirty_ = true;
+    analyze_structure();
+    return grounded_count;
+}
+
+void StructuralDestructionSolver::compute_chunk_grounding_diagnostics(
+    float ground_epsilon,
+    std::vector<ChunkGroundingInfo>& out_info,
+    const std::vector<float>* per_chunk_ground_y,
+    float overhang_stress_threshold
+) const {
+    out_info.clear();
+    const uint32_t n = static_cast<uint32_t>(chunks_.size());
+    if (n == 0) return;
+
+    const float eps = std::max(0.01f, ground_epsilon);
+
+    // Build read-only adjacency for intact bonds so diagnostics work even before analyze_structure().
+    std::vector<std::vector<uint32_t>> adj(n);
+    for (const auto& b : bonds_) {
+        if (b.broken) continue;
+        if (b.chunk_a < n && b.chunk_b < n) {
+            adj[b.chunk_a].push_back(b.chunk_b);
+            adj[b.chunk_b].push_back(b.chunk_a);
+        }
+    }
+
+    std::vector<float> clearances(n, 0.0f);
+    std::vector<uint8_t> is_physical(n, 0);
+    std::vector<uint8_t> valid_foundation(n, 0);
+    std::vector<uint8_t> reachable(n, 0);
+    std::queue<uint32_t> q;
+
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto& ch = chunks_[i];
+        if (ch.role == ChunkRole::VISUAL_ONLY) continue;
+        if (ch.flags & (CHUNK_DESTROYED | CHUNK_DEMOTED)) continue;
+        is_physical[i] = 1;
+
+        float gy = config_.ground_y;
+        if (per_chunk_ground_y && i < per_chunk_ground_y->size() && std::isfinite((*per_chunk_ground_y)[i])) {
+            gy = (*per_chunk_ground_y)[i];
+        } else {
+            Vec3 gn{0.0f, 1.0f, 0.0f};
+            sample_ground_surface(ch.pos.x, ch.pos.z, gy, gn);
+        }
+
+        const float min_y = compute_chunk_bottom_y(ch);
+        clearances[i] = min_y - gy;
+
+        // A chunk is a valid grounded foundation iff it is anchored (CHUNK_GROUNDED) AND
+        // its bottom actually rests on/within ground_epsilon of the terrain/floor surface.
+        if ((ch.flags & CHUNK_GROUNDED) && !(ch.flags & CHUNK_DYNAMIC) && clearances[i] <= eps) {
+            valid_foundation[i] = 1;
+            reachable[i] = 1;
+            q.push(i);
+        }
+    }
+
+    while (!q.empty()) {
+        uint32_t u = q.front();
+        q.pop();
+        for (uint32_t v : adj[u]) {
+            if (!is_physical[v] || reachable[v]) continue;
+            if (chunks_[v].flags & CHUNK_DYNAMIC) continue;
+            reachable[v] = 1;
+            q.push(v);
+        }
+    }
+
+    out_info.reserve(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!is_physical[i]) continue;
+        const auto& ch = chunks_[i];
+        ChunkGroundingInfo info;
+        info.chunk_index = i;
+        info.ground_clearance = clearances[i];
+        info.stress_ratio = ch.stress_ratio;
+
+        if (valid_foundation[i]) {
+            info.state = ChunkGroundingState::GROUNDED_FOUNDATION;
+        } else if (!reachable[i] || (ch.flags & CHUNK_DYNAMIC) || ch.stress_ratio >= overhang_stress_threshold) {
+            info.state = ChunkGroundingState::FLOATING_OVERHANG;
+        } else {
+            info.state = ChunkGroundingState::SUPPORTED;
+        }
+        out_info.push_back(info);
+    }
+}
+
+void StructuralDestructionSolver::step_batch(
+    JobSystem* jobs,
+    StructuralDestructionSolver* const* solvers,
+    size_t count,
+    float dt,
+    uint32_t parallel_threshold
+) {
+    if (!solvers || count == 0 || dt <= 0.0f) return;
+    if (jobs && count >= static_cast<size_t>(std::max(2u, parallel_threshold))) {
+        jobs->parallel_for(static_cast<uint32_t>(count), 1u, [&](uint32_t begin, uint32_t end) {
+            for (uint32_t i = begin; i < end; ++i) {
+                if (solvers[i]) solvers[i]->step(dt);
+            }
+        });
+    } else {
+        for (size_t i = 0; i < count; ++i) {
+            if (solvers[i]) solvers[i]->step(dt);
+        }
+    }
 }
 
 } // namespace xpbd

@@ -20,6 +20,7 @@
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/rid.hpp>
+#include <godot_cpp/variant/vector2.hpp>
 #include <godot_cpp/variant/vector3.hpp>
 #include <godot_cpp/variant/vector4.hpp>
 
@@ -29,6 +30,8 @@
 #include <vector>
 
 namespace xpbd {
+
+class XPBDWorld3D;
 
 // -----------------------------------------------------------------------------
 // XPBDDebrisPool3D: Shared Layer-2 Visual-Only 3D Debris Pool
@@ -84,6 +87,18 @@ public:
     void set_ground_y(float y) { ground_y_ = y; }
     float get_ground_y() const { return ground_y_; }
 
+    void set_terrain_heightfield_data(
+        const godot::Vector2& origin_xz,
+        const godot::Vector2& cell_size,
+        int width,
+        int depth,
+        const godot::PackedFloat32Array& heights,
+        float friction = 0.72f,
+        float restitution = 0.08f
+    );
+    void clear_terrain_heightfield();
+    bool has_terrain_heightfield() const { return local_terrain_.valid(); }
+
     void set_debris_mesh(const godot::Ref<godot::Mesh>& mesh) { debris_mesh_ = mesh; }
     godot::Ref<godot::Mesh> get_debris_mesh() const { return debris_mesh_; }
 
@@ -106,6 +121,9 @@ private:
         DebrisPoolConfig config;
         std::vector<DebrisPoolSolver::SlotUpdate> spawns;
         std::vector<Collider> colliders;
+        TerrainHeightfield terrain_update;
+        bool has_terrain_update = false;
+        bool clear_terrain = false;
     };
 
     void setup_multimesh(uint32_t count);
@@ -123,6 +141,11 @@ private:
     std::unique_ptr<DebrisPoolSolver> cpu_solver_;
     godot::PackedFloat32Array cpu_mm_buffer_;
     std::vector<Collider> local_colliders_;
+    TerrainHeightfield local_terrain_;
+    bool manual_terrain_ = false;
+    bool gpu_terrain_dirty_ = false;
+    bool gpu_terrain_clear_ = false;
+    uint64_t synced_world_terrain_version_ = 0;
 
     RDDebrisCompute gpu_compute_;
     bool gpu_active_ = false;
@@ -198,6 +221,15 @@ public:
     void _ready() override;
     void _exit_tree() override;
     void _physics_process(double delta) override;
+    void _notification(int p_what);
+
+    // Multi-structure parallel stepping hooks invoked by XPBDWorld3D
+    void on_world_detached() { registered_world_ = nullptr; }
+    void mark_stepped_by_world() { stepped_by_world_ = true; }
+    bool prepare_parallel_step(float dt, XPBDWorld3D* world);
+    void execute_parallel_step(float dt);
+    void commit_parallel_step(XPBDWorld3D* world);
+    void append_physics_body_rids(godot::TypedArray<godot::RID>& out_rids) const;
 
     void rebuild_structure();
 
@@ -250,6 +282,31 @@ public:
     void apply_tuning_profile(const godot::Dictionary& profile);
     // Auto-detect local ground_y via downward PhysicsDirectSpaceState3D raycast (for hills & elevated floors!)
     float detect_ground_y(float max_ray_dist = 20.0f);
+
+    // Sloped / mountain terrain heightfield collision API (for rubble rolling down steep hills!)
+    bool sample_terrain_heightfield(
+        float radius = -1.0f,
+        int grid_resolution = -1,
+        float max_ray_height = 25.0f,
+        float max_ray_depth = 60.0f
+    );
+    void set_terrain_heightfield_data(
+        const godot::Vector2& origin_xz,
+        const godot::Vector2& cell_size,
+        int width,
+        int depth,
+        const godot::PackedFloat32Array& heights,
+        float friction = 0.72f,
+        float restitution = 0.08f
+    );
+    void clear_terrain_heightfield();
+    bool has_terrain_heightfield() const;
+    godot::Dictionary sample_terrain_height(const godot::Vector3& local_pos) const;
+    godot::Dictionary get_terrain_preview_grid(int max_res = 25) const;
+
+    // Grounded foundation (green) vs. floating overhang (red) diagnostics for Editor 3D Gizmo & placement!
+    int recompute_grounded_chunks(float ground_epsilon = -1.0f, bool raycast_scene_floor = true);
+    godot::Dictionary get_chunk_grounding_diagnostics(float ground_epsilon = -1.0f, bool raycast_scene_floor = true) const;
 
     // Shader material getters so custom GDScript effects can animate uniforms directly
     godot::Ref<godot::ShaderMaterial> get_opaque_shader_material() const { return voronoi_shader_mat_; }
@@ -410,6 +467,30 @@ public:
     void set_auto_detect_ground_y(bool a) { auto_detect_ground_y_ = a; }
     bool get_auto_detect_ground_y() const { return auto_detect_ground_y_; }
 
+    void set_enable_terrain_collision(bool e);
+    bool get_enable_terrain_collision() const { return enable_terrain_collision_; }
+
+    void set_terrain_sample_radius(float r) { terrain_sample_radius_ = std::clamp(r, 2.0f, 128.0f); }
+    float get_terrain_sample_radius() const { return terrain_sample_radius_; }
+
+    void set_terrain_grid_resolution(int res) { terrain_grid_resolution_ = std::clamp(res, 5, 97); }
+    int get_terrain_grid_resolution() const { return terrain_grid_resolution_; }
+
+    void set_terrain_collision_mask(uint32_t mask) { terrain_collision_mask_ = mask; }
+    uint32_t get_terrain_collision_mask() const { return terrain_collision_mask_; }
+
+    void set_terrain_friction(float f);
+    float get_terrain_friction() const { return terrain_friction_; }
+
+    void set_terrain_restitution(float r);
+    float get_terrain_restitution() const { return terrain_restitution_; }
+
+    void set_show_foundation_gizmo(bool show);
+    bool get_show_foundation_gizmo() const { return show_foundation_gizmo_; }
+
+    void set_foundation_ground_epsilon(float eps);
+    float get_foundation_ground_epsilon() const { return foundation_ground_epsilon_; }
+
     void set_solver_substeps(int s);
     int get_solver_substeps() const { return solver_substeps_; }
 
@@ -533,7 +614,10 @@ private:
     void update_attached_nodes();
     void mark_navigation_dirty(const godot::Vector3& world_pos, float extent);
     void flush_navigation_dirty(float dt);
-    void update_palette_texture();
+    void update_palette_texture(bool already_packed = false);
+    void sync_world_terrain_if_needed(XPBDWorld3D* world);
+    void register_with_world();
+    void unregister_from_world();
     void update_rebar_multimesh();
     void record_scorch_spot(const godot::Vector3& local_center, float radius);
     void upload_scorch_uniforms();
@@ -639,6 +723,26 @@ private:
     // Fine-grained solver tradeoff overrides & Distance LOD
     float ground_y_ = 0.0f;
     bool auto_detect_ground_y_ = false;
+    bool enable_terrain_collision_ = false;
+    float terrain_sample_radius_ = 18.0f;
+    int terrain_grid_resolution_ = 33;
+    uint32_t terrain_collision_mask_ = 1;
+    float terrain_friction_ = 0.72f;
+    float terrain_restitution_ = 0.08f;
+    bool show_foundation_gizmo_ = true;
+    float foundation_ground_epsilon_ = 0.12f;
+
+    TerrainHeightfield local_terrain_;
+    bool manual_local_terrain_ = false;
+    uint64_t synced_world_terrain_version_ = 0;
+
+    // Parallel multi-structure stepping state (managed by XPBDWorld3D)
+    XPBDWorld3D* registered_world_ = nullptr;
+    bool stepped_by_world_ = false;
+    uint32_t parallel_hit_broken_ = 0;
+    bool parallel_stepped_solver_ = false;
+    bool parallel_palette_dirty_ = false;
+    bool parallel_palette_packed_ = false;
     int solver_substeps_ = 0;               // 0 = Auto from tier
     int solver_equilibrium_iterations_ = 0; // 0 = Auto from tier
     int solver_max_active_islands_ = 0;     // 0 = Auto from tier
@@ -714,6 +818,7 @@ private:
     std::vector<ColliderImpulseFeedback> collider_feedback_;
     std::vector<DebrisSpawnRequest> scratch_debris_;
     std::vector<DestructionEvent> scratch_events_;
+    std::vector<float> scratch_palette_floats_;
 };
 
 } // namespace xpbd

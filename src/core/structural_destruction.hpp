@@ -237,6 +237,23 @@ enum ChunkFlags : uint16_t {
     CHUNK_DESTROYED      = 1 << 4
 };
 
+// Classification used by the Editor 3D Gizmo and placement diagnostics:
+// Green = grounded foundation resting on terrain/floor
+// Neutral = upper structural chunk safely supported via intact bonds to a grounded foundation
+// Red = floating/disconnected chunk, foundation hovering off a ledge/cliff, or overloaded cantilever overhang
+enum class ChunkGroundingState : uint8_t {
+    GROUNDED_FOUNDATION = 0,
+    SUPPORTED           = 1,
+    FLOATING_OVERHANG   = 2
+};
+
+struct ChunkGroundingInfo {
+    uint32_t chunk_index = 0;
+    ChunkGroundingState state = ChunkGroundingState::SUPPORTED;
+    float ground_clearance = 0.0f; // chunk_min_y - terrain_y (<= epsilon means resting on ground)
+    float stress_ratio = 0.0f;
+};
+
 struct DestructibleChunk {
     Vec3 rest_pos{0, 0, 0};
     Quat rest_rot{0, 0, 0, 1};
@@ -625,6 +642,37 @@ public:
 
     void set_colliders(const std::vector<Collider>& colliders) { colliders_ = colliders; }
 
+    // Sloped / mountain terrain heightfield collisions (replaces flat ground_y when valid!)
+    void set_terrain_heightfield(const TerrainHeightfield& hf) { terrain_ = hf; }
+    void clear_terrain_heightfield() { terrain_.clear(); }
+    bool has_terrain_heightfield() const { return terrain_.valid(); }
+    const TerrainHeightfield& terrain_heightfield() const { return terrain_; }
+    void sample_ground_surface(float x, float z, float& out_y, Vec3& out_normal) const {
+        terrain_.sample_or_flat(x, z, config_.ground_y, out_y, out_normal);
+    }
+
+    // Recompute CHUNK_GROUNDED flags against active terrain heightfield (or flat ground_y) and re-analyze.
+    // Returns number of grounded foundation chunks.
+    uint32_t recompute_grounded_chunks(float ground_epsilon = 0.12f);
+
+    // Classify every physical chunk as GROUNDED_FOUNDATION (green), SUPPORTED (neutral), or FLOATING_OVERHANG (red).
+    // Optional per-chunk ground height override (e.g. live Godot editor raycasts beneath each chunk).
+    void compute_chunk_grounding_diagnostics(
+        float ground_epsilon,
+        std::vector<ChunkGroundingInfo>& out_info,
+        const std::vector<float>* per_chunk_ground_y = nullptr,
+        float overhang_stress_threshold = 0.72f
+    ) const;
+
+    // Multi-structure parallel batch stepping via shared JobSystem (for 20+ simultaneous building collapses).
+    static void step_batch(
+        JobSystem* jobs,
+        StructuralDestructionSolver* const* solvers,
+        size_t count,
+        float dt,
+        uint32_t parallel_threshold = 4u
+    );
+
     bool is_intact() const { return intact_; }
     bool needs_simulation() const { return !intact_ || stats_.burning_chunks > 0u; }
     bool has_active_motion() const {
@@ -682,6 +730,7 @@ private:
     std::vector<StructuralHingeJoint> hinge_joints_;
     std::vector<RebarStub> rebar_stubs_;
     std::vector<Collider> colliders_;
+    TerrainHeightfield terrain_;
 
     std::vector<DebrisSpawnRequest> pending_debris_;
     std::vector<DestructionEvent> pending_events_;

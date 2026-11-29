@@ -112,8 +112,12 @@ void vertex() {
 
 ---
 
-## 5. Performance Scaling & Elevated Terrain
+## 5. Performance Scaling, Sloped Mountain Terrain & 3D Placement Gizmo
 
 - **Hardware Quality Tiers:** `quality_override` (`Auto_From_World`, `Low_End`, `Balanced_SteamDeck`, `High_Ultra`), plus fine-grained `Solver Tradeoffs & LOD` overrides (`solver_substeps`, `solver_equilibrium_iterations`, `solver_max_active_islands`, `voronoi_detail_scale`, `interior_displacement_mode`, `hinge_joints_mode`, `static_crushing_mode`, `rebar_spawning_mode`).
 - **Distance LOD:** Configure `lod_distance_low` (default `45 m`) and `lod_distance_sleep` (default `95 m`).
-- **Hills & Elevated Floors:** Enable `auto_detect_ground_y = true` or click **Auto Ground Y** in the Inspector so structures placed above `y = 0` automatically detect their local floor height via `PhysicsDirectSpaceState3D`.
+- **Multi-Structure Parallel Stepping (`XPBDWorld3D`):** Enabled by default (`parallel_structure_stepping = true`, `parallel_structure_threshold = 4`). When many buildings (e.g. 20+) collapse on the same frame, `XPBDWorld3D` runs a 3-phase pipeline (main-thread Godot transform/collider prep → parallel `JobSystem` solver + palette pack → main-thread GPU upload & `PhysicsServer3D` commit) with zero main-thread stalls.
+- **Sloped / Mountain Terrain Collisions:**
+  - **Flat Elevated Floors:** Enable `auto_detect_ground_y = true` or click **Auto Ground Y** in the Inspector.
+  - **Steep Hills & Mountains:** Enable `enable_terrain_collision = true` (or click **Sample Terrain** in the Inspector / call `sample_terrain_heightfield()`). For large levels with many buildings and long downhill rollouts, call `XPBDWorld3D.sample_terrain_heightfield(center, radius, resolution)` once (or put a `HeightMapShape3D` into group `"xpbd_collider"`): all child `XPBDDestructibleStructure3D` nodes and `XPBDDebrisPool3D` (**both Vulkan GPU Compute and CPU fallback**) inherit the sloped heightfield with analytic normals and Coulomb rolling friction automatically.
+- **Editor 3D Foundation vs. Overhang Gizmo:** While placing or baking custom `.glb` assets in the 3D Editor, `XPBDDestructibleStructure3D` renders an interactive 3D gizmo (`show_foundation_gizmo = true`) highlighting **grounded foundation chunks in green** and **floating / unsupported overhangs in red** (with red drop-lines to the ground/cliff below, a live count readout in the Inspector, and an amber wireframe preview of any sampled sloped terrain). Click **Re-Ground Chunks** in the Inspector to anchor foundation chunks to an uneven hillside. See `demo/scenes/mountain_destruction_showcase.tscn` for a live playable demo of all three features.

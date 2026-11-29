@@ -442,6 +442,103 @@ struct ColliderImpulseFeedback {
 };
 
 // -----------------------------------------------------------------------------
+// Fast, read-only 2D Terrain Heightfield for Sloped / Mountain Collisions
+//
+// Evaluated with exact two-triangle cell interpolation (matching Godot's
+// HeightMapShape3D triangulation) and analytic surface normals so angular
+// Voronoi rubble & debris genuinely tumble and roll down steep hillsides.
+// Lock-free and 100% thread-safe during parallel multi-structure stepping.
+// -----------------------------------------------------------------------------
+struct TerrainHeightfield {
+    uint32_t width = 0;          // Sample columns along +X (>= 2)
+    uint32_t depth = 0;          // Sample rows along +Z (>= 2)
+    float origin_x = 0.0f;       // Local X coordinate of sample (0, 0)
+    float origin_z = 0.0f;       // Local Z coordinate of sample (0, 0)
+    float cell_size_x = 1.0f;    // Spacing between adjacent X samples (> 0)
+    float cell_size_z = 1.0f;    // Spacing between adjacent Z samples (> 0)
+    float friction = 0.72f;
+    float restitution = 0.08f;
+    std::vector<float> heights;  // Row-major [iz * width + ix]
+
+    bool valid() const {
+        return width >= 2u && depth >= 2u &&
+               cell_size_x > 1e-5f && cell_size_z > 1e-5f &&
+               heights.size() == static_cast<size_t>(width) * static_cast<size_t>(depth);
+    }
+
+    void clear() {
+        width = 0;
+        depth = 0;
+        heights.clear();
+    }
+
+    // Exact two-triangle terrain height & outward unit surface normal at (x, z).
+    // Returns false if invalid or outside bounds when clamp_edges == false.
+    bool sample(float x, float z, float& out_height, Vec3& out_normal, bool clamp_edges = true) const {
+        if (!valid()) return false;
+
+        const float max_fx = static_cast<float>(width - 1u);
+        const float max_fz = static_cast<float>(depth - 1u);
+        float fx = (x - origin_x) / cell_size_x;
+        float fz = (z - origin_z) / cell_size_z;
+
+        const bool outside = (fx < 0.0f || fz < 0.0f || fx > max_fx || fz > max_fz);
+        if (outside && !clamp_edges) return false;
+
+        fx = std::clamp(fx, 0.0f, max_fx);
+        fz = std::clamp(fz, 0.0f, max_fz);
+
+        const uint32_t ix = std::min(static_cast<uint32_t>(std::floor(fx)), width - 2u);
+        const uint32_t iz = std::min(static_cast<uint32_t>(std::floor(fz)), depth - 2u);
+        const float u = std::clamp(fx - static_cast<float>(ix), 0.0f, 1.0f);
+        const float v = std::clamp(fz - static_cast<float>(iz), 0.0f, 1.0f);
+
+        const size_t row0 = static_cast<size_t>(iz) * static_cast<size_t>(width);
+        const size_t row1 = row0 + static_cast<size_t>(width);
+        const float h00 = heights[row0 + ix];
+        const float h10 = heights[row0 + ix + 1u];
+        const float h01 = heights[row1 + ix];
+        const float h11 = heights[row1 + ix + 1u];
+
+        float dh_x = 0.0f;
+        float dh_z = 0.0f;
+        if (u + v <= 1.0f) {
+            out_height = h00 + u * (h10 - h00) + v * (h01 - h00);
+            dh_x = h10 - h00;
+            dh_z = h01 - h00;
+        } else {
+            const float u1 = 1.0f - u;
+            const float v1 = 1.0f - v;
+            out_height = h11 + u1 * (h01 - h11) + v1 * (h10 - h11);
+            dh_x = h11 - h01;
+            dh_z = h11 - h10;
+        }
+
+        if (!std::isfinite(out_height)) return false;
+
+        if (outside) {
+            // Smooth flat shelf outside sampled footprint to avoid runaway edge normals
+            out_normal = {0.0f, 1.0f, 0.0f};
+        } else {
+            out_normal = Vec3{
+                -cell_size_z * dh_x,
+                cell_size_x * cell_size_z,
+                -cell_size_x * dh_z
+            }.normalized();
+        }
+        return true;
+    }
+
+    // Convenience helper: samples heightfield when valid, otherwise returns flat fallback_y.
+    void sample_or_flat(float x, float z, float fallback_y, float& out_height, Vec3& out_normal) const {
+        if (!sample(x, z, out_height, out_normal, true)) {
+            out_height = fallback_y;
+            out_normal = {0.0f, 1.0f, 0.0f};
+        }
+    }
+};
+
+// -----------------------------------------------------------------------------
 // Structure-of-Arrays (SoA) Particle Storage for SIMD & Cache Locality
 // -----------------------------------------------------------------------------
 struct ParticleSystemSoA {

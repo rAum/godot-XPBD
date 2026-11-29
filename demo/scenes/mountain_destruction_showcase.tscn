@@ -1,0 +1,72 @@
+[gd_scene load_steps=6 format=3]
+
+[ext_resource type="Script" path="res://scenes/mountain_destruction_showcase.gd" id="1"]
+
+[sub_resource type="ProceduralSkyMaterial" id="2"]
+sky_top_color = Color(0.14, 0.30, 0.56, 1)
+sky_horizon_color = Color(0.75, 0.80, 0.85, 1)
+ground_bottom_color = Color(0.18, 0.19, 0.17, 1)
+
+[sub_resource type="Sky" id="3"]
+sky_material = SubResource("2")
+
+[sub_resource type="Environment" id="4"]
+background_mode = 2
+sky = SubResource("3")
+ambient_light_source = 3
+tonemap_mode = 2
+ssao_enabled = true
+
+[sub_resource type="BoxMesh" id="5"]
+size = Vector3(1.2, 2.0, 1.2)
+
+[node name="MountainDestructionShowcase" type="Node3D"]
+script = ExtResource("1")
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("4")
+
+[node name="Sun" type="DirectionalLight3D" parent="."]
+transform = Transform3D(0.76, -0.44, 0.48, 0.0, 0.74, 0.67, -0.65, -0.51, 0.56, 12, 24, 14)
+light_color = Color(1.0, 0.96, 0.90, 1)
+light_energy = 1.5
+shadow_enabled = true
+
+[node name="Camera3D" type="Camera3D" parent="."]
+transform = Transform3D(0.95, -0.10, 0.29, 0.0, 0.94, 0.33, -0.31, -0.31, 0.90, 8.5, 13.5, 24.0)
+fov = 56.0
+
+[node name="XPBDWorld3D" type="XPBDWorld3D" parent="."]
+parallel_structure_stepping = true
+parallel_structure_threshold = 4
+
+[node name="SharedDebrisPool" type="XPBDDebrisPool3D" parent="XPBDWorld3D"]
+capacity = 2048
+
+[node name="MountainWatchtower" type="XPBDDestructibleStructure3D" parent="XPBDWorld3D"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -10.0, 10.2, 0.0)
+preset = 5
+show_foundation_gizmo = true
+
+[node name="OverhangEditorDemo" type="XPBDDestructibleStructure3D" parent="XPBDWorld3D"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -4.0, 6.2, -5.5)
+preset = 3
+show_foundation_gizmo = true
+
+[node name="GroundedPillar" type="MeshInstance3D" parent="XPBDWorld3D/OverhangEditorDemo"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -1.2, 1.0, 0.0)
+mesh = SubResource("5")
+
+[node name="FloatingOverhang" type="MeshInstance3D" parent="XPBDWorld3D/OverhangEditorDemo"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.8, 2.2, 0.0)
+mesh = SubResource("5")
+
+[node name="HUD" type="CanvasLayer" parent="."]
+
+[node name="InfoLabel" type="Label" parent="HUD"]
+offset_left = 16.0
+offset_top = 14.0
+offset_right = 760.0
+offset_bottom = 128.0
+theme_override_font_sizes/font_size = 15
+text = "Mountain Sloped Terrain + 20-Building Parallel Stepping + 3D Foundation Gizmo"

@@ -97,6 +97,72 @@ func _parse_begin(object: Object) -> void:
 	row2.add_child(btn_stress)
 	box.add_child(row2)
 
+	# Row 2b: Sloped Terrain Sampling & Foundation Gizmo Tools
+	var status_lbl := RichTextLabel.new()
+	status_lbl.bbcode_enabled = true
+	status_lbl.fit_content = true
+	status_lbl.scroll_active = false
+
+	var refresh_status := func():
+		if object == null or not object.has_method("get_chunk_grounding_diagnostics"):
+			status_lbl.text = ""
+			return
+		var diag: Dictionary = object.get_chunk_grounding_diagnostics(-1.0, true)
+		var g: int = int(diag.get("grounded_count", 0))
+		var s: int = int(diag.get("supported_count", 0))
+		var f: int = int(diag.get("floating_overhang_count", 0))
+		var src: String = str(diag.get("source", "solver"))
+		var terr: String = "Terrain: ON" if (object.has_method("has_terrain_heightfield") and bool(object.has_terrain_heightfield())) else "Terrain: Flat"
+		status_lbl.text = "[color=#38f268]Grounded: %d[/color]  |  [color=#8ec4f8]Supported: %d[/color]  |  [color=#ff4842]Floating/Overhang: %d[/color]  [color=#aaaaaa](%s, %s)[/color]" % [g, s, f, src, terr]
+
+	var row2b := HBoxContainer.new()
+	var btn_terrain := Button.new()
+	btn_terrain.text = "Sample Terrain"
+	btn_terrain.tooltip_text = "Samples a sloped/mountain terrain heightfield around this structure so rubble tumbles down hills."
+	btn_terrain.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	btn_terrain.pressed.connect(func():
+		var ok: bool = object.sample_terrain_heightfield()
+		object.update_gizmos()
+		refresh_status.call()
+		print("[XPBD Terrain] Sampled sloped heightfield -> %s" % ("OK" if ok else "NO HIT"))
+	)
+	row2b.add_child(btn_terrain)
+
+	var btn_reground := Button.new()
+	btn_reground.text = "Re-Ground Chunks"
+	btn_reground.tooltip_text = "Recomputes grounded foundation chunks (green) against the terrain/floor beneath this .glb."
+	btn_reground.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	btn_reground.pressed.connect(func():
+		var n_grounded: int = object.recompute_grounded_chunks(-1.0, true)
+		var diag: Dictionary = object.get_chunk_grounding_diagnostics(-1.0, true)
+		object.update_gizmos()
+		refresh_status.call()
+		print("[XPBD Foundation] Grounded=%d (green), Supported=%d, Floating/Overhang=%d (red)" % [
+			n_grounded,
+			int(diag.get("supported_count", 0)),
+			int(diag.get("floating_overhang_count", 0))
+		])
+	)
+	row2b.add_child(btn_reground)
+
+	var btn_gizmo := Button.new()
+	btn_gizmo.text = "3D Gizmo"
+	btn_gizmo.tooltip_text = "Toggle green grounded foundation vs. red floating overhang 3D viewport gizmo."
+	btn_gizmo.pressed.connect(func():
+		object.show_foundation_gizmo = not bool(object.show_foundation_gizmo)
+		object.update_gizmos()
+		refresh_status.call()
+	)
+	row2b.add_child(btn_gizmo)
+	box.add_child(row2b)
+	box.add_child(status_lbl)
+
+	# Keep live status synced after Bake / Import / Auto Ground Y actions too
+	btn_bake_sdf.pressed.connect(func(): refresh_status.call())
+	btn_import_glb.pressed.connect(func(): refresh_status.call())
+	btn_ground.pressed.connect(func(): refresh_status.call())
+	refresh_status.call()
+
 	# Row 3: Zero-Code .tres Preset Picker (Material or Tuning Profile!)
 	var row3 := HBoxContainer.new()
 	var preset_lbl := Label.new()

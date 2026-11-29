@@ -149,6 +149,7 @@ jobs:
           cp demo/addons/xpbd_physics/plugin.cfg dist/addons/xpbd_physics/
           cp demo/addons/xpbd_physics/plugin.gd dist/addons/xpbd_physics/
           cp demo/addons/xpbd_physics/destruction_inspector_plugin.gd dist/addons/xpbd_physics/
+          cp demo/addons/xpbd_physics/destruction_gizmo_plugin.gd dist/addons/xpbd_physics/
           cp demo/addons/xpbd_physics/destruction_vfx_controller.gd dist/addons/xpbd_physics/
           cp -r demo/addons/xpbd_physics/shaders dist/addons/xpbd_physics/
           cp -r demo/addons/xpbd_physics/resources dist/addons/xpbd_physics/

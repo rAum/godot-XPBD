@@ -132,6 +132,38 @@ static BuildingBenchResult bench_structural_building_collapse(
     return {total_ms / frames, solver.chunks().size(), (oi.size() + gi.size()) / 3u};
 }
 
+static std::pair<double, double> bench_24_buildings_simultaneous_collapse(
+    JobSystem& jobs,
+    int frames
+) {
+    constexpr size_t kBuildings = 24;
+    auto run_set = [&](JobSystem* pool) -> double {
+        std::vector<std::unique_ptr<StructuralDestructionSolver>> solvers;
+        std::vector<StructuralDestructionSolver*> ptrs(kBuildings);
+        solvers.reserve(kBuildings);
+        auto q = DestructionQualitySettings::from_tier(DestructionQualityTier::BALANCED);
+        for (size_t i = 0; i < kBuildings; ++i) {
+            auto s = std::make_unique<StructuralDestructionSolver>(pool);
+            s->config().apply_quality(q);
+            s->build_multi_story_building({0, 0, 0}, 2, 5.2f, 4.4f, 2.4f);
+            s->apply_blast({-2.36f, 1.1f, -1.96f}, 1.75f, 7.2f, 2.8f);
+            s->apply_blast({ 2.36f, 1.1f, -1.96f}, 1.75f, 7.2f, 2.8f);
+            s->apply_blast({-2.36f, 1.1f,  1.96f}, 1.75f, 7.2f, 2.8f);
+            ptrs[i] = s.get();
+            solvers.push_back(std::move(s));
+        }
+        auto t0 = Clock::now();
+        for (int f = 0; f < frames; ++f) {
+            StructuralDestructionSolver::step_batch(pool, ptrs.data(), kBuildings, 1.0f / 60.0f, 4u);
+        }
+        return std::chrono::duration<double, std::milli>(Clock::now() - t0).count() / frames;
+    };
+
+    double serial_ms = run_set(nullptr);
+    double parallel_ms = run_set(&jobs);
+    return {serial_ms, parallel_ms};
+}
+
 static double bench_visual_debris_pool(JobSystem& jobs, uint32_t count, int frames) {
     DebrisPoolSolver pool(&jobs);
     pool.init(count);
@@ -190,6 +222,10 @@ int main() {
     auto bldg_high = bench_structural_building_collapse(jobs, DestructionQualityTier::HIGH_ULTRA, 120);
     std::printf(" CPU Building Collapse [HIGH_ULTRA %3zu cells, %5zu tris]:     %.3f ms/frame\n",
                 bldg_high.chunks, bldg_high.triangles, bldg_high.ms_per_frame);
+
+    auto [bldg24_ser, bldg24_par] = bench_24_buildings_simultaneous_collapse(jobs, 60);
+    std::printf(" CPU 24 Buildings Simultaneous Collapse (Serial -> %uT JobSys): %.3f -> %.3f ms/frame (%.2fx)\n",
+                threads, bldg24_ser, bldg24_par, bldg24_ser / std::max(0.001, bldg24_par));
 
     double debris2k = bench_visual_debris_pool(jobs, 2048, 120);
     std::printf(" CPU Visual Debris Pool Fallback (2,048 3D spinning + MM pack): %.3f ms/frame\n", debris2k);

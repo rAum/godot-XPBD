@@ -30,6 +30,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
+#include <queue>
 
 using namespace godot;
 
@@ -126,6 +128,45 @@ void XPBDDebrisPool3D::set_backend(int mode) {
     }
 }
 
+void XPBDDebrisPool3D::set_terrain_heightfield_data(
+    const Vector2& origin_xz,
+    const Vector2& cell_size,
+    int width,
+    int depth,
+    const PackedFloat32Array& heights,
+    float friction,
+    float restitution
+) {
+    if (width < 2 || depth < 2 || cell_size.x <= 1e-5f || cell_size.y <= 1e-5f) return;
+    const size_t expected = static_cast<size_t>(width) * static_cast<size_t>(depth);
+    if (static_cast<size_t>(heights.size()) < expected) return;
+
+    TerrainHeightfield hf;
+    hf.width = static_cast<uint32_t>(width);
+    hf.depth = static_cast<uint32_t>(depth);
+    hf.origin_x = origin_xz.x;
+    hf.origin_z = origin_xz.y;
+    hf.cell_size_x = cell_size.x;
+    hf.cell_size_z = cell_size.y;
+    hf.friction = std::clamp(friction, 0.05f, 1.0f);
+    hf.restitution = std::clamp(restitution, 0.0f, 0.85f);
+    hf.heights.assign(heights.ptr(), heights.ptr() + expected);
+    local_terrain_ = std::move(hf);
+    manual_terrain_ = true;
+    gpu_terrain_dirty_ = true;
+    gpu_terrain_clear_ = false;
+    if (cpu_solver_) cpu_solver_->set_terrain_heightfield(local_terrain_);
+}
+
+void XPBDDebrisPool3D::clear_terrain_heightfield() {
+    local_terrain_.clear();
+    manual_terrain_ = false;
+    gpu_terrain_dirty_ = false;
+    gpu_terrain_clear_ = true;
+    synced_world_terrain_version_ = 0;
+    if (cpu_solver_) cpu_solver_->clear_terrain_heightfield();
+}
+
 void XPBDDebrisPool3D::reset_pool() {
     free_rendering_resources();
 
@@ -140,6 +181,9 @@ void XPBDDebrisPool3D::reset_pool() {
 
     cpu_solver_->init(cap);
     cpu_solver_->config().ground_y = ground_y_;
+    if (local_terrain_.valid()) {
+        cpu_solver_->set_terrain_heightfield(local_terrain_);
+    }
 
     setup_multimesh(cap);
 
@@ -162,6 +206,13 @@ void XPBDDebrisPool3D::reset_pool() {
             rt_step_snap_.config = cpu_solver_->config();
             rt_step_snap_.spawns.clear();
             rt_step_snap_.colliders.clear();
+            rt_step_snap_.has_terrain_update = local_terrain_.valid();
+            rt_step_snap_.clear_terrain = false;
+            if (local_terrain_.valid()) {
+                rt_step_snap_.terrain_update = local_terrain_;
+            }
+            gpu_terrain_dirty_ = false;
+            gpu_terrain_clear_ = false;
         }
         rs->call_on_render_thread(Callable(this, "_rt_init_gpu").bind(gen));
     }
@@ -316,8 +367,22 @@ void XPBDDebrisPool3D::_rt_step_gpu(uint64_t gen, float dt) {
         snap.config = rt_step_snap_.config;
         snap.colliders = rt_step_snap_.colliders;
         snap.spawns.swap(rt_step_snap_.spawns);
+        snap.has_terrain_update = rt_step_snap_.has_terrain_update;
+        snap.clear_terrain = rt_step_snap_.clear_terrain;
+        if (rt_step_snap_.has_terrain_update) {
+            snap.terrain_update = rt_step_snap_.terrain_update;
+            rt_step_snap_.has_terrain_update = false;
+        }
+        rt_step_snap_.clear_terrain = false;
     }
-    gpu_compute_.step_on_render_thread(dt, snap.config, snap.spawns, snap.colliders);
+    gpu_compute_.step_on_render_thread(
+        dt,
+        snap.config,
+        snap.spawns,
+        snap.colliders,
+        snap.has_terrain_update ? &snap.terrain_update : nullptr,
+        snap.clear_terrain
+    );
 }
 
 void XPBDDebrisPool3D::_rt_clear_gpu(uint64_t gen) {
@@ -344,6 +409,14 @@ void XPBDDebrisPool3D::_physics_process(double delta) {
         Vector3 g = inv_xform.basis.xform(world->get_gravity());
         cpu_solver_->config().gravity = {g.x, g.y, g.z};
         XPBDWorld3D::transform_colliders_to_local(inv_xform, world->colliders(), local_colliders_);
+        if (!manual_terrain_ && world->has_terrain_heightfield() &&
+            synced_world_terrain_version_ != world->terrain_version()) {
+            XPBDWorld3D::transform_terrain_to_local(get_global_transform(), world->terrain_heightfield(), local_terrain_);
+            cpu_solver_->set_terrain_heightfield(local_terrain_);
+            gpu_terrain_dirty_ = true;
+            gpu_terrain_clear_ = false;
+            synced_world_terrain_version_ = world->terrain_version();
+        }
     } else {
         local_colliders_.clear();
     }
@@ -356,6 +429,16 @@ void XPBDDebrisPool3D::_physics_process(double delta) {
             rt_step_snap_.config = cpu_solver_->config();
             rt_step_snap_.colliders = local_colliders_;
             rt_step_snap_.spawns.insert(rt_step_snap_.spawns.end(), newly_spawned.begin(), newly_spawned.end());
+            if (gpu_terrain_dirty_ && local_terrain_.valid()) {
+                rt_step_snap_.terrain_update = local_terrain_;
+                rt_step_snap_.has_terrain_update = true;
+                rt_step_snap_.clear_terrain = false;
+                gpu_terrain_dirty_ = false;
+            } else if (gpu_terrain_clear_) {
+                rt_step_snap_.has_terrain_update = false;
+                rt_step_snap_.clear_terrain = true;
+                gpu_terrain_clear_ = false;
+            }
         }
         rs->call_on_render_thread(
             Callable(this, "_rt_step_gpu").bind(gpu_generation_.load(std::memory_order_acquire), static_cast<float>(delta))
@@ -442,6 +525,11 @@ void XPBDDebrisPool3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_ground_y"), &XPBDDebrisPool3D::get_ground_y);
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "ground_y"), "set_ground_y", "get_ground_y");
 
+    ClassDB::bind_method(D_METHOD("set_terrain_heightfield_data", "origin_xz", "cell_size", "width", "depth", "heights", "friction", "restitution"),
+                         &XPBDDebrisPool3D::set_terrain_heightfield_data, DEFVAL(0.72f), DEFVAL(0.08f));
+    ClassDB::bind_method(D_METHOD("clear_terrain_heightfield"), &XPBDDebrisPool3D::clear_terrain_heightfield);
+    ClassDB::bind_method(D_METHOD("has_terrain_heightfield"), &XPBDDebrisPool3D::has_terrain_heightfield);
+
     ClassDB::bind_method(D_METHOD("set_debris_mesh", "mesh"), &XPBDDebrisPool3D::set_debris_mesh);
     ClassDB::bind_method(D_METHOD("get_debris_mesh"), &XPBDDebrisPool3D::get_debris_mesh);
     ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "debris_mesh", PROPERTY_HINT_RESOURCE_TYPE, "Mesh"),
@@ -458,25 +546,65 @@ void XPBDDebrisPool3D::_bind_methods() {
 // =============================================================================
 
 XPBDDestructibleStructure3D::~XPBDDestructibleStructure3D() {
+    unregister_from_world();
     free_rendering_resources();
 }
 
+void XPBDDestructibleStructure3D::register_with_world() {
+    if (Engine::get_singleton()->is_editor_hint()) return;
+    XPBDWorld3D* world = XPBDWorld3D::find_world(this);
+    if (registered_world_ == world) return;
+    unregister_from_world();
+    if (world) {
+        world->register_destructible_structure(this);
+        registered_world_ = world;
+    }
+}
+
+void XPBDDestructibleStructure3D::unregister_from_world() {
+    if (registered_world_) {
+        registered_world_->unregister_destructible_structure(this);
+        registered_world_ = nullptr;
+    }
+}
+
+void XPBDDestructibleStructure3D::_notification(int p_what) {
+    if (p_what == NOTIFICATION_TRANSFORM_CHANGED) {
+        if (Engine::get_singleton()->is_editor_hint() && show_foundation_gizmo_) {
+            update_gizmos();
+        }
+    }
+}
+
 void XPBDDestructibleStructure3D::_ready() {
+    if (Engine::get_singleton()->is_editor_hint()) {
+        set_notify_transform(true);
+    } else {
+        register_with_world();
+    }
+
     if (!baked_asset_path_.is_empty() && FileAccess::file_exists(baked_asset_path_)) {
         if (!Engine::get_singleton()->is_editor_hint() || preview_in_editor_) {
-            if (load_baked_file(baked_asset_path_)) return;
+            if (load_baked_file(baked_asset_path_)) {
+                if (enable_terrain_collision_ && !Engine::get_singleton()->is_editor_hint() && !local_terrain_.valid()) {
+                    sample_terrain_heightfield();
+                }
+                return;
+            }
         }
     }
     if (Engine::get_singleton()->is_editor_hint()) {
         if (preview_in_editor_ && preset_ != PRESET_CUSTOM) {
             rebuild_structure();
         }
+        update_gizmos();
         return;
     }
     rebuild_structure();
 }
 
 void XPBDDestructibleStructure3D::_exit_tree() {
+    unregister_from_world();
     free_rendering_resources();
 }
 
@@ -539,6 +667,33 @@ void XPBDDestructibleStructure3D::set_glass_roughness_override(float r) { glass_
 void XPBDDestructibleStructure3D::set_ground_y(float y) {
     ground_y_ = y;
     if (solver_) solver_->config().ground_y = ground_y_;
+    if (is_inside_tree() && Engine::get_singleton()->is_editor_hint()) update_gizmos();
+}
+void XPBDDestructibleStructure3D::set_enable_terrain_collision(bool e) {
+    enable_terrain_collision_ = e;
+    if (!e && !manual_local_terrain_) {
+        clear_terrain_heightfield();
+    } else if (e && is_inside_tree() && !local_terrain_.valid()) {
+        sample_terrain_heightfield();
+    }
+}
+void XPBDDestructibleStructure3D::set_terrain_friction(float f) {
+    terrain_friction_ = std::clamp(f, 0.05f, 1.0f);
+    local_terrain_.friction = terrain_friction_;
+    if (solver_ && local_terrain_.valid()) solver_->set_terrain_heightfield(local_terrain_);
+}
+void XPBDDestructibleStructure3D::set_terrain_restitution(float r) {
+    terrain_restitution_ = std::clamp(r, 0.0f, 0.85f);
+    local_terrain_.restitution = terrain_restitution_;
+    if (solver_ && local_terrain_.valid()) solver_->set_terrain_heightfield(local_terrain_);
+}
+void XPBDDestructibleStructure3D::set_show_foundation_gizmo(bool show) {
+    show_foundation_gizmo_ = show;
+    if (is_inside_tree() && Engine::get_singleton()->is_editor_hint()) update_gizmos();
+}
+void XPBDDestructibleStructure3D::set_foundation_ground_epsilon(float eps) {
+    foundation_ground_epsilon_ = std::clamp(eps, 0.01f, 1.0f);
+    if (is_inside_tree() && Engine::get_singleton()->is_editor_hint()) update_gizmos();
 }
 void XPBDDestructibleStructure3D::set_solver_substeps(int s) {
     solver_substeps_ = std::clamp(s, 0, 12);
@@ -589,6 +744,9 @@ void XPBDDestructibleStructure3D::apply_tuning_profile(const Dictionary& profile
     if (profile.has("quality_override")) set_quality_override(static_cast<int>(profile["quality_override"]));
     if (profile.has("ground_y")) set_ground_y(static_cast<float>(double(profile["ground_y"])));
     if (profile.has("auto_detect_ground_y")) set_auto_detect_ground_y(bool(profile["auto_detect_ground_y"]));
+    if (profile.has("enable_terrain_collision")) set_enable_terrain_collision(bool(profile["enable_terrain_collision"]));
+    if (profile.has("terrain_sample_radius")) set_terrain_sample_radius(static_cast<float>(double(profile["terrain_sample_radius"])));
+    if (profile.has("terrain_grid_resolution")) set_terrain_grid_resolution(static_cast<int>(profile["terrain_grid_resolution"]));
     if (profile.has("solver_substeps")) set_solver_substeps(static_cast<int>(profile["solver_substeps"]));
     if (profile.has("solver_equilibrium_iterations")) set_solver_equilibrium_iterations(static_cast<int>(profile["solver_equilibrium_iterations"]));
     if (profile.has("solver_max_active_islands")) set_solver_max_active_islands(static_cast<int>(profile["solver_max_active_islands"]));
@@ -634,6 +792,520 @@ float XPBDDestructibleStructure3D::detect_ground_y(float max_ray_dist) {
         }
     }
     return ground_y_;
+}
+
+bool XPBDDestructibleStructure3D::sample_terrain_heightfield(
+    float radius,
+    int grid_resolution,
+    float max_ray_height,
+    float max_ray_depth
+) {
+    Ref<World3D> w3d = get_world_3d();
+    if (!w3d.is_valid()) return false;
+    PhysicsDirectSpaceState3D* space = w3d->get_direct_space_state();
+    if (!space) return false;
+
+    const float r = (radius > 0.5f) ? std::clamp(radius, 2.0f, 128.0f) : terrain_sample_radius_;
+    const uint32_t res = static_cast<uint32_t>(
+        std::clamp((grid_resolution >= 5) ? grid_resolution : terrain_grid_resolution_, 5, 97)
+    );
+    const float ray_up = std::max(1.0f, max_ray_height);
+    const float ray_down = std::max(2.0f, max_ray_depth);
+
+    const Transform3D gx = get_global_transform();
+    const Transform3D inv_gx = gx.affine_inverse();
+    const float cell = (2.0f * r) / static_cast<float>(res - 1u);
+
+    TypedArray<RID> excl;
+    if (static_body_rid_.is_valid()) excl.push_back(static_body_rid_);
+    if (rubble_body_rid_.is_valid()) excl.push_back(rubble_body_rid_);
+    for (const auto& ks : kinematic_slots_) {
+        if (ks.body_rid.is_valid()) excl.push_back(ks.body_rid);
+    }
+
+    const size_t total = static_cast<size_t>(res) * static_cast<size_t>(res);
+    std::vector<float> heights(total, ground_y_);
+    std::vector<uint8_t> hit_mask(total, 0);
+    uint32_t hit_count = 0;
+
+    Ref<PhysicsRayQueryParameters3D> query = PhysicsRayQueryParameters3D::create(Vector3(), Vector3(), terrain_collision_mask_, excl);
+    if (!query.is_valid()) return false;
+
+    for (uint32_t iz = 0; iz < res; ++iz) {
+        const float lz = -r + static_cast<float>(iz) * cell;
+        for (uint32_t ix = 0; ix < res; ++ix) {
+            const float lx = -r + static_cast<float>(ix) * cell;
+            Vector3 start_w = gx.xform(Vector3(lx, ray_up, lz));
+            Vector3 end_w = gx.xform(Vector3(lx, -ray_down, lz));
+            query->set_from(start_w);
+            query->set_to(end_w);
+            Dictionary hit = space->intersect_ray(query);
+            if (hit.has("position")) {
+                Vector3 hit_w = hit["position"];
+                Vector3 hit_l = inv_gx.xform(hit_w);
+                if (std::isfinite(hit_l.y)) {
+                    const size_t idx = static_cast<size_t>(iz) * res + ix;
+                    heights[idx] = hit_l.y;
+                    hit_mask[idx] = 1;
+                    ++hit_count;
+                }
+            }
+        }
+    }
+
+    if (hit_count == 0) {
+        return false;
+    }
+
+    // Fill missed border/gap samples smoothly from nearest valid neighbors (multi-pass diffusion)
+    if (hit_count < total) {
+        std::vector<float> next_h = heights;
+        std::vector<uint8_t> next_m = hit_mask;
+        for (uint32_t pass = 0; pass < res; ++pass) {
+            bool any_missing = false;
+            bool any_filled = false;
+            for (uint32_t iz = 0; iz < res; ++iz) {
+                for (uint32_t ix = 0; ix < res; ++ix) {
+                    const size_t idx = static_cast<size_t>(iz) * res + ix;
+                    if (hit_mask[idx]) continue;
+                    any_missing = true;
+                    float sum = 0.0f;
+                    int cnt = 0;
+                    if (ix > 0 && hit_mask[idx - 1u]) { sum += heights[idx - 1u]; ++cnt; }
+                    if (ix + 1u < res && hit_mask[idx + 1u]) { sum += heights[idx + 1u]; ++cnt; }
+                    if (iz > 0 && hit_mask[idx - res]) { sum += heights[idx - res]; ++cnt; }
+                    if (iz + 1u < res && hit_mask[idx + res]) { sum += heights[idx + res]; ++cnt; }
+                    if (cnt > 0) {
+                        next_h[idx] = sum / static_cast<float>(cnt);
+                        next_m[idx] = 1;
+                        any_filled = true;
+                    }
+                }
+            }
+            heights.swap(next_h);
+            hit_mask.swap(next_m);
+            if (!any_missing || !any_filled) break;
+        }
+    }
+
+    TerrainHeightfield hf;
+    hf.width = res;
+    hf.depth = res;
+    hf.origin_x = -r;
+    hf.origin_z = -r;
+    hf.cell_size_x = cell;
+    hf.cell_size_z = cell;
+    hf.friction = terrain_friction_;
+    hf.restitution = terrain_restitution_;
+    hf.heights = std::move(heights);
+
+    // Sync center height to ground_y_ as fallback reference
+    const size_t center_idx = static_cast<size_t>(res / 2u) * res + (res / 2u);
+    ground_y_ = hf.heights[center_idx];
+
+    local_terrain_ = std::move(hf);
+    manual_local_terrain_ = true;
+    if (solver_) {
+        solver_->config().ground_y = ground_y_;
+        solver_->set_terrain_heightfield(local_terrain_);
+    }
+    if (Engine::get_singleton()->is_editor_hint()) update_gizmos();
+    return true;
+}
+
+void XPBDDestructibleStructure3D::set_terrain_heightfield_data(
+    const Vector2& origin_xz,
+    const Vector2& cell_size,
+    int width,
+    int depth,
+    const PackedFloat32Array& heights,
+    float friction,
+    float restitution
+) {
+    if (width < 2 || depth < 2 || cell_size.x <= 1e-5f || cell_size.y <= 1e-5f) return;
+    const size_t expected = static_cast<size_t>(width) * static_cast<size_t>(depth);
+    if (static_cast<size_t>(heights.size()) < expected) return;
+
+    TerrainHeightfield hf;
+    hf.width = static_cast<uint32_t>(width);
+    hf.depth = static_cast<uint32_t>(depth);
+    hf.origin_x = origin_xz.x;
+    hf.origin_z = origin_xz.y;
+    hf.cell_size_x = cell_size.x;
+    hf.cell_size_z = cell_size.y;
+    hf.friction = std::clamp(friction, 0.05f, 1.0f);
+    hf.restitution = std::clamp(restitution, 0.0f, 0.85f);
+    hf.heights.assign(heights.ptr(), heights.ptr() + expected);
+
+    local_terrain_ = std::move(hf);
+    manual_local_terrain_ = true;
+    if (solver_) solver_->set_terrain_heightfield(local_terrain_);
+    if (is_inside_tree() && Engine::get_singleton()->is_editor_hint()) update_gizmos();
+}
+
+void XPBDDestructibleStructure3D::clear_terrain_heightfield() {
+    local_terrain_.clear();
+    manual_local_terrain_ = false;
+    synced_world_terrain_version_ = 0;
+    if (solver_) solver_->clear_terrain_heightfield();
+    if (is_inside_tree() && Engine::get_singleton()->is_editor_hint()) update_gizmos();
+}
+
+bool XPBDDestructibleStructure3D::has_terrain_heightfield() const {
+    return (solver_ && solver_->has_terrain_heightfield()) || local_terrain_.valid();
+}
+
+Dictionary XPBDDestructibleStructure3D::sample_terrain_height(const Vector3& local_pos) const {
+    Dictionary d;
+    const TerrainHeightfield* hf = (solver_ && solver_->has_terrain_heightfield())
+        ? &solver_->terrain_heightfield()
+        : (local_terrain_.valid() ? &local_terrain_ : nullptr);
+    if (!hf) {
+        d["valid"] = false;
+        d["height"] = ground_y_;
+        d["normal"] = Vector3(0.0f, 1.0f, 0.0f);
+        return d;
+    }
+    float hy = ground_y_;
+    Vec3 hn{0.0f, 1.0f, 0.0f};
+    hf->sample_or_flat(local_pos.x, local_pos.z, ground_y_, hy, hn);
+    d["valid"] = true;
+    d["height"] = hy;
+    d["normal"] = Vector3(hn.x, hn.y, hn.z);
+    return d;
+}
+
+Dictionary XPBDDestructibleStructure3D::get_terrain_preview_grid(int max_res) const {
+    Dictionary d;
+    const TerrainHeightfield* hf = (solver_ && solver_->has_terrain_heightfield())
+        ? &solver_->terrain_heightfield()
+        : (local_terrain_.valid() ? &local_terrain_ : nullptr);
+    if (!hf || !hf->valid()) {
+        d["valid"] = false;
+        return d;
+    }
+    const uint32_t out_w = std::clamp(static_cast<uint32_t>(max_res), 4u, hf->width);
+    const uint32_t out_d = std::clamp(static_cast<uint32_t>(max_res), 4u, hf->depth);
+    PackedVector3Array pts;
+    pts.resize(static_cast<int64_t>(out_w * out_d));
+
+    const float span_x = static_cast<float>(hf->width - 1u) * hf->cell_size_x;
+    const float span_z = static_cast<float>(hf->depth - 1u) * hf->cell_size_z;
+    for (uint32_t iz = 0; iz < out_d; ++iz) {
+        const float z = hf->origin_z + span_z * (static_cast<float>(iz) / static_cast<float>(out_d - 1u));
+        for (uint32_t ix = 0; ix < out_w; ++ix) {
+            const float x = hf->origin_x + span_x * (static_cast<float>(ix) / static_cast<float>(out_w - 1u));
+            float y = ground_y_;
+            Vec3 n{0, 1, 0};
+            hf->sample_or_flat(x, z, ground_y_, y, n);
+            pts[static_cast<int64_t>(iz * out_w + ix)] = Vector3(x, y, z);
+        }
+    }
+    d["valid"] = true;
+    d["width"] = static_cast<int>(out_w);
+    d["depth"] = static_cast<int>(out_d);
+    d["points"] = pts;
+    return d;
+}
+
+void XPBDDestructibleStructure3D::sync_world_terrain_if_needed(XPBDWorld3D* world) {
+    if (!solver_ || manual_local_terrain_ || !world || !world->has_terrain_heightfield()) return;
+    if (synced_world_terrain_version_ == world->terrain_version()) return;
+    XPBDWorld3D::transform_terrain_to_local(get_global_transform(), world->terrain_heightfield(), local_terrain_);
+    solver_->set_terrain_heightfield(local_terrain_);
+    synced_world_terrain_version_ = world->terrain_version();
+}
+
+int XPBDDestructibleStructure3D::recompute_grounded_chunks(float ground_epsilon, bool raycast_scene_floor) {
+    if (!solver_ || solver_->chunks().empty()) return 0;
+    const float eps = (ground_epsilon > 0.0f) ? ground_epsilon : foundation_ground_epsilon_;
+
+    if (raycast_scene_floor && !solver_->has_terrain_heightfield() && is_inside_tree()) {
+        Ref<World3D> w3d = get_world_3d();
+        PhysicsDirectSpaceState3D* space = w3d.is_valid() ? w3d->get_direct_space_state() : nullptr;
+        if (space) {
+            const Transform3D gx = get_global_transform();
+            const Transform3D inv_gx = gx.affine_inverse();
+            TypedArray<RID> excl;
+            if (static_body_rid_.is_valid()) excl.push_back(static_body_rid_);
+            if (rubble_body_rid_.is_valid()) excl.push_back(rubble_body_rid_);
+            Ref<PhysicsRayQueryParameters3D> query = PhysicsRayQueryParameters3D::create(Vector3(), Vector3(), terrain_collision_mask_, excl);
+            if (query.is_valid()) {
+                uint32_t grounded_cnt = 0;
+                for (auto& ch : solver_->chunks()) {
+                    if (ch.role == ChunkRole::VISUAL_ONLY) continue;
+                    if (ch.flags & (CHUNK_DYNAMIC | CHUNK_DEMOTED | CHUNK_DESTROYED)) continue;
+                    Vector3 c_w = gx.xform(Vector3(ch.pos.x, ch.pos.y + ch.half_extents.y + 0.5f, ch.pos.z));
+                    Vector3 e_w = gx.xform(Vector3(ch.pos.x, ch.pos.y - ch.half_extents.y - 30.0f, ch.pos.z));
+                    query->set_from(c_w);
+                    query->set_to(e_w);
+                    Dictionary hit = space->intersect_ray(query);
+                    float gy = ground_y_;
+                    if (hit.has("position")) {
+                        Vector3 hl = inv_gx.xform(Vector3(hit["position"]));
+                        if (std::isfinite(hl.y)) gy = hl.y;
+                    }
+                    float min_y = ch.pos.y - ch.half_extents.y;
+                    if (!ch.geometry.unique_verts.empty()) {
+                        min_y = 1e30f;
+                        for (const Vec3& v : ch.geometry.unique_verts) {
+                            min_y = std::min(min_y, (ch.pos + ch.rot.rotate(v)).y);
+                        }
+                    }
+                    if (min_y <= gy + eps) {
+                        ch.flags |= CHUNK_GROUNDED;
+                        ++grounded_cnt;
+                    } else {
+                        ch.flags &= ~CHUNK_GROUNDED;
+                    }
+                }
+                solver_->analyze_structure();
+                if (Engine::get_singleton()->is_editor_hint()) update_gizmos();
+                return static_cast<int>(grounded_cnt);
+            }
+        }
+    }
+
+    uint32_t grounded_cnt = solver_->recompute_grounded_chunks(eps);
+    if (Engine::get_singleton()->is_editor_hint()) update_gizmos();
+    return static_cast<int>(grounded_cnt);
+}
+
+Dictionary XPBDDestructibleStructure3D::get_chunk_grounding_diagnostics(
+    float ground_epsilon,
+    bool raycast_scene_floor
+) const {
+    Dictionary out;
+    const float eps = (ground_epsilon > 0.0f) ? ground_epsilon : foundation_ground_epsilon_;
+
+    PackedVector3Array positions;
+    PackedVector3Array half_extents;
+    PackedFloat32Array rotations;
+    PackedInt32Array states;
+    PackedFloat32Array clearances;
+    PackedFloat32Array stress_ratios;
+
+    int grounded_count = 0;
+    int supported_count = 0;
+    int floating_count = 0;
+
+    PhysicsDirectSpaceState3D* space = nullptr;
+    Ref<PhysicsRayQueryParameters3D> ray_query;
+    const Transform3D gx = is_inside_tree() ? get_global_transform() : Transform3D();
+    const Transform3D inv_gx = gx.affine_inverse();
+
+    if (raycast_scene_floor && is_inside_tree()) {
+        Ref<World3D> w3d = get_world_3d();
+        space = w3d.is_valid() ? w3d->get_direct_space_state() : nullptr;
+        if (space) {
+            TypedArray<RID> excl;
+            if (static_body_rid_.is_valid()) excl.push_back(static_body_rid_);
+            if (rubble_body_rid_.is_valid()) excl.push_back(rubble_body_rid_);
+            ray_query = PhysicsRayQueryParameters3D::create(Vector3(), Vector3(), terrain_collision_mask_, excl);
+        }
+    }
+
+    auto sample_scene_floor_y = [&](float lx, float ly_top, float lz, float fallback_y, bool& out_hit) -> float {
+        out_hit = false;
+        if (space && ray_query.is_valid()) {
+            Vector3 from_w = gx.xform(Vector3(lx, ly_top + 0.35f, lz));
+            Vector3 to_w = gx.xform(Vector3(lx, ly_top - 40.0f, lz));
+            ray_query->set_from(from_w);
+            ray_query->set_to(to_w);
+            Dictionary hit = space->intersect_ray(ray_query);
+            if (hit.has("position")) {
+                Vector3 hit_l = inv_gx.xform(Vector3(hit["position"]));
+                if (std::isfinite(hit_l.y)) {
+                    out_hit = true;
+                    return hit_l.y;
+                }
+            }
+        }
+        return fallback_y;
+    };
+
+    // Case A: Baked / imported / preset chunks exist in solver
+    if (solver_ && !solver_->chunks().empty()) {
+        const auto& chunks = solver_->chunks();
+        std::vector<float> per_chunk_gy;
+        bool any_scene_hit = false;
+
+        if (space && ray_query.is_valid()) {
+            per_chunk_gy.assign(chunks.size(), std::numeric_limits<float>::quiet_NaN());
+            for (size_t i = 0; i < chunks.size(); ++i) {
+                const auto& ch = chunks[i];
+                if (ch.role == ChunkRole::VISUAL_ONLY) continue;
+                if (ch.flags & (CHUNK_DESTROYED | CHUNK_DEMOTED)) continue;
+                bool hit = false;
+                float gy = sample_scene_floor_y(ch.pos.x, ch.pos.y + ch.half_extents.y, ch.pos.z, ground_y_, hit);
+                if (hit) {
+                    per_chunk_gy[i] = gy;
+                    any_scene_hit = true;
+                }
+            }
+        }
+
+        std::vector<ChunkGroundingInfo> diag;
+        solver_->compute_chunk_grounding_diagnostics(eps, diag, any_scene_hit ? &per_chunk_gy : nullptr);
+
+        const int64_t m = static_cast<int64_t>(diag.size());
+        positions.resize(m);
+        half_extents.resize(m);
+        rotations.resize(m * 4);
+        states.resize(m);
+        clearances.resize(m);
+        stress_ratios.resize(m);
+
+        for (int64_t k = 0; k < m; ++k) {
+            const auto& info = diag[static_cast<size_t>(k)];
+            const auto& ch = chunks[info.chunk_index];
+            positions[k] = Vector3(ch.pos.x, ch.pos.y, ch.pos.z);
+            half_extents[k] = Vector3(ch.half_extents.x, ch.half_extents.y, ch.half_extents.z);
+            rotations[k * 4 + 0] = ch.rot.x;
+            rotations[k * 4 + 1] = ch.rot.y;
+            rotations[k * 4 + 2] = ch.rot.z;
+            rotations[k * 4 + 3] = ch.rot.w;
+            states[k] = static_cast<int32_t>(info.state);
+            clearances[k] = info.ground_clearance;
+            stress_ratios[k] = info.stress_ratio;
+            if (info.state == ChunkGroundingState::GROUNDED_FOUNDATION) ++grounded_count;
+            else if (info.state == ChunkGroundingState::SUPPORTED) ++supported_count;
+            else ++floating_count;
+        }
+        out["source"] = String("solver");
+    } else {
+        // Case B: Artist placed unbaked custom .glb child MeshInstance3Ds under XPBDDestructibleStructure3D!
+        struct ChildPreviewBox {
+            Vector3 center;
+            Vector3 half_extents;
+            Vector3 aabb_min;
+            Vector3 aabb_max;
+            float clearance = 0.0f;
+            bool grounded = false;
+        };
+        std::vector<ChildPreviewBox> boxes;
+
+        std::vector<Node*> stack;
+        for (int i = 0; i < get_child_count(); ++i) stack.push_back(get_child(i));
+        while (!stack.empty()) {
+            Node* cur = stack.back();
+            stack.pop_back();
+            for (int i = 0; i < cur->get_child_count(); ++i) stack.push_back(cur->get_child(i));
+
+            auto* mi = Object::cast_to<MeshInstance3D>(cur);
+            if (!mi || mi->get_mesh().is_null()) continue;
+
+            godot::AABB mesh_aabb = mi->get_mesh()->get_aabb();
+            Transform3D rel = is_inside_tree() ? (inv_gx * mi->get_global_transform()) : mi->get_transform();
+
+            Vector3 bmin(1e30f, 1e30f, 1e30f);
+            Vector3 bmax(-1e30f, -1e30f, -1e30f);
+            for (int corner = 0; corner < 8; ++corner) {
+                Vector3 c = mesh_aabb.position + Vector3(
+                    (corner & 1) ? mesh_aabb.size.x : 0.0f,
+                    (corner & 2) ? mesh_aabb.size.y : 0.0f,
+                    (corner & 4) ? mesh_aabb.size.z : 0.0f
+                );
+                Vector3 lc = rel.xform(c);
+                bmin.x = std::min(bmin.x, lc.x); bmin.y = std::min(bmin.y, lc.y); bmin.z = std::min(bmin.z, lc.z);
+                bmax.x = std::max(bmax.x, lc.x); bmax.y = std::max(bmax.y, lc.y); bmax.z = std::max(bmax.z, lc.z);
+            }
+            if (bmin.x > bmax.x) continue;
+
+            ChildPreviewBox b;
+            b.aabb_min = bmin;
+            b.aabb_max = bmax;
+            b.center = (bmin + bmax) * 0.5f;
+            b.half_extents = Vector3(
+                std::max(0.02f, (bmax.x - bmin.x) * 0.5f),
+                std::max(0.02f, (bmax.y - bmin.y) * 0.5f),
+                std::max(0.02f, (bmax.z - bmin.z) * 0.5f)
+            );
+            float gy = ground_y_;
+            if (local_terrain_.valid()) {
+                Vec3 gn{0, 1, 0};
+                local_terrain_.sample_or_flat(b.center.x, b.center.z, ground_y_, gy, gn);
+            }
+            bool hit = false;
+            float ray_gy = sample_scene_floor_y(b.center.x, bmax.y, b.center.z, gy, hit);
+            if (hit) gy = ray_gy;
+
+            b.clearance = bmin.y - gy;
+            b.grounded = (b.clearance <= eps);
+            boxes.push_back(b);
+        }
+
+        // Propagate contact support across adjacent child meshes (mirrors build_bonds_auto gap_tolerance = 0.08)
+        const size_t n = boxes.size();
+        std::vector<uint8_t> reachable(n, 0);
+        std::queue<size_t> q;
+        for (size_t i = 0; i < n; ++i) {
+            if (boxes[i].grounded) {
+                reachable[i] = 1;
+                q.push(i);
+            }
+        }
+        constexpr float kTouchGap = 0.08f;
+        while (!q.empty()) {
+            size_t u = q.front();
+            q.pop();
+            const auto& bu = boxes[u];
+            for (size_t v = 0; v < n; ++v) {
+                if (reachable[v]) continue;
+                const auto& bv = boxes[v];
+                bool touch =
+                    bu.aabb_min.x - kTouchGap <= bv.aabb_max.x && bu.aabb_max.x + kTouchGap >= bv.aabb_min.x &&
+                    bu.aabb_min.y - kTouchGap <= bv.aabb_max.y && bu.aabb_max.y + kTouchGap >= bv.aabb_min.y &&
+                    bu.aabb_min.z - kTouchGap <= bv.aabb_max.z && bu.aabb_max.z + kTouchGap >= bv.aabb_min.z;
+                if (touch) {
+                    reachable[v] = 1;
+                    q.push(v);
+                }
+            }
+        }
+
+        const int64_t m = static_cast<int64_t>(n);
+        positions.resize(m);
+        half_extents.resize(m);
+        rotations.resize(m * 4);
+        states.resize(m);
+        clearances.resize(m);
+        stress_ratios.resize(m);
+
+        for (int64_t k = 0; k < m; ++k) {
+            const auto& b = boxes[static_cast<size_t>(k)];
+            positions[k] = b.center;
+            half_extents[k] = b.half_extents;
+            rotations[k * 4 + 0] = 0.0f;
+            rotations[k * 4 + 1] = 0.0f;
+            rotations[k * 4 + 2] = 0.0f;
+            rotations[k * 4 + 3] = 1.0f;
+            clearances[k] = b.clearance;
+            stress_ratios[k] = 0.0f;
+            if (b.grounded) {
+                states[k] = static_cast<int32_t>(ChunkGroundingState::GROUNDED_FOUNDATION);
+                ++grounded_count;
+            } else if (reachable[static_cast<size_t>(k)]) {
+                states[k] = static_cast<int32_t>(ChunkGroundingState::SUPPORTED);
+                ++supported_count;
+            } else {
+                states[k] = static_cast<int32_t>(ChunkGroundingState::FLOATING_OVERHANG);
+                ++floating_count;
+            }
+        }
+        out["source"] = String("child_meshes");
+    }
+
+    out["grounded_count"] = grounded_count;
+    out["supported_count"] = supported_count;
+    out["floating_overhang_count"] = floating_count;
+    out["positions"] = positions;
+    out["half_extents"] = half_extents;
+    out["rotations"] = rotations;
+    out["states"] = states;
+    out["ground_clearances"] = clearances;
+    out["stress_ratios"] = stress_ratios;
+    return out;
 }
 
 void XPBDDestructibleStructure3D::set_baked_asset_path(const String& p) {
@@ -830,6 +1502,9 @@ void XPBDDestructibleStructure3D::apply_quality_to_solver() {
     if (hinge_joints_mode_ != FEATURE_AUTO) solver_->config().enable_hinge_joints = (hinge_joints_mode_ == FEATURE_ENABLED);
     if (static_crushing_mode_ != FEATURE_AUTO) solver_->config().enable_dynamic_static_crushing = (static_crushing_mode_ == FEATURE_ENABLED);
     if (rebar_spawning_mode_ != FEATURE_AUTO) solver_->config().enable_rebar_spawning = (rebar_spawning_mode_ == FEATURE_ENABLED);
+    if (local_terrain_.valid()) {
+        solver_->set_terrain_heightfield(local_terrain_);
+    }
     apply_material_overrides_to_solver();
 }
 
@@ -864,7 +1539,9 @@ void XPBDDestructibleStructure3D::rebuild_structure() {
     lod_low_active_ = false;
     nav_dirty_ = false;
     nav_emit_timer_ = 0.0f;
-    if (auto_detect_ground_y_ && is_inside_tree() && !Engine::get_singleton()->is_editor_hint()) {
+    if (enable_terrain_collision_ && is_inside_tree() && !Engine::get_singleton()->is_editor_hint() && !manual_local_terrain_) {
+        sample_terrain_heightfield();
+    } else if (auto_detect_ground_y_ && is_inside_tree() && !Engine::get_singleton()->is_editor_hint()) {
         detect_ground_y();
     }
 
@@ -905,6 +1582,9 @@ void XPBDDestructibleStructure3D::rebuild_structure() {
         }
     }
     update_intact_visibility();
+    if (is_inside_tree() && Engine::get_singleton()->is_editor_hint()) {
+        update_gizmos();
+    }
 }
 
 int XPBDDestructibleStructure3D::add_chunk(
@@ -1191,6 +1871,7 @@ int XPBDDestructibleStructure3D::import_prefractured_scene(
     use_prefractured_artist_mesh_ = (imported > 0);
     was_intact_ = true;
     build_bonds_auto(gap_tolerance, strength_scale);
+    if (is_inside_tree() && Engine::get_singleton()->is_editor_hint()) update_gizmos();
     return imported;
 }
 
@@ -1342,6 +2023,7 @@ int XPBDDestructibleStructure3D::bake_mesh_node(
     use_prefractured_artist_mesh_ = (total_chunks > 0);
     was_intact_ = true;
     build_bonds_auto(gap_tolerance, strength_scale);
+    if (is_inside_tree() && Engine::get_singleton()->is_editor_hint()) update_gizmos();
     return total_chunks;
 }
 
@@ -1409,6 +2091,7 @@ bool XPBDDestructibleStructure3D::load_baked_file(const String& file_path) {
         setup_static_physics_body();
     }
     update_intact_visibility();
+    if (is_inside_tree() && Engine::get_singleton()->is_editor_hint()) update_gizmos();
     return true;
 }
 
@@ -2290,17 +2973,22 @@ void XPBDDestructibleStructure3D::update_distance_lod() {
     }
 }
 
-void XPBDDestructibleStructure3D::update_palette_texture() {
+void XPBDDestructibleStructure3D::update_palette_texture(bool already_packed) {
     if (!palette_dirty_ || !solver_) return;
     const uint32_t n = static_cast<uint32_t>(solver_->chunks().size());
     if (n == 0) return;
-    if (static_cast<size_t>(palette_bytes_.size()) != n * 16u * sizeof(float) ||
+    const size_t needed_bytes = static_cast<size_t>(n) * 16u * sizeof(float);
+    if (static_cast<size_t>(palette_bytes_.size()) != needed_bytes ||
         palette_image_.is_null() || palette_texture_.is_null()) {
         reallocate_palette_if_needed();
         return;
     }
 
-    solver_->pack_transform_palette_rgba32f(reinterpret_cast<float*>(palette_bytes_.ptrw()));
+    if (already_packed && scratch_palette_floats_.size() == static_cast<size_t>(n) * 16u) {
+        std::memcpy(palette_bytes_.ptrw(), scratch_palette_floats_.data(), needed_bytes);
+    } else {
+        solver_->pack_transform_palette_rgba32f(reinterpret_cast<float*>(palette_bytes_.ptrw()));
+    }
     palette_image_->set_data(4, static_cast<int32_t>(n), false, Image::FORMAT_RGBAF, palette_bytes_);
     palette_texture_->update(palette_image_);
     palette_dirty_ = false;
@@ -2549,7 +3237,8 @@ void XPBDDestructibleStructure3D::sync_visuals_and_debris() {
         }
     }
 
-    update_palette_texture();
+    update_palette_texture(parallel_palette_packed_);
+    parallel_palette_packed_ = false;
     update_mesh_aabb(false);
     update_rebar_multimesh();
     sync_godot_physics_colliders();
@@ -2557,8 +3246,8 @@ void XPBDDestructibleStructure3D::sync_visuals_and_debris() {
     update_attached_nodes();
 }
 
-void XPBDDestructibleStructure3D::_physics_process(double delta) {
-    if (Engine::get_singleton()->is_editor_hint() || !solver_) return;
+bool XPBDDestructibleStructure3D::prepare_parallel_step(float dt, XPBDWorld3D* world) {
+    if (Engine::get_singleton()->is_editor_hint() || !solver_) return false;
 
     update_distance_lod();
 
@@ -2573,13 +3262,14 @@ void XPBDDestructibleStructure3D::_physics_process(double delta) {
     }
 
     for (float& cd : audio_cooldown_) {
-        if (cd > 0.0f) cd = std::max(0.0f, cd - static_cast<float>(delta));
+        if (cd > 0.0f) cd = std::max(0.0f, cd - dt);
     }
-    flush_navigation_dirty(static_cast<float>(delta));
+    flush_navigation_dirty(dt);
 
-    if (lod_culled_) return;
+    if (lod_culled_) return false;
 
-    XPBDWorld3D* world = XPBDWorld3D::find_world(this);
+    sync_world_terrain_if_needed(world);
+
     Transform3D inv_xform = get_global_transform().affine_inverse();
     const uint64_t self_id = get_instance_id();
     if (world) {
@@ -2595,41 +3285,110 @@ void XPBDDestructibleStructure3D::_physics_process(double delta) {
     }
     solver_->set_colliders(local_colliders_);
 
+    const bool check_impacts = auto_collider_impacts_ && !local_colliders_.empty();
+    const bool needs_sim = solver_->needs_simulation();
+    if (!check_impacts && !needs_sim) {
+        return false;
+    }
+
+    reallocate_palette_if_needed();
+    const size_t n_floats = solver_->chunks().size() * 16u;
+    if (scratch_palette_floats_.size() != n_floats) {
+        scratch_palette_floats_.resize(n_floats);
+    }
+
+    parallel_hit_broken_ = 0;
+    parallel_stepped_solver_ = false;
+    parallel_palette_dirty_ = false;
+    parallel_palette_packed_ = false;
+    return true;
+}
+
+void XPBDDestructibleStructure3D::execute_parallel_step(float dt) {
+    // Pure C++ worker-thread safe simulation kernel (ZERO Godot API / Variant / Server calls!)
+    if (!solver_) return;
+
     if (auto_collider_impacts_ && !local_colliders_.empty()) {
         collider_feedback_.clear();
-        uint32_t hit_broken = solver_->process_dynamic_collider_impacts(impact_trigger_speed_, &collider_feedback_);
-        if (world && !collider_feedback_.empty()) {
-            world->apply_collider_feedback(get_global_transform(), collider_feedback_);
-        }
-        if (hit_broken > 0) {
-            palette_dirty_ = true;
-            sync_visuals_and_debris();
+        parallel_hit_broken_ = solver_->process_dynamic_collider_impacts(impact_trigger_speed_, &collider_feedback_);
+        if (parallel_hit_broken_ > 0) {
+            parallel_palette_dirty_ = true;
         }
     }
 
-    // Tier-0 zero-cost fast path: untouched non-burning intact structures skip physics & GPU uploads!
     if (!solver_->needs_simulation()) {
+        if (parallel_palette_dirty_ && !scratch_palette_floats_.empty() &&
+            scratch_palette_floats_.size() == solver_->chunks().size() * 16u) {
+            solver_->pack_transform_palette_rgba32f(scratch_palette_floats_.data());
+            parallel_palette_packed_ = true;
+        }
         return;
     }
 
     const bool had_motion = solver_->has_active_motion();
-    solver_->step(static_cast<float>(delta));
+    solver_->step(dt);
     const bool still_moving = solver_->has_active_motion();
+    parallel_stepped_solver_ = true;
     if (had_motion || still_moving) {
-        palette_dirty_ = true;
-    }
-    if (world) {
-        world->report_node_step_ms(solver_->stats().total_ms);
-        if (export_colliders_to_world_) {
-            exported_colliders_.clear();
-            solver_->export_active_colliders(exported_colliders_);
-            if (!exported_colliders_.empty()) {
-                world->push_transient_colliders(get_global_transform(), exported_colliders_, self_id);
-            }
-        }
+        parallel_palette_dirty_ = true;
     }
 
-    sync_visuals_and_debris();
+    if (export_colliders_to_world_) {
+        exported_colliders_.clear();
+        solver_->export_active_colliders(exported_colliders_);
+    }
+
+    if (parallel_palette_dirty_ && !scratch_palette_floats_.empty() &&
+        scratch_palette_floats_.size() == solver_->chunks().size() * 16u) {
+        solver_->pack_transform_palette_rgba32f(scratch_palette_floats_.data());
+        parallel_palette_packed_ = true;
+    }
+}
+
+void XPBDDestructibleStructure3D::append_physics_body_rids(TypedArray<RID>& out_rids) const {
+    if (static_body_rid_.is_valid()) out_rids.push_back(static_body_rid_);
+    if (rubble_body_rid_.is_valid()) out_rids.push_back(rubble_body_rid_);
+    for (const auto& ks : kinematic_slots_) {
+        if (ks.body_rid.is_valid()) out_rids.push_back(ks.body_rid);
+    }
+}
+
+void XPBDDestructibleStructure3D::commit_parallel_step(XPBDWorld3D* world) {
+    if (!solver_) return;
+
+    if (world && !collider_feedback_.empty()) {
+        world->apply_collider_feedback(get_global_transform(), collider_feedback_);
+        collider_feedback_.clear();
+    }
+
+    if (world && parallel_stepped_solver_ && export_colliders_to_world_ && !exported_colliders_.empty()) {
+        world->push_transient_colliders(get_global_transform(), exported_colliders_, get_instance_id());
+    }
+
+    if (parallel_palette_dirty_) {
+        palette_dirty_ = true;
+    }
+
+    if (parallel_stepped_solver_ || parallel_hit_broken_ > 0) {
+        sync_visuals_and_debris();
+    }
+}
+
+void XPBDDestructibleStructure3D::_physics_process(double delta) {
+    if (stepped_by_world_) {
+        stepped_by_world_ = false;
+        return;
+    }
+    if (Engine::get_singleton()->is_editor_hint() || !solver_) return;
+
+    XPBDWorld3D* world = XPBDWorld3D::find_world(this);
+    const float dt = static_cast<float>(delta);
+    if (!prepare_parallel_step(dt, world)) return;
+    execute_parallel_step(dt);
+    if (world && parallel_stepped_solver_) {
+        world->report_node_step_ms(solver_->stats().total_ms);
+    }
+    commit_parallel_step(world);
 }
 
 Dictionary XPBDDestructibleStructure3D::get_stats() const {
@@ -2666,6 +3425,7 @@ Dictionary XPBDDestructibleStructure3D::get_stats() const {
     d["analysis_ms"] = st.analysis_ms;
     d["physics_ms"] = st.physics_ms;
     d["total_ms"] = st.total_ms;
+    d["has_terrain_heightfield"] = has_terrain_heightfield();
     return d;
 }
 
@@ -2764,6 +3524,18 @@ void XPBDDestructibleStructure3D::_bind_methods() {
                          &XPBDDestructibleStructure3D::carve_sdf_crater, DEFVAL(0.45f), DEFVAL(0.14f));
     ClassDB::bind_method(D_METHOD("apply_tuning_profile", "profile"), &XPBDDestructibleStructure3D::apply_tuning_profile);
     ClassDB::bind_method(D_METHOD("detect_ground_y", "max_ray_dist"), &XPBDDestructibleStructure3D::detect_ground_y, DEFVAL(20.0f));
+    ClassDB::bind_method(D_METHOD("sample_terrain_heightfield", "radius", "grid_resolution", "max_ray_height", "max_ray_depth"),
+                         &XPBDDestructibleStructure3D::sample_terrain_heightfield, DEFVAL(-1.0f), DEFVAL(-1), DEFVAL(25.0f), DEFVAL(60.0f));
+    ClassDB::bind_method(D_METHOD("set_terrain_heightfield_data", "origin_xz", "cell_size", "width", "depth", "heights", "friction", "restitution"),
+                         &XPBDDestructibleStructure3D::set_terrain_heightfield_data, DEFVAL(0.72f), DEFVAL(0.08f));
+    ClassDB::bind_method(D_METHOD("clear_terrain_heightfield"), &XPBDDestructibleStructure3D::clear_terrain_heightfield);
+    ClassDB::bind_method(D_METHOD("has_terrain_heightfield"), &XPBDDestructibleStructure3D::has_terrain_heightfield);
+    ClassDB::bind_method(D_METHOD("sample_terrain_height", "local_pos"), &XPBDDestructibleStructure3D::sample_terrain_height);
+    ClassDB::bind_method(D_METHOD("get_terrain_preview_grid", "max_res"), &XPBDDestructibleStructure3D::get_terrain_preview_grid, DEFVAL(25));
+    ClassDB::bind_method(D_METHOD("recompute_grounded_chunks", "ground_epsilon", "raycast_scene_floor"),
+                         &XPBDDestructibleStructure3D::recompute_grounded_chunks, DEFVAL(-1.0f), DEFVAL(true));
+    ClassDB::bind_method(D_METHOD("get_chunk_grounding_diagnostics", "ground_epsilon", "raycast_scene_floor"),
+                         &XPBDDestructibleStructure3D::get_chunk_grounding_diagnostics, DEFVAL(-1.0f), DEFVAL(true));
     ClassDB::bind_method(D_METHOD("get_opaque_shader_material"), &XPBDDestructibleStructure3D::get_opaque_shader_material);
     ClassDB::bind_method(D_METHOD("get_glass_shader_material"), &XPBDDestructibleStructure3D::get_glass_shader_material);
     ClassDB::bind_method(D_METHOD("raycast_world", "world_origin", "world_dir", "max_dist"),
@@ -3036,6 +3808,47 @@ void XPBDDestructibleStructure3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_auto_detect_ground_y"), &XPBDDestructibleStructure3D::get_auto_detect_ground_y);
     ADD_PROPERTY(PropertyInfo(Variant::BOOL, "auto_detect_ground_y"),
                  "set_auto_detect_ground_y", "get_auto_detect_ground_y");
+
+    ADD_GROUP("Terrain & Foundation Gizmo", "");
+    ClassDB::bind_method(D_METHOD("set_enable_terrain_collision", "enabled"), &XPBDDestructibleStructure3D::set_enable_terrain_collision);
+    ClassDB::bind_method(D_METHOD("get_enable_terrain_collision"), &XPBDDestructibleStructure3D::get_enable_terrain_collision);
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "enable_terrain_collision"),
+                 "set_enable_terrain_collision", "get_enable_terrain_collision");
+
+    ClassDB::bind_method(D_METHOD("set_terrain_sample_radius", "meters"), &XPBDDestructibleStructure3D::set_terrain_sample_radius);
+    ClassDB::bind_method(D_METHOD("get_terrain_sample_radius"), &XPBDDestructibleStructure3D::get_terrain_sample_radius);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "terrain_sample_radius", PROPERTY_HINT_RANGE, "2.0,128.0,1.0"),
+                 "set_terrain_sample_radius", "get_terrain_sample_radius");
+
+    ClassDB::bind_method(D_METHOD("set_terrain_grid_resolution", "samples"), &XPBDDestructibleStructure3D::set_terrain_grid_resolution);
+    ClassDB::bind_method(D_METHOD("get_terrain_grid_resolution"), &XPBDDestructibleStructure3D::get_terrain_grid_resolution);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "terrain_grid_resolution", PROPERTY_HINT_RANGE, "5,97,2"),
+                 "set_terrain_grid_resolution", "get_terrain_grid_resolution");
+
+    ClassDB::bind_method(D_METHOD("set_terrain_collision_mask", "mask"), &XPBDDestructibleStructure3D::set_terrain_collision_mask);
+    ClassDB::bind_method(D_METHOD("get_terrain_collision_mask"), &XPBDDestructibleStructure3D::get_terrain_collision_mask);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "terrain_collision_mask", PROPERTY_HINT_LAYERS_3D_PHYSICS),
+                 "set_terrain_collision_mask", "get_terrain_collision_mask");
+
+    ClassDB::bind_method(D_METHOD("set_terrain_friction", "friction"), &XPBDDestructibleStructure3D::set_terrain_friction);
+    ClassDB::bind_method(D_METHOD("get_terrain_friction"), &XPBDDestructibleStructure3D::get_terrain_friction);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "terrain_friction", PROPERTY_HINT_RANGE, "0.05,1.0,0.02"),
+                 "set_terrain_friction", "get_terrain_friction");
+
+    ClassDB::bind_method(D_METHOD("set_terrain_restitution", "restitution"), &XPBDDestructibleStructure3D::set_terrain_restitution);
+    ClassDB::bind_method(D_METHOD("get_terrain_restitution"), &XPBDDestructibleStructure3D::get_terrain_restitution);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "terrain_restitution", PROPERTY_HINT_RANGE, "0.0,0.85,0.02"),
+                 "set_terrain_restitution", "get_terrain_restitution");
+
+    ClassDB::bind_method(D_METHOD("set_show_foundation_gizmo", "show"), &XPBDDestructibleStructure3D::set_show_foundation_gizmo);
+    ClassDB::bind_method(D_METHOD("get_show_foundation_gizmo"), &XPBDDestructibleStructure3D::get_show_foundation_gizmo);
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "show_foundation_gizmo"),
+                 "set_show_foundation_gizmo", "get_show_foundation_gizmo");
+
+    ClassDB::bind_method(D_METHOD("set_foundation_ground_epsilon", "meters"), &XPBDDestructibleStructure3D::set_foundation_ground_epsilon);
+    ClassDB::bind_method(D_METHOD("get_foundation_ground_epsilon"), &XPBDDestructibleStructure3D::get_foundation_ground_epsilon);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "foundation_ground_epsilon", PROPERTY_HINT_RANGE, "0.01,1.0,0.01"),
+                 "set_foundation_ground_epsilon", "get_foundation_ground_epsilon");
 
     ClassDB::bind_method(D_METHOD("set_solver_substeps", "substeps"), &XPBDDestructibleStructure3D::set_solver_substeps);
     ClassDB::bind_method(D_METHOD("get_solver_substeps"), &XPBDDestructibleStructure3D::get_solver_substeps);

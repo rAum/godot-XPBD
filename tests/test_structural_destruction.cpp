@@ -679,6 +679,254 @@ static void test_sdf_cut_in_half_flood_fill_and_idle_motion_skip() {
                 split_count, detached[0].volume, det_i.size() / 3u, start_pos.y, fallen.pos.y, settle_frames, solver.has_active_motion() ? 1 : 0);
 }
 
+static void test_sloped_mountain_terrain_rubble_rolling() {
+    // Build a steep ~38 degree mountainside sloping down +X into a flat valley floor at y = 0
+    TerrainHeightfield mountain;
+    mountain.width = 41;
+    mountain.depth = 17;
+    mountain.origin_x = -6.0f;
+    mountain.origin_z = -8.0f;
+    mountain.cell_size_x = 1.0f; // covers x in [-6, 34]
+    mountain.cell_size_z = 1.0f; // covers z in [-8,  8]
+    mountain.friction = 0.42f;
+    mountain.restitution = 0.14f;
+    mountain.heights.resize(static_cast<size_t>(mountain.width) * mountain.depth);
+
+    const float slope = 0.78f; // ~38 degrees: tan(38 deg) = 0.781 > friction -> guarantees vigorous downhill roll!
+    for (uint32_t iz = 0; iz < mountain.depth; ++iz) {
+        for (uint32_t ix = 0; ix < mountain.width; ++ix) {
+            float x = mountain.origin_x + static_cast<float>(ix) * mountain.cell_size_x;
+            mountain.heights[static_cast<size_t>(iz) * mountain.width + ix] = std::max(0.0f, 12.0f - slope * x);
+        }
+    }
+
+    // 1. Verify analytic height & outward surface normal interpolation
+    float hy = 0.0f;
+    Vec3 hn{0, 1, 0};
+    CHECK(mountain.sample(2.5f, 0.25f, hy, hn, false));
+    CHECK(std::abs(hy - (12.0f - slope * 2.5f)) < 1e-4f);
+    Vec3 expected_n = Vec3{slope, 1.0f, 0.0f}.normalized();
+    CHECK(std::abs(hn.x - expected_n.x) < 1e-3f && std::abs(hn.y - expected_n.y) < 1e-3f && std::abs(hn.z) < 1e-3f);
+
+    CHECK(mountain.sample(25.0f, 0.0f, hy, hn, false));
+    CHECK(std::abs(hy) < 1e-4f && hn.y > 0.999f); // Flat valley floor!
+
+    // 2. Drop fractured Voronoi rubble chunks near the upper slope and watch them tumble downhill!
+    StructuralDestructionSolver solver;
+    solver.set_terrain_heightfield(mountain);
+    CHECK(solver.has_terrain_heightfield());
+
+    ConvexPolyhedron boulder = make_convex_box({0.34f, 0.30f, 0.32f});
+    VoronoiFractureResult vf = fracture_convex_voronoi(boulder, 6, FracturePattern::ISOTROPIC, 777u);
+    CHECK(vf.cells.size() >= 4u);
+
+    float start_y = 0.0f;
+    Vec3 start_n{0, 1, 0};
+    mountain.sample(1.0f, 0.0f, start_y, start_n, true);
+
+    std::vector<uint32_t> spawned_ids;
+    for (size_t i = 0; i < std::min<size_t>(4u, vf.cells.size()); ++i) {
+        Vec3 sp{1.0f + static_cast<float>(i) * 0.35f, start_y + 0.55f, (static_cast<float>(i) - 1.5f) * 0.45f};
+        uint32_t cid = solver.spawn_detached_dynamic_chunk(
+            sp, vf.cells[i].half_extents, vf.cells[i].volume, vf.cells[i].unique_verts,
+            DestructionMaterialType::STONE, {0.4f, 0.0f, 0.0f}, {0.0f, 0.0f, -0.5f}
+        );
+        spawned_ids.push_back(cid);
+    }
+
+    float max_ang_speed = 0.0f;
+    float max_penetration = 0.0f;
+    for (int f = 0; f < 260; ++f) {
+        solver.step(1.0f / 60.0f);
+        for (const auto& isl : solver.islands()) {
+            if (!isl.alive) continue;
+            max_ang_speed = std::max(max_ang_speed, isl.ang_vel.length());
+            float gy = 0.0f;
+            Vec3 gn{0, 1, 0};
+            mountain.sample_or_flat(isl.pos.x, isl.pos.z, 0.0f, gy, gn);
+            max_penetration = std::max(max_penetration, gy - isl.pos.y);
+        }
+    }
+
+    float avg_x = 0.0f;
+    float avg_y = 0.0f;
+    for (uint32_t cid : spawned_ids) {
+        const auto& ch = solver.chunks()[cid];
+        CHECK(ch.pos.is_finite());
+        avg_x += ch.pos.x;
+        avg_y += ch.pos.y;
+    }
+    avg_x /= static_cast<float>(spawned_ids.size());
+    avg_y /= static_cast<float>(spawned_ids.size());
+
+    // Rubble must have rolled significantly downhill (+X, lower Y), picked up rolling spin, and never tunneled through terrain!
+    CHECK(avg_x > 7.5f);
+    CHECK(avg_y < start_y - 4.0f);
+    CHECK(max_ang_speed > 2.0f);
+    CHECK(max_penetration < 0.35f);
+
+    // 3. Also verify Layer-2 DebrisPoolSolver visual chips roll down the same mountain slope!
+    DebrisPoolSolver debris;
+    debris.init(64u);
+    debris.set_terrain_heightfield(mountain);
+    for (int i = 0; i < 8; ++i) {
+        DebrisSpawnRequest req;
+        req.pos = {1.0f, start_y + 0.4f, static_cast<float>(i - 4) * 0.25f};
+        req.vel = {0.2f, 0.0f, 0.0f};
+        req.scale = {0.1f, 0.08f, 0.1f};
+        req.lifetime = 8.0f;
+        req.friction = 0.35f;
+        debris.spawn(req);
+    }
+    for (int f = 0; f < 180; ++f) debris.step(1.0f / 60.0f);
+    float debris_avg_x = 0.0f;
+    for (int i = 0; i < 8; ++i) debris_avg_x += debris.items()[static_cast<size_t>(i)].pos.x;
+    debris_avg_x /= 8.0f;
+    CHECK(debris_avg_x > 5.0f);
+
+    std::printf("[PASS] test_sloped_mountain_terrain_rubble_rolling (rubble x=1.5->%.2f, y=%.2f->%.2f, max_spin=%.2f rad/s, debris_x=%.2f)\n",
+                avg_x, start_y, avg_y, max_ang_speed, debris_avg_x);
+}
+
+static void test_multi_structure_parallel_batch_stepping_24_buildings() {
+    constexpr size_t kNumBuildings = 24;
+    JobSystem jobs(4);
+
+    std::vector<std::unique_ptr<StructuralDestructionSolver>> serial_set;
+    std::vector<std::unique_ptr<StructuralDestructionSolver>> parallel_set;
+    serial_set.reserve(kNumBuildings);
+    parallel_set.reserve(kNumBuildings);
+
+    std::vector<StructuralDestructionSolver*> serial_ptrs(kNumBuildings);
+    std::vector<StructuralDestructionSolver*> parallel_ptrs(kNumBuildings);
+
+    for (size_t i = 0; i < kNumBuildings; ++i) {
+        auto s1 = std::make_unique<StructuralDestructionSolver>(nullptr);
+        auto s2 = std::make_unique<StructuralDestructionSolver>(&jobs);
+        auto q = DestructionQualitySettings::from_tier(DestructionQualityTier::BALANCED);
+        s1->config().apply_quality(q);
+        s2->config().apply_quality(q);
+
+        s1->build_multi_story_building({0, 0, 0}, 2, 5.2f, 4.4f, 2.4f);
+        s2->build_multi_story_building({0, 0, 0}, 2, 5.2f, 4.4f, 2.4f);
+
+        // Trigger simultaneous collapse across all 24 buildings on the exact same frame!
+        s1->apply_blast({-2.36f, 1.1f, -1.96f}, 1.75f, 7.2f, 2.8f);
+        s1->apply_blast({ 2.36f, 1.1f, -1.96f}, 1.75f, 7.2f, 2.8f);
+        s1->apply_blast({-2.36f, 1.1f,  1.96f}, 1.75f, 7.2f, 2.8f);
+
+        s2->apply_blast({-2.36f, 1.1f, -1.96f}, 1.75f, 7.2f, 2.8f);
+        s2->apply_blast({ 2.36f, 1.1f, -1.96f}, 1.75f, 7.2f, 2.8f);
+        s2->apply_blast({-2.36f, 1.1f,  1.96f}, 1.75f, 7.2f, 2.8f);
+
+        serial_ptrs[i] = s1.get();
+        parallel_ptrs[i] = s2.get();
+        serial_set.push_back(std::move(s1));
+        parallel_set.push_back(std::move(s2));
+    }
+
+    // Prepare per-structure palette buffers to ALSO test re-entrant JobSystem safety
+    // (pack_transform_palette_rgba32f internally invokes jobs_->parallel_for when chunks >= 256!)
+    std::vector<std::vector<float>> palettes(kNumBuildings);
+    for (size_t i = 0; i < kNumBuildings; ++i) {
+        palettes[i].resize(parallel_ptrs[i]->chunks().size() * 16u, 0.0f);
+    }
+
+    auto t_ser0 = std::chrono::steady_clock::now();
+    for (int f = 0; f < 30; ++f) {
+        StructuralDestructionSolver::step_batch(nullptr, serial_ptrs.data(), kNumBuildings, 1.0f / 60.0f, 4u);
+    }
+    double serial_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ser0).count();
+
+    auto t_par0 = std::chrono::steady_clock::now();
+    for (int f = 0; f < 30; ++f) {
+        StructuralDestructionSolver::step_batch(&jobs, parallel_ptrs.data(), kNumBuildings, 1.0f / 60.0f, 4u);
+        // Exercise nested re-entrant parallel_for on the same JobSystem!
+        jobs.parallel_for(static_cast<uint32_t>(kNumBuildings), 1u, [&](uint32_t begin, uint32_t end) {
+            for (uint32_t i = begin; i < end; ++i) {
+                parallel_ptrs[i]->pack_transform_palette_rgba32f(palettes[i].data());
+            }
+        });
+    }
+    double parallel_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_par0).count();
+
+    // Verify 100% deterministic parity between serial and parallel multi-structure stepping!
+    float max_pos_diff = 0.0f;
+    for (size_t i = 0; i < kNumBuildings; ++i) {
+        CHECK(serial_ptrs[i]->chunks().size() == parallel_ptrs[i]->chunks().size());
+        CHECK(serial_ptrs[i]->stats().broken_bonds == parallel_ptrs[i]->stats().broken_bonds);
+        CHECK(serial_ptrs[i]->stats().active_physical_islands == parallel_ptrs[i]->stats().active_physical_islands);
+        for (size_t c = 0; c < serial_ptrs[i]->chunks().size(); ++c) {
+            float d = (serial_ptrs[i]->chunks()[c].pos - parallel_ptrs[i]->chunks()[c].pos).length();
+            max_pos_diff = std::max(max_pos_diff, d);
+        }
+        for (float v : palettes[i]) CHECK(std::isfinite(v));
+    }
+    CHECK(max_pos_diff < 1e-4f);
+
+    std::printf("[PASS] test_multi_structure_parallel_batch_stepping_24_buildings (24 bldgs x 30f: serial=%.2fms, parallel_4T=%.2fms, speedup=%.2fx, max_diff=%.6f)\n",
+                serial_ms, parallel_ms, serial_ms / std::max(0.01, parallel_ms), max_pos_diff);
+}
+
+static void test_foundation_vs_floating_overhang_grounding_diagnostics() {
+    // 1. Structure with grounded foundation, supported upper block, and disconnected floating overhang
+    StructuralDestructionSolver solver;
+    solver.config().ground_y = 0.0f;
+
+    uint32_t base_l = solver.add_chunk({-1.0f, 0.5f, 0.0f}, Quat{}, {0.5f, 0.5f, 0.5f},
+                                       DestructionMaterialType::STONE, ChunkRole::STRUCTURAL, CHUNK_GROUNDED);
+    uint32_t base_r = solver.add_chunk({ 1.0f, 0.5f, 0.0f}, Quat{}, {0.5f, 0.5f, 0.5f},
+                                       DestructionMaterialType::STONE, ChunkRole::STRUCTURAL, CHUNK_GROUNDED);
+    uint32_t upper_l = solver.add_chunk({-1.0f, 1.5f, 0.0f}, Quat{}, {0.5f, 0.5f, 0.5f},
+                                        DestructionMaterialType::STONE, ChunkRole::STRUCTURAL, CHUNK_NONE);
+    uint32_t floating = solver.add_chunk({ 3.0f, 2.2f, 0.0f}, Quat{}, {0.5f, 0.5f, 0.5f},
+                                         DestructionMaterialType::STONE, ChunkRole::STRUCTURAL, CHUNK_NONE);
+    solver.add_bond(base_l, upper_l, {-1.0f, 1.0f, 0.0f}, {0, 1, 0}, 1.0f);
+
+    std::vector<ChunkGroundingInfo> diag;
+    solver.compute_chunk_grounding_diagnostics(0.12f, diag);
+    CHECK(diag.size() == 4u);
+    CHECK(diag[base_l].state == ChunkGroundingState::GROUNDED_FOUNDATION); // Green
+    CHECK(diag[base_r].state == ChunkGroundingState::GROUNDED_FOUNDATION); // Green
+    CHECK(diag[upper_l].state == ChunkGroundingState::SUPPORTED);          // Neutral
+    CHECK(diag[floating].state == ChunkGroundingState::FLOATING_OVERHANG); // Red
+    CHECK(diag[floating].ground_clearance > 1.5f);
+
+    // 2. Place structure half-way off a cliff edge (x <= 0 plateau at y = 0, x > 0 drops to y = -5)
+    TerrainHeightfield cliff;
+    cliff.width = 9;
+    cliff.depth = 5;
+    cliff.origin_x = -4.0f;
+    cliff.origin_z = -2.0f;
+    cliff.cell_size_x = 1.0f;
+    cliff.cell_size_z = 1.0f;
+    cliff.heights.resize(static_cast<size_t>(cliff.width) * cliff.depth);
+    for (uint32_t iz = 0; iz < cliff.depth; ++iz) {
+        for (uint32_t ix = 0; ix < cliff.width; ++ix) {
+            float x = cliff.origin_x + static_cast<float>(ix);
+            cliff.heights[static_cast<size_t>(iz) * cliff.width + ix] = (x <= 0.0f) ? 0.0f : -5.0f;
+        }
+    }
+    solver.set_terrain_heightfield(cliff);
+    solver.compute_chunk_grounding_diagnostics(0.12f, diag);
+
+    // Left foundation stays GREEN on the cliff plateau; right foundation hanging over the cliff turns RED!
+    CHECK(diag[base_l].state == ChunkGroundingState::GROUNDED_FOUNDATION);
+    CHECK(diag[upper_l].state == ChunkGroundingState::SUPPORTED);
+    CHECK(diag[base_r].state == ChunkGroundingState::FLOATING_OVERHANG);
+    CHECK(diag[base_r].ground_clearance > 4.5f);
+    CHECK(diag[floating].state == ChunkGroundingState::FLOATING_OVERHANG);
+
+    // 3. Re-ground against the cliff terrain -> only base_l remains CHUNK_GROUNDED
+    uint32_t regrounded = solver.recompute_grounded_chunks(0.12f);
+    CHECK(regrounded == 1u);
+    CHECK((solver.chunks()[base_l].flags & CHUNK_GROUNDED) != 0u);
+    CHECK((solver.chunks()[base_r].flags & CHUNK_GROUNDED) == 0u);
+
+    std::printf("[PASS] test_foundation_vs_floating_overhang_grounding_diagnostics (cliff grounded=%u, base_r_clearance=%.2fm)\n",
+                regrounded, diag[base_r].ground_clearance);
+}
+
 int main() {
     test_3d_voronoi_volume_conservation_and_dual_faces();
     test_wooden_barrel_voronoi_and_visual_riders();
@@ -693,6 +941,9 @@ int main() {
     test_damage_types_fire_collapse_rubble_kick_and_serialization();
     test_sdf_arbitrary_mesh_slicing_crater_carving_and_disk_baking();
     test_sdf_cut_in_half_flood_fill_and_idle_motion_skip();
+    test_sloped_mountain_terrain_rubble_rolling();
+    test_multi_structure_parallel_batch_stepping_24_buildings();
+    test_foundation_vs_floating_overhang_grounding_diagnostics();
     std::printf("ALL SOTA STRUCTURAL DESTRUCTION TESTS PASSED!\n");
     return 0;
 }
