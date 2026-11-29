@@ -2328,6 +2328,10 @@ void StructuralDestructionSolver::resolve_island_world_collisions(
                 isl.vel += imp_t * isl.inv_mass;
                 isl.ang_vel += world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, r.cross(imp_t));
             }
+            // Gentle resting-contact rolling resistance so rounded/irregular rocks settle cleanly across all CPUs!
+            if (vn > -0.45f) {
+                isl.ang_vel *= 0.94f;
+            }
         }
     };
 
@@ -2754,14 +2758,19 @@ void StructuralDestructionSolver::step_island_physics(float dt) {
         if (!isl.alive) continue;
         isl.age += dt;
         if (!isl.sleeping) {
-            if (isl.vel.length() < config_.sleep_linear_threshold &&
-                isl.ang_vel.length() < config_.sleep_angular_threshold) {
+            float lin_spd = isl.vel.length();
+            float ang_spd = isl.ang_vel.length();
+            if (lin_spd < config_.sleep_linear_threshold &&
+                ang_spd < config_.sleep_angular_threshold) {
                 isl.sleep_timer += dt;
                 if (isl.sleep_timer >= config_.sleep_delay) {
                     isl.sleeping = true;
                     isl.vel = {0, 0, 0};
                     isl.ang_vel = {0, 0, 0};
                 }
+            } else if (lin_spd < config_.sleep_linear_threshold * 2.5f &&
+                       ang_spd < config_.sleep_angular_threshold * 2.5f) {
+                isl.sleep_timer = std::max(0.0f, isl.sleep_timer - dt * 1.5f);
             } else {
                 isl.sleep_timer = 0.0f;
             }

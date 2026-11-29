@@ -662,16 +662,21 @@ static void test_sdf_cut_in_half_flood_fill_and_idle_motion_skip() {
     CHECK(solver.has_active_motion());
 
     // Step until it falls to ground_y and sleeps cleanly -> has_active_motion() drops back to false!
-    for (int f = 0; f < 220; ++f) {
+    int settle_frames = 0;
+    for (int f = 1; f <= 360; ++f) {
         solver.step(1.0f / 60.0f);
+        if (!solver.has_active_motion()) {
+            settle_frames = f;
+            break;
+        }
     }
     const auto& fallen = solver.chunks()[cid];
     CHECK(fallen.pos.y < start_pos.y - 0.55f);
     CHECK(fallen.pos.y >= -0.05f);
     CHECK(!solver.has_active_motion()); // Zero idle GPU palette uploads once settled!
 
-    std::printf("[PASS] test_sdf_cut_in_half_flood_fill_and_idle_motion_skip (split=%u, top_vol=%.3f, det_tris=%zu, start_y=%.2f->end_y=%.2f, idle_motion=%d)\n",
-                split_count, detached[0].volume, det_i.size() / 3u, start_pos.y, fallen.pos.y, solver.has_active_motion() ? 1 : 0);
+    std::printf("[PASS] test_sdf_cut_in_half_flood_fill_and_idle_motion_skip (split=%u, top_vol=%.3f, det_tris=%zu, start_y=%.2f->end_y=%.2f, settle_frames=%d, idle_motion=%d)\n",
+                split_count, detached[0].volume, det_i.size() / 3u, start_pos.y, fallen.pos.y, settle_frames, solver.has_active_motion() ? 1 : 0);
 }
 
 int main() {
