@@ -1,6 +1,8 @@
 #include "rd_debris_compute.hpp"
 
+#include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/rd_shader_file.hpp>
+#include <godot_cpp/classes/rd_shader_source.hpp>
 #include <godot_cpp/classes/rd_shader_spirv.hpp>
 #include <godot_cpp/classes/rd_uniform.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
@@ -47,17 +49,43 @@ Ref<RDUniform> make_ssbo_uniform(int32_t binding, const RID& rid) {
 } // namespace
 
 RID RDDebrisCompute::load_compute_shader(RenderingDevice* rd, const String& path) {
-    Ref<RDShaderFile> file = ResourceLoader::get_singleton()->load(path);
-    if (file.is_null()) {
-        UtilityFunctions::push_error("XPBD GPU Debris: Failed to load compute shader: ", path);
-        return RID();
+    // Path 1: Compile from live .glsl source with Godot's content-hashed SPIR-V cache enabled.
+    // Prevents stale .godot/imported/*.res descriptor-set/push-constant mismatches across addon upgrades!
+    if (FileAccess::file_exists(path)) {
+        String code = FileAccess::get_file_as_string(path);
+        if (!code.is_empty()) {
+            code = code.replace("#[compute]\r\n", "");
+            code = code.replace("#[compute]\n", "");
+            code = code.replace("#[compute]", "");
+            Ref<RDShaderSource> src;
+            src.instantiate();
+            src->set_language(RenderingDevice::SHADER_LANGUAGE_GLSL);
+            src->set_stage_source(RenderingDevice::SHADER_STAGE_COMPUTE, code);
+            Ref<RDShaderSPIRV> spirv = rd->shader_compile_spirv_from_source(src, true);
+            if (spirv.is_valid()) {
+                String err = spirv->get_stage_compile_error(RenderingDevice::SHADER_STAGE_COMPUTE);
+                if (err.is_empty()) {
+                    return rd->shader_create_from_spirv(spirv);
+                }
+                UtilityFunctions::push_error("XPBD GPU Debris: GLSL compile error in ", path, ": ", err);
+                return RID();
+            }
+        }
     }
-    Ref<RDShaderSPIRV> spirv = file->get_spirv();
-    if (spirv.is_null()) {
-        UtilityFunctions::push_error("XPBD GPU Debris: Failed to compile SPIR-V: ", path);
-        return RID();
+
+    // Path 2: Fallback to pre-imported Godot RDShaderFile (e.g. exported PCK without raw .glsl)
+    if (ResourceLoader::get_singleton()->exists(path)) {
+        Ref<RDShaderFile> file = ResourceLoader::get_singleton()->load(path);
+        if (file.is_valid()) {
+            Ref<RDShaderSPIRV> spirv = file->get_spirv();
+            if (spirv.is_valid() && !spirv->get_stage_bytecode(RenderingDevice::SHADER_STAGE_COMPUTE).is_empty()) {
+                return rd->shader_create_from_spirv(spirv);
+            }
+        }
     }
-    return rd->shader_create_from_spirv(spirv);
+
+    UtilityFunctions::push_error("XPBD GPU Debris: Failed to load compute shader: ", path);
+    return RID();
 }
 
 bool RDDebrisCompute::initialize_on_render_thread(
