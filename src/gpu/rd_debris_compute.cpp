@@ -95,14 +95,68 @@ bool RDDebrisCompute::initialize_on_render_thread(
     buf_debris_ = rd->storage_buffer_create(init_bytes.size(), init_bytes);
     buf_colliders_ = rd->storage_buffer_create(col_bytes.size(), col_bytes);
 
+    // Dummy 48-byte terrain SSBO (2x vec4 header + 4 floats) so binding 3 is always valid
+    PackedByteArray terr_bytes;
+    terr_bytes.resize(48);
+    std::memset(terr_bytes.ptrw(), 0, terr_bytes.size());
+    buf_terrain_ = rd->storage_buffer_create(terr_bytes.size(), terr_bytes);
+    terrain_buf_bytes_ = static_cast<size_t>(terr_bytes.size());
+    terrain_active_ = false;
+
+    rebuild_uniform_set(rd);
+
+    initialized_ = true;
+    return true;
+}
+
+void RDDebrisCompute::rebuild_uniform_set(RenderingDevice* rd) {
+    if (!rd || !shader_step_.is_valid()) return;
+    if (uset_step_.is_valid()) {
+        rd->free_rid(uset_step_);
+        uset_step_ = RID();
+    }
     TypedArray<RDUniform> u;
     u.push_back(make_ssbo_uniform(0, buf_debris_));
     u.push_back(make_ssbo_uniform(1, buf_colliders_));
     u.push_back(make_ssbo_uniform(2, multimesh_buf_rd_));
+    u.push_back(make_ssbo_uniform(3, buf_terrain_));
     uset_step_ = rd->uniform_set_create(u, shader_step_, 0);
+}
 
-    initialized_ = true;
-    return true;
+void RDDebrisCompute::upload_terrain(RenderingDevice* rd, const TerrainHeightfield& hf) {
+    if (!rd || !hf.valid()) {
+        terrain_active_ = false;
+        return;
+    }
+
+    const size_t header_bytes = 32; // 2 x vec4 (origin_x, origin_z, cell_x, cell_z; fric, rest, w, d)
+    const size_t data_bytes = hf.heights.size() * sizeof(float);
+    const size_t total_bytes = header_bytes + data_bytes;
+
+    PackedByteArray bytes;
+    bytes.resize(static_cast<int64_t>(total_bytes));
+    float* dst = reinterpret_cast<float*>(bytes.ptrw());
+    dst[0] = hf.origin_x;
+    dst[1] = hf.origin_z;
+    dst[2] = hf.cell_size_x;
+    dst[3] = hf.cell_size_z;
+    dst[4] = hf.friction;
+    dst[5] = hf.restitution;
+    dst[6] = static_cast<float>(hf.width);
+    dst[7] = static_cast<float>(hf.depth);
+    std::memcpy(dst + 8, hf.heights.data(), data_bytes);
+
+    if (total_bytes > terrain_buf_bytes_ || !buf_terrain_.is_valid()) {
+        if (buf_terrain_.is_valid()) {
+            rd->free_rid(buf_terrain_);
+        }
+        buf_terrain_ = rd->storage_buffer_create(bytes.size(), bytes);
+        terrain_buf_bytes_ = total_bytes;
+        rebuild_uniform_set(rd);
+    } else {
+        rd->buffer_update(buf_terrain_, 0, bytes.size(), bytes);
+    }
+    terrain_active_ = true;
 }
 
 void RDDebrisCompute::upload_colliders(RenderingDevice* rd, const std::vector<Collider>& colliders) {
@@ -149,12 +203,20 @@ void RDDebrisCompute::step_on_render_thread(
     float dt,
     const DebrisPoolConfig& config,
     const std::vector<DebrisPoolSolver::SlotUpdate>& new_spawns,
-    const std::vector<Collider>& colliders
+    const std::vector<Collider>& colliders,
+    const TerrainHeightfield* terrain_update,
+    bool clear_terrain
 ) {
     if (!initialized_ || dt <= 0.0f || capacity_ == 0) return;
 
     RenderingDevice* rd = RenderingServer::get_singleton()->get_rendering_device();
     if (!rd) return;
+
+    if (clear_terrain) {
+        terrain_active_ = false;
+    } else if (terrain_update && terrain_update->valid()) {
+        upload_terrain(rd, *terrain_update);
+    }
 
     dt = std::min(dt, 1.0f / 30.0f);
     upload_spawns(rd, new_spawns);
@@ -168,11 +230,11 @@ void RDDebrisCompute::step_on_render_thread(
     struct StepPC {
         float gx, gy, gz, dt_val;
         float lin_damp, ang_damp, ground_y, fade_start;
-        uint32_t capacity, col_count, write_color, pad0;
+        uint32_t capacity, col_count, write_color, has_terrain;
     } pc{
         config.gravity.x, config.gravity.y, config.gravity.z, dt,
         lin_damp, ang_damp, config.ground_y, fade_start,
-        capacity_, col_count, multimesh_has_color_ ? 1u : 0u, 0u
+        capacity_, col_count, multimesh_has_color_ ? 1u : 0u, terrain_active_ ? 1u : 0u
     };
 
     auto bytes = to_bytes(pc);
@@ -209,9 +271,12 @@ void RDDebrisCompute::cleanup_on_render_thread() {
     free_if(shader_step_);
     free_if(buf_debris_);
     free_if(buf_colliders_);
+    free_if(buf_terrain_);
 
     multimesh_buf_rd_ = RID();
     initialized_ = false;
+    terrain_active_ = false;
+    terrain_buf_bytes_ = 0;
     capacity_ = 0;
 }
 

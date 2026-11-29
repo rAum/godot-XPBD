@@ -2,8 +2,9 @@
 #version 450
 
 // Layer 2 Lightweight "Pseudo-Physical" Visual Debris Compute Shader
-// Integrates gravity, quaternion spin, analytic world collider bounce, fade-out shrink,
-// and writes transforms + RGBA color directly to Godot 4.7 MultiMesh RD buffer (ZERO CPU READBACK!).
+// Integrates gravity, quaternion spin, analytic world collider bounce, sloped/mountain
+// terrain heightfield rolling with Coulomb friction, fade-out shrink, and writes
+// transforms + RGBA color directly to Godot 4.7 MultiMesh RD buffer (ZERO CPU READBACK!).
 // Tuned for Steam Deck RDNA 2 (Wave64 workgroups).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -37,10 +38,16 @@ layout(set = 0, binding = 2, std430) writeonly buffer MultiMeshBuffer {
     vec4 mm_data[];
 };
 
+layout(set = 0, binding = 3, std430) readonly buffer TerrainBuffer {
+    vec4 terrain_origin_cell; // xy = origin_xz, zw = cell_size_xz
+    vec4 terrain_props;       // x = friction, y = restitution, z = width (float), w = depth (float)
+    float terrain_heights[];  // row-major [iz * width + ix]
+};
+
 layout(push_constant, std430) uniform Params {
     vec4 grav_dt;     // xyz = gravity, w = dt
     vec4 sim_params;  // x = lin_damp, y = ang_damp, z = ground_y, w = fade_start
-    uvec4 counts;     // x = capacity, y = collider_count, z = write_color, w = 0
+    uvec4 counts;     // x = capacity, y = collider_count, z = write_color, w = has_terrain
 } pc;
 
 vec4 quat_mul(vec4 a, vec4 b) {
@@ -72,6 +79,82 @@ void write_hidden(uint id) {
     mm_data[base + 2u] = vec4(0.0, 0.0, 0.0, 0.0);
     if (pc.counts.z > 0u) {
         mm_data[base + 3u] = vec4(0.0);
+    }
+}
+
+void apply_coulomb_bounce(
+    inout vec3 pos,
+    inout vec3 vel,
+    inout vec3 ang,
+    vec3 n,
+    float pen,
+    float r,
+    float rest,
+    float fric,
+    float col_fric
+) {
+    pos += n * pen;
+    float vn = dot(vel, n);
+    if (vn < 0.0) {
+        vec3 vt = vel - n * vn;
+        float e = (vn < -0.6) ? rest : 0.0;
+        float mu = sqrt(fric * max(0.05, col_fric));
+        float vt_len = length(vt);
+        vec3 vt_after = vt;
+        if (vt_len > 1e-4) {
+            float dv_fric = min(vt_len, mu * (1.0 + e) * (-vn));
+            vt_after = vt * ((vt_len - dv_fric) / vt_len);
+        }
+        vel = vt_after - n * (vn * e);
+        ang = ang * 0.72 + cross(n, vt_after) * (0.28 / max(0.04, r));
+    }
+}
+
+void sample_terrain(float x, float z, out float out_h, out vec3 out_n) {
+    uint w = uint(max(2.0, terrain_props.z));
+    uint d = uint(max(2.0, terrain_props.w));
+    float cx = max(1e-4, terrain_origin_cell.z);
+    float cz = max(1e-4, terrain_origin_cell.w);
+    float max_fx = float(w - 1u);
+    float max_fz = float(d - 1u);
+
+    float fx = (x - terrain_origin_cell.x) / cx;
+    float fz = (z - terrain_origin_cell.y) / cz;
+    bool outside = (fx < 0.0 || fz < 0.0 || fx > max_fx || fz > max_fz);
+
+    fx = clamp(fx, 0.0, max_fx);
+    fz = clamp(fz, 0.0, max_fz);
+
+    uint ix = min(uint(floor(fx)), w - 2u);
+    uint iz = min(uint(floor(fz)), d - 2u);
+    float u = clamp(fx - float(ix), 0.0, 1.0);
+    float v = clamp(fz - float(iz), 0.0, 1.0);
+
+    uint row0 = iz * w;
+    uint row1 = row0 + w;
+    float h00 = terrain_heights[row0 + ix];
+    float h10 = terrain_heights[row0 + ix + 1u];
+    float h01 = terrain_heights[row1 + ix];
+    float h11 = terrain_heights[row1 + ix + 1u];
+
+    float dh_x;
+    float dh_z;
+    if (u + v <= 1.0) {
+        out_h = h00 + u * (h10 - h00) + v * (h01 - h00);
+        dh_x = h10 - h00;
+        dh_z = h01 - h00;
+    } else {
+        float u1 = 1.0 - u;
+        float v1 = 1.0 - v;
+        out_h = h11 + u1 * (h01 - h11) + v1 * (h10 - h11);
+        dh_x = h11 - h01;
+        dh_z = h11 - h10;
+    }
+
+    if (outside) {
+        out_n = vec3(0.0, 1.0, 0.0);
+    } else {
+        out_n = normalize(vec3(-cz * dh_x, cx * cz, -cx * dh_z));
     }
 }
 
@@ -118,32 +201,14 @@ void main() {
             has_plane = true;
             float d = dot(pos, col.pos_a.xyz) - col.radius - r;
             if (d < 0.0) {
-                vec3 n = col.pos_a.xyz;
-                pos += n * (-d);
-                float vn = dot(vel, n);
-                if (vn < 0.0) {
-                    vec3 vt = vel - n * vn;
-                    float e = (vn < -0.6) ? rest : 0.0;
-                    float f = clamp(1.0 - sqrt(fric * max(0.05, col.friction)) * 0.45, 0.2, 0.92);
-                    vel = vt * f - n * (vn * e);
-                    ang *= 0.68;
-                }
+                apply_coulomb_bounce(pos, vel, ang, col.pos_a.xyz, -d, r, rest, fric, col.friction);
             }
         } else if (col.type == 1u) {
             vec3 diff = pos - col.pos_a.xyz;
             float dist = length(diff);
             float rad = col.radius + r;
             if (dist < rad && dist > 1e-5) {
-                vec3 n = diff / dist;
-                pos += n * (rad - dist);
-                float vn = dot(vel, n);
-                if (vn < 0.0) {
-                    vec3 vt = vel - n * vn;
-                    float e = (vn < -0.6) ? rest : 0.0;
-                    float f = clamp(1.0 - sqrt(fric * max(0.05, col.friction)) * 0.45, 0.2, 0.92);
-                    vel = vt * f - n * (vn * e);
-                    ang *= 0.68;
-                }
+                apply_coulomb_bounce(pos, vel, ang, diff / dist, rad - dist, r, rest, fric, col.friction);
             }
         } else if (col.type == 3u) {
             vec3 lp = pos - col.pos_a.xyz;
@@ -156,29 +221,21 @@ void main() {
                 float pen = dy;
                 if (dx <= dy && dx <= dz) { n = vec3(lp.x >= 0.0 ? 1.0 : -1.0, 0.0, 0.0); pen = dx; }
                 else if (dz <= dx && dz <= dy) { n = vec3(0.0, 0.0, lp.z >= 0.0 ? 1.0 : -1.0); pen = dz; }
-                pos += n * pen;
-                float vn = dot(vel, n);
-                if (vn < 0.0) {
-                    vec3 vt = vel - n * vn;
-                    float e = (vn < -0.6) ? rest : 0.0;
-                    float f = clamp(1.0 - sqrt(fric * max(0.05, col.friction)) * 0.45, 0.2, 0.92);
-                    vel = vt * f - n * (vn * e);
-                    ang *= 0.68;
-                }
+                apply_coulomb_bounce(pos, vel, ang, n, pen, r, rest, fric, col.friction);
             }
         }
     }
 
-    if (!has_plane && (pos.y - r) < pc.sim_params.z) {
-        pos.y = pc.sim_params.z + r;
-        if (vel.y < 0.0) {
-            float e = (vel.y < -0.6) ? rest : 0.0;
-            float f = clamp(1.0 - sqrt(fric * 0.72) * 0.45, 0.2, 0.92);
-            vel.x *= f;
-            vel.z *= f;
-            vel.y = -vel.y * e;
-            ang *= 0.68;
+    if (pc.counts.w > 0u) {
+        float hy;
+        vec3 hn;
+        sample_terrain(pos.x, pos.z, hy, hn);
+        float signed_dist = (pos.y - hy) * max(0.12, hn.y) - r;
+        if (signed_dist < 0.0) {
+            apply_coulomb_bounce(pos, vel, ang, hn, min(-signed_dist, 0.45), r, max(rest, terrain_props.y), fric, terrain_props.x);
         }
+    } else if (!has_plane && (pos.y - r) < pc.sim_params.z) {
+        apply_coulomb_bounce(pos, vel, ang, vec3(0.0, 1.0, 0.0), pc.sim_params.z - (pos.y - r), r, rest, fric, 0.72);
     }
 
     it.pos_age = vec4(pos, age);

@@ -5,10 +5,13 @@
 #include <godot_cpp/classes/capsule_shape3d.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/height_map_shape3d.hpp>
+#include <godot_cpp/classes/physics_direct_space_state3d.hpp>
+#include <godot_cpp/classes/physics_ray_query_parameters3d.hpp>
 #include <godot_cpp/classes/rigid_body3d.hpp>
 #include <godot_cpp/classes/scene_tree.hpp>
 #include <godot_cpp/classes/shape3d.hpp>
 #include <godot_cpp/classes/sphere_shape3d.hpp>
+#include <godot_cpp/classes/world3d.hpp>
 #include <godot_cpp/classes/world_boundary_shape3d.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/core/object.hpp>
@@ -255,6 +258,109 @@ void XPBDWorld3D::extract_heightmap_terrain(CollisionShape3D* cs, float friction
     }
     world_terrain_ = std::move(hf);
     world_terrain_version_++;
+}
+
+bool XPBDWorld3D::sample_terrain_heightfield(
+    const Vector3& center,
+    float radius,
+    int grid_resolution,
+    float max_ray_height,
+    float max_ray_depth,
+    uint32_t collision_mask,
+    float friction,
+    float restitution
+) {
+    Ref<World3D> w3d = get_world_3d();
+    if (!w3d.is_valid()) return false;
+    PhysicsDirectSpaceState3D* space = w3d->get_direct_space_state();
+    if (!space) return false;
+
+    const float r = std::clamp(radius, 2.0f, 512.0f);
+    const uint32_t res = static_cast<uint32_t>(std::clamp(grid_resolution, 5, 129));
+    const float ray_up = std::max(1.0f, max_ray_height);
+    const float ray_down = std::max(2.0f, max_ray_depth);
+    const float cell = (2.0f * r) / static_cast<float>(res - 1u);
+
+    TypedArray<RID> excl;
+    for (XPBDDestructibleStructure3D* s : registered_structures_) {
+        if (s) s->append_physics_body_rids(excl);
+    }
+
+    Ref<PhysicsRayQueryParameters3D> query = PhysicsRayQueryParameters3D::create(Vector3(), Vector3(), collision_mask, excl);
+    if (!query.is_valid()) return false;
+
+    const size_t total = static_cast<size_t>(res) * static_cast<size_t>(res);
+    std::vector<float> heights(total, center.y);
+    std::vector<uint8_t> hit_mask(total, 0);
+    uint32_t hit_count = 0;
+
+    const float origin_x = center.x - r;
+    const float origin_z = center.z - r;
+    for (uint32_t iz = 0; iz < res; ++iz) {
+        const float wz = origin_z + static_cast<float>(iz) * cell;
+        for (uint32_t ix = 0; ix < res; ++ix) {
+            const float wx = origin_x + static_cast<float>(ix) * cell;
+            query->set_from(Vector3(wx, center.y + ray_up, wz));
+            query->set_to(Vector3(wx, center.y - ray_down, wz));
+            Dictionary hit = space->intersect_ray(query);
+            if (hit.has("position")) {
+                Vector3 hp = hit["position"];
+                if (std::isfinite(hp.y)) {
+                    const size_t idx = static_cast<size_t>(iz) * res + ix;
+                    heights[idx] = hp.y;
+                    hit_mask[idx] = 1;
+                    ++hit_count;
+                }
+            }
+        }
+    }
+
+    if (hit_count == 0) return false;
+
+    if (hit_count < total) {
+        std::vector<float> next_h = heights;
+        std::vector<uint8_t> next_m = hit_mask;
+        for (uint32_t pass = 0; pass < res; ++pass) {
+            bool any_missing = false;
+            bool any_filled = false;
+            for (uint32_t iz = 0; iz < res; ++iz) {
+                for (uint32_t ix = 0; ix < res; ++ix) {
+                    const size_t idx = static_cast<size_t>(iz) * res + ix;
+                    if (hit_mask[idx]) continue;
+                    any_missing = true;
+                    float sum = 0.0f;
+                    int cnt = 0;
+                    if (ix > 0 && hit_mask[idx - 1u]) { sum += heights[idx - 1u]; ++cnt; }
+                    if (ix + 1u < res && hit_mask[idx + 1u]) { sum += heights[idx + 1u]; ++cnt; }
+                    if (iz > 0 && hit_mask[idx - res]) { sum += heights[idx - res]; ++cnt; }
+                    if (iz + 1u < res && hit_mask[idx + res]) { sum += heights[idx + res]; ++cnt; }
+                    if (cnt > 0) {
+                        next_h[idx] = sum / static_cast<float>(cnt);
+                        next_m[idx] = 1;
+                        any_filled = true;
+                    }
+                }
+            }
+            heights.swap(next_h);
+            hit_mask.swap(next_m);
+            if (!any_missing || !any_filled) break;
+        }
+    }
+
+    TerrainHeightfield hf;
+    hf.width = res;
+    hf.depth = res;
+    hf.origin_x = origin_x;
+    hf.origin_z = origin_z;
+    hf.cell_size_x = cell;
+    hf.cell_size_z = cell;
+    hf.friction = std::clamp(friction, 0.05f, 1.0f);
+    hf.restitution = std::clamp(restitution, 0.0f, 0.85f);
+    hf.heights = std::move(heights);
+    world_terrain_ = std::move(hf);
+    manual_world_terrain_ = true;
+    world_terrain_version_++;
+    return true;
 }
 
 void XPBDWorld3D::set_terrain_heightfield_data(
@@ -728,6 +834,9 @@ void XPBDWorld3D::_bind_methods() {
     ADD_PROPERTY(PropertyInfo(Variant::INT, "parallel_structure_threshold", PROPERTY_HINT_RANGE, "2,64,1"),
                  "set_parallel_structure_threshold", "get_parallel_structure_threshold");
 
+    ClassDB::bind_method(D_METHOD("sample_terrain_heightfield", "center", "radius", "grid_resolution", "max_ray_height", "max_ray_depth", "collision_mask", "friction", "restitution"),
+                         &XPBDWorld3D::sample_terrain_heightfield,
+                         DEFVAL(Vector3()), DEFVAL(64.0f), DEFVAL(65), DEFVAL(60.0f), DEFVAL(120.0f), DEFVAL(1u), DEFVAL(0.72f), DEFVAL(0.08f));
     ClassDB::bind_method(D_METHOD("set_terrain_heightfield_data", "origin_xz", "cell_size", "width", "depth", "heights", "friction", "restitution"),
                          &XPBDWorld3D::set_terrain_heightfield_data, DEFVAL(0.72f), DEFVAL(0.08f));
     ClassDB::bind_method(D_METHOD("clear_terrain_heightfield"), &XPBDWorld3D::clear_terrain_heightfield);

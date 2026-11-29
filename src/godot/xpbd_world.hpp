@@ -78,7 +78,17 @@ public:
     const std::vector<Collider>& colliders() const { return combined_colliders_; }
     JobSystem* job_system() const { return jobs_.get(); }
 
-    // World-level sloped/mountain terrain heightfield (manually uploaded or auto-synced from HeightMapShape3D)
+    // World-level sloped/mountain terrain heightfield (manually uploaded, raycast-sampled, or auto-synced from HeightMapShape3D)
+    bool sample_terrain_heightfield(
+        const godot::Vector3& center = godot::Vector3(),
+        float radius = 64.0f,
+        int grid_resolution = 65,
+        float max_ray_height = 60.0f,
+        float max_ray_depth = 120.0f,
+        uint32_t collision_mask = 1,
+        float friction = 0.72f,
+        float restitution = 0.08f
+    );
     void set_terrain_heightfield_data(
         const godot::Vector2& origin_xz,
         const godot::Vector2& cell_size,

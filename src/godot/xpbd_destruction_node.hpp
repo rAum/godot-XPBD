@@ -121,6 +121,9 @@ private:
         DebrisPoolConfig config;
         std::vector<DebrisPoolSolver::SlotUpdate> spawns;
         std::vector<Collider> colliders;
+        TerrainHeightfield terrain_update;
+        bool has_terrain_update = false;
+        bool clear_terrain = false;
     };
 
     void setup_multimesh(uint32_t count);
@@ -140,6 +143,8 @@ private:
     std::vector<Collider> local_colliders_;
     TerrainHeightfield local_terrain_;
     bool manual_terrain_ = false;
+    bool gpu_terrain_dirty_ = false;
+    bool gpu_terrain_clear_ = false;
     uint64_t synced_world_terrain_version_ = 0;
 
     RDDebrisCompute gpu_compute_;
@@ -224,6 +229,7 @@ public:
     bool prepare_parallel_step(float dt, XPBDWorld3D* world);
     void execute_parallel_step(float dt);
     void commit_parallel_step(XPBDWorld3D* world);
+    void append_physics_body_rids(godot::TypedArray<godot::RID>& out_rids) const;
 
     void rebuild_structure();
 

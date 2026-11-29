@@ -153,12 +153,16 @@ void XPBDDebrisPool3D::set_terrain_heightfield_data(
     hf.heights.assign(heights.ptr(), heights.ptr() + expected);
     local_terrain_ = std::move(hf);
     manual_terrain_ = true;
+    gpu_terrain_dirty_ = true;
+    gpu_terrain_clear_ = false;
     if (cpu_solver_) cpu_solver_->set_terrain_heightfield(local_terrain_);
 }
 
 void XPBDDebrisPool3D::clear_terrain_heightfield() {
     local_terrain_.clear();
     manual_terrain_ = false;
+    gpu_terrain_dirty_ = false;
+    gpu_terrain_clear_ = true;
     synced_world_terrain_version_ = 0;
     if (cpu_solver_) cpu_solver_->clear_terrain_heightfield();
 }
@@ -202,6 +206,13 @@ void XPBDDebrisPool3D::reset_pool() {
             rt_step_snap_.config = cpu_solver_->config();
             rt_step_snap_.spawns.clear();
             rt_step_snap_.colliders.clear();
+            rt_step_snap_.has_terrain_update = local_terrain_.valid();
+            rt_step_snap_.clear_terrain = false;
+            if (local_terrain_.valid()) {
+                rt_step_snap_.terrain_update = local_terrain_;
+            }
+            gpu_terrain_dirty_ = false;
+            gpu_terrain_clear_ = false;
         }
         rs->call_on_render_thread(Callable(this, "_rt_init_gpu").bind(gen));
     }
@@ -356,8 +367,22 @@ void XPBDDebrisPool3D::_rt_step_gpu(uint64_t gen, float dt) {
         snap.config = rt_step_snap_.config;
         snap.colliders = rt_step_snap_.colliders;
         snap.spawns.swap(rt_step_snap_.spawns);
+        snap.has_terrain_update = rt_step_snap_.has_terrain_update;
+        snap.clear_terrain = rt_step_snap_.clear_terrain;
+        if (rt_step_snap_.has_terrain_update) {
+            snap.terrain_update = rt_step_snap_.terrain_update;
+            rt_step_snap_.has_terrain_update = false;
+        }
+        rt_step_snap_.clear_terrain = false;
     }
-    gpu_compute_.step_on_render_thread(dt, snap.config, snap.spawns, snap.colliders);
+    gpu_compute_.step_on_render_thread(
+        dt,
+        snap.config,
+        snap.spawns,
+        snap.colliders,
+        snap.has_terrain_update ? &snap.terrain_update : nullptr,
+        snap.clear_terrain
+    );
 }
 
 void XPBDDebrisPool3D::_rt_clear_gpu(uint64_t gen) {
@@ -388,6 +413,8 @@ void XPBDDebrisPool3D::_physics_process(double delta) {
             synced_world_terrain_version_ != world->terrain_version()) {
             XPBDWorld3D::transform_terrain_to_local(get_global_transform(), world->terrain_heightfield(), local_terrain_);
             cpu_solver_->set_terrain_heightfield(local_terrain_);
+            gpu_terrain_dirty_ = true;
+            gpu_terrain_clear_ = false;
             synced_world_terrain_version_ = world->terrain_version();
         }
     } else {
@@ -402,6 +429,16 @@ void XPBDDebrisPool3D::_physics_process(double delta) {
             rt_step_snap_.config = cpu_solver_->config();
             rt_step_snap_.colliders = local_colliders_;
             rt_step_snap_.spawns.insert(rt_step_snap_.spawns.end(), newly_spawned.begin(), newly_spawned.end());
+            if (gpu_terrain_dirty_ && local_terrain_.valid()) {
+                rt_step_snap_.terrain_update = local_terrain_;
+                rt_step_snap_.has_terrain_update = true;
+                rt_step_snap_.clear_terrain = false;
+                gpu_terrain_dirty_ = false;
+            } else if (gpu_terrain_clear_) {
+                rt_step_snap_.has_terrain_update = false;
+                rt_step_snap_.clear_terrain = true;
+                gpu_terrain_clear_ = false;
+            }
         }
         rs->call_on_render_thread(
             Callable(this, "_rt_step_gpu").bind(gpu_generation_.load(std::memory_order_acquire), static_cast<float>(delta))
@@ -3305,6 +3342,14 @@ void XPBDDestructibleStructure3D::execute_parallel_step(float dt) {
         scratch_palette_floats_.size() == solver_->chunks().size() * 16u) {
         solver_->pack_transform_palette_rgba32f(scratch_palette_floats_.data());
         parallel_palette_packed_ = true;
+    }
+}
+
+void XPBDDestructibleStructure3D::append_physics_body_rids(TypedArray<RID>& out_rids) const {
+    if (static_body_rid_.is_valid()) out_rids.push_back(static_body_rid_);
+    if (rubble_body_rid_.is_valid()) out_rids.push_back(rubble_body_rid_);
+    for (const auto& ks : kinematic_slots_) {
+        if (ks.body_rid.is_valid()) out_rids.push_back(ks.body_rid);
     }
 }
 
