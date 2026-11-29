@@ -83,6 +83,7 @@ void DebrisPoolSolver::step(float dt) {
     const float ang_damp = std::exp(-config_.angular_damping * dt);
     const Vec3 grav = config_.gravity;
     const float floor_y = config_.ground_y;
+    const bool has_terrain = terrain_.valid();
 
     bool has_plane = false;
     for (const auto& col : colliders_) {
@@ -119,14 +120,30 @@ void DebrisPoolSolver::step(float dt) {
                 if (vn < 0.0f) {
                     Vec3 vt = it.vel - normal * vn;
                     float e = (vn < -0.6f) ? it.restitution : 0.0f;
-                    float f = std::clamp(1.0f - std::sqrt(it.friction * std::max(0.05f, col_fric)) * 0.45f, 0.2f, 0.92f);
-                    it.vel = vt * f - normal * (vn * e);
-                    // Damp spin on ground bounce so debris settles smoothly
-                    it.ang_vel *= 0.68f;
+                    float mu = std::sqrt(it.friction * std::max(0.05f, col_fric));
+                    float vt_len = vt.length();
+                    Vec3 vt_after = vt;
+                    if (vt_len > 1e-4f) {
+                        // True Coulomb friction impulse: allows realistic rolling/sliding down steep slopes
+                        // where tan(slope) > mu while halting cleanly on gentle/flat ground!
+                        float dv_fric = std::min(vt_len, mu * (1.0f + e) * (-vn));
+                        vt_after = vt * ((vt_len - dv_fric) / vt_len);
+                    }
+                    it.vel = vt_after - normal * (vn * e);
+                    // Damp bounce spin while imparting rolling tumble torque along tangential motion
+                    it.ang_vel = it.ang_vel * 0.72f + normal.cross(vt_after) * (0.28f / std::max(0.04f, r));
                 }
             };
 
-            if (!has_plane && it.pos.y - r < floor_y) {
+            if (has_terrain) {
+                float h_y = floor_y;
+                Vec3 h_n{0.0f, 1.0f, 0.0f};
+                terrain_.sample_or_flat(it.pos.x, it.pos.z, floor_y, h_y, h_n);
+                float signed_dist = (it.pos.y - h_y) * std::max(0.12f, h_n.y) - r;
+                if (signed_dist < 0.0f) {
+                    bounce(h_n, std::min(-signed_dist, 0.45f), terrain_.friction);
+                }
+            } else if (!has_plane && it.pos.y - r < floor_y) {
                 bounce({0, 1, 0}, floor_y - (it.pos.y - r), 0.72f);
             }
 

@@ -22,10 +22,11 @@ public:
 
     // Parallel range [0, count) split into cache-friendly chunks of at least min_grain.
     // Calling thread also participates in work execution to eliminate idle wait overhead.
+    // Re-entrancy safe: nested parallel_for calls from within an active dispatch execute inline.
     template <typename Fn>
     void parallel_for(uint32_t count, uint32_t min_grain, Fn&& fn) {
         if (count == 0) return;
-        if (worker_count_ == 0 || count <= min_grain) {
+        if (worker_count_ == 0 || count <= min_grain || is_in_active_dispatch()) {
             fn(0u, count);
             return;
         }
@@ -43,6 +44,7 @@ public:
     static uint32_t recommended_steamdeck_threads(uint32_t max_cap = 6);
 
 private:
+    bool is_in_active_dispatch() const;
     void worker_loop(uint32_t worker_idx);
     void dispatch_and_wait(uint32_t count, uint32_t grain, const std::function<void(uint32_t, uint32_t)>& fn);
 

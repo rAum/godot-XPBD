@@ -97,6 +97,45 @@ func _parse_begin(object: Object) -> void:
 	row2.add_child(btn_stress)
 	box.add_child(row2)
 
+	# Row 2b: Sloped Terrain Sampling & Foundation Gizmo Tools
+	var row2b := HBoxContainer.new()
+	var btn_terrain := Button.new()
+	btn_terrain.text = "Sample Terrain"
+	btn_terrain.tooltip_text = "Samples a sloped/mountain terrain heightfield around this structure so rubble tumbles down hills."
+	btn_terrain.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	btn_terrain.pressed.connect(func():
+		var ok: bool = object.sample_terrain_heightfield()
+		object.update_gizmos()
+		print("[XPBD Terrain] Sampled sloped heightfield -> %s" % ("OK" if ok else "NO HIT"))
+	)
+	row2b.add_child(btn_terrain)
+
+	var btn_reground := Button.new()
+	btn_reground.text = "Re-Ground Chunks"
+	btn_reground.tooltip_text = "Recomputes grounded foundation chunks (green) against the terrain/floor beneath this .glb."
+	btn_reground.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	btn_reground.pressed.connect(func():
+		var n_grounded: int = object.recompute_grounded_chunks(-1.0, true)
+		var diag: Dictionary = object.get_chunk_grounding_diagnostics(-1.0, true)
+		object.update_gizmos()
+		print("[XPBD Foundation] Grounded=%d (green), Supported=%d, Floating/Overhang=%d (red)" % [
+			n_grounded,
+			int(diag.get("supported_count", 0)),
+			int(diag.get("floating_overhang_count", 0))
+		])
+	)
+	row2b.add_child(btn_reground)
+
+	var btn_gizmo := Button.new()
+	btn_gizmo.text = "3D Gizmo"
+	btn_gizmo.tooltip_text = "Toggle green grounded foundation vs. red floating overhang 3D viewport gizmo."
+	btn_gizmo.pressed.connect(func():
+		object.show_foundation_gizmo = not bool(object.show_foundation_gizmo)
+		object.update_gizmos()
+	)
+	row2b.add_child(btn_gizmo)
+	box.add_child(row2b)
+
 	# Row 3: Zero-Code .tres Preset Picker (Material or Tuning Profile!)
 	var row3 := HBoxContainer.new()
 	var preset_lbl := Label.new()

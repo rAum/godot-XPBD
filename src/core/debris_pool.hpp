@@ -71,6 +71,11 @@ public:
 
     void set_colliders(const std::vector<Collider>& colliders) { colliders_ = colliders; }
 
+    void set_terrain_heightfield(const TerrainHeightfield& hf) { terrain_ = hf; }
+    void clear_terrain_heightfield() { terrain_.clear(); }
+    bool has_terrain_heightfield() const { return terrain_.valid(); }
+    const TerrainHeightfield& terrain_heightfield() const { return terrain_; }
+
     DebrisPoolConfig& config() { return config_; }
     const DebrisPoolConfig& config() const { return config_; }
     const DebrisPoolStats& stats() const { return stats_; }
@@ -90,6 +95,7 @@ private:
     DebrisPoolStats stats_;
     std::vector<DebrisItem> items_;
     std::vector<Collider> colliders_;
+    TerrainHeightfield terrain_;
     std::vector<SlotUpdate> gpu_pending_uploads_;
     uint32_t write_cursor_ = 0;
 };

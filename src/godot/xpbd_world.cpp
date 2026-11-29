@@ -1,8 +1,10 @@
 #include "xpbd_world.hpp"
+#include "xpbd_destruction_node.hpp"
 
 #include <godot_cpp/classes/box_shape3d.hpp>
 #include <godot_cpp/classes/capsule_shape3d.hpp>
 #include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/height_map_shape3d.hpp>
 #include <godot_cpp/classes/rigid_body3d.hpp>
 #include <godot_cpp/classes/scene_tree.hpp>
 #include <godot_cpp/classes/shape3d.hpp>
@@ -15,6 +17,7 @@
 #include <godot_cpp/variant/typed_array.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 
 using namespace godot;
@@ -25,7 +28,12 @@ XPBDWorld3D::XPBDWorld3D() {
     rebuild_job_system(profile_.max_worker_threads);
 }
 
-XPBDWorld3D::~XPBDWorld3D() = default;
+XPBDWorld3D::~XPBDWorld3D() {
+    for (XPBDDestructibleStructure3D* s : registered_structures_) {
+        if (s) s->on_world_detached();
+    }
+    registered_structures_.clear();
+}
 
 void XPBDWorld3D::_ready() {
     if (Engine::get_singleton()->is_editor_hint()) return;
@@ -39,7 +47,9 @@ void XPBDWorld3D::_ready() {
 
 void XPBDWorld3D::_physics_process(double delta) {
     if (Engine::get_singleton()->is_editor_hint()) return;
-    sync_all_colliders(static_cast<float>(delta));
+    const float dt = static_cast<float>(delta);
+    sync_all_colliders(dt);
+    step_registered_structures(dt);
 }
 
 void XPBDWorld3D::rebuild_job_system(uint32_t thread_count) {
@@ -179,6 +189,12 @@ bool XPBDWorld3D::extract_shape_collider(SyncedShapeEntry& entry, float dt) {
         Vector3 wpt = gx.xform(pl.normal * pl.d);
         next.pos_a = {wn.x, wn.y, wn.z};
         next.radius = wn.dot(wpt);
+    } else if (Object::cast_to<HeightMapShape3D>(shape.ptr())) {
+        if (!manual_world_terrain_ && world_terrain_shape_id_ != entry.shape_id) {
+            extract_heightmap_terrain(cs, entry.friction);
+            world_terrain_shape_id_ = entry.shape_id;
+        }
+        return false; // Represented via TerrainHeightfield, not analytical Collider list
     } else {
         return false;
     }
@@ -204,6 +220,214 @@ bool XPBDWorld3D::extract_shape_collider(SyncedShapeEntry& entry, float dt) {
 
     entry.cached_collider = next;
     return true;
+}
+
+void XPBDWorld3D::extract_heightmap_terrain(CollisionShape3D* cs, float friction) {
+    if (!cs) return;
+    Ref<Shape3D> shape = cs->get_shape();
+    auto* hm = Object::cast_to<HeightMapShape3D>(shape.ptr());
+    if (!hm) return;
+
+    const int w = hm->get_map_width();
+    const int d = hm->get_map_depth();
+    PackedFloat32Array data = hm->get_map_data();
+    if (w < 2 || d < 2 || data.size() < static_cast<int64_t>(w) * static_cast<int64_t>(d)) return;
+
+    const Transform3D gx = cs->get_global_transform();
+    const Vector3 scale = gx.basis.get_scale();
+    const float sx = std::max(1e-4f, std::abs(scale.x));
+    const float sy = scale.y;
+    const float sz = std::max(1e-4f, std::abs(scale.z));
+
+    TerrainHeightfield hf;
+    hf.width = static_cast<uint32_t>(w);
+    hf.depth = static_cast<uint32_t>(d);
+    hf.cell_size_x = sx;
+    hf.cell_size_z = sz;
+    hf.origin_x = gx.origin.x - 0.5f * static_cast<float>(w - 1) * sx;
+    hf.origin_z = gx.origin.z - 0.5f * static_cast<float>(d - 1) * sz;
+    hf.friction = std::clamp(friction, 0.05f, 1.0f);
+    hf.restitution = 0.08f;
+    hf.heights.resize(static_cast<size_t>(w) * static_cast<size_t>(d));
+    const float* ptr = data.ptr();
+    for (size_t i = 0; i < hf.heights.size(); ++i) {
+        hf.heights[i] = gx.origin.y + ptr[i] * sy;
+    }
+    world_terrain_ = std::move(hf);
+    world_terrain_version_++;
+}
+
+void XPBDWorld3D::set_terrain_heightfield_data(
+    const Vector2& origin_xz,
+    const Vector2& cell_size,
+    int width,
+    int depth,
+    const PackedFloat32Array& heights,
+    float friction,
+    float restitution
+) {
+    if (width < 2 || depth < 2 || cell_size.x <= 1e-5f || cell_size.y <= 1e-5f) return;
+    const size_t expected = static_cast<size_t>(width) * static_cast<size_t>(depth);
+    if (static_cast<size_t>(heights.size()) < expected) return;
+
+    TerrainHeightfield hf;
+    hf.width = static_cast<uint32_t>(width);
+    hf.depth = static_cast<uint32_t>(depth);
+    hf.origin_x = origin_xz.x;
+    hf.origin_z = origin_xz.y;
+    hf.cell_size_x = cell_size.x;
+    hf.cell_size_z = cell_size.y;
+    hf.friction = std::clamp(friction, 0.05f, 1.0f);
+    hf.restitution = std::clamp(restitution, 0.0f, 0.85f);
+    hf.heights.assign(heights.ptr(), heights.ptr() + expected);
+    world_terrain_ = std::move(hf);
+    manual_world_terrain_ = true;
+    world_terrain_version_++;
+}
+
+void XPBDWorld3D::clear_terrain_heightfield() {
+    world_terrain_.clear();
+    manual_world_terrain_ = false;
+    world_terrain_shape_id_ = 0;
+    world_terrain_version_++;
+}
+
+void XPBDWorld3D::transform_terrain_to_local(
+    const Transform3D& node_to_world,
+    const TerrainHeightfield& world_hf,
+    TerrainHeightfield& out_local
+) {
+    if (!world_hf.valid()) {
+        out_local.clear();
+        return;
+    }
+
+    // Fast path: axis-aligned unrotated node (pure translation / scale) — exact O(N) height remap
+    const Basis& b = node_to_world.basis;
+    const bool axis_aligned =
+        std::abs(b.rows[0][1]) < 1e-4f && std::abs(b.rows[0][2]) < 1e-4f &&
+        std::abs(b.rows[1][0]) < 1e-4f && std::abs(b.rows[1][2]) < 1e-4f &&
+        std::abs(b.rows[2][0]) < 1e-4f && std::abs(b.rows[2][1]) < 1e-4f &&
+        b.rows[0][0] > 1e-4f && b.rows[1][1] > 1e-4f && b.rows[2][2] > 1e-4f;
+
+    if (axis_aligned) {
+        const float inv_sx = 1.0f / b.rows[0][0];
+        const float inv_sy = 1.0f / b.rows[1][1];
+        const float inv_sz = 1.0f / b.rows[2][2];
+        out_local = world_hf;
+        out_local.origin_x = (world_hf.origin_x - node_to_world.origin.x) * inv_sx;
+        out_local.origin_z = (world_hf.origin_z - node_to_world.origin.z) * inv_sz;
+        out_local.cell_size_x = world_hf.cell_size_x * inv_sx;
+        out_local.cell_size_z = world_hf.cell_size_z * inv_sz;
+        for (float& h : out_local.heights) {
+            h = (h - node_to_world.origin.y) * inv_sy;
+        }
+        return;
+    }
+
+    // General rotated node: resample a local-space grid covering the rotated footprint around node origin
+    const Transform3D inv_xform = node_to_world.affine_inverse();
+    const float w_span_x = static_cast<float>(world_hf.width - 1u) * world_hf.cell_size_x;
+    const float w_span_z = static_cast<float>(world_hf.depth - 1u) * world_hf.cell_size_z;
+    const float corners_x[2] = {world_hf.origin_x, world_hf.origin_x + w_span_x};
+    const float corners_z[2] = {world_hf.origin_z, world_hf.origin_z + w_span_z};
+    float min_lx = 1e30f, max_lx = -1e30f, min_lz = 1e30f, max_lz = -1e30f;
+    for (int cx = 0; cx < 2; ++cx) {
+        for (int cz = 0; cz < 2; ++cz) {
+            float hy = 0.0f;
+            Vec3 hn{0, 1, 0};
+            world_hf.sample_or_flat(corners_x[cx], corners_z[cz], 0.0f, hy, hn);
+            Vector3 lp = inv_xform.xform(Vector3(corners_x[cx], hy, corners_z[cz]));
+            min_lx = std::min(min_lx, lp.x);
+            max_lx = std::max(max_lx, lp.x);
+            min_lz = std::min(min_lz, lp.z);
+            max_lz = std::max(max_lz, lp.z);
+        }
+    }
+
+    const uint32_t res_x = std::clamp(world_hf.width, 2u, 129u);
+    const uint32_t res_z = std::clamp(world_hf.depth, 2u, 129u);
+    out_local.width = res_x;
+    out_local.depth = res_z;
+    out_local.origin_x = min_lx;
+    out_local.origin_z = min_lz;
+    out_local.cell_size_x = std::max(1e-3f, (max_lx - min_lx) / static_cast<float>(res_x - 1u));
+    out_local.cell_size_z = std::max(1e-3f, (max_lz - min_lz) / static_cast<float>(res_z - 1u));
+    out_local.friction = world_hf.friction;
+    out_local.restitution = world_hf.restitution;
+    out_local.heights.resize(static_cast<size_t>(res_x) * static_cast<size_t>(res_z));
+
+    for (uint32_t iz = 0; iz < res_z; ++iz) {
+        const float lz = out_local.origin_z + static_cast<float>(iz) * out_local.cell_size_z;
+        for (uint32_t ix = 0; ix < res_x; ++ix) {
+            const float lx = out_local.origin_x + static_cast<float>(ix) * out_local.cell_size_x;
+            Vector3 wp = node_to_world.xform(Vector3(lx, 0.0f, lz));
+            float wy = 0.0f;
+            Vec3 wn{0, 1, 0};
+            world_hf.sample_or_flat(wp.x, wp.z, 0.0f, wy, wn);
+            Vector3 lp = inv_xform.xform(Vector3(wp.x, wy, wp.z));
+            out_local.heights[static_cast<size_t>(iz) * res_x + ix] = lp.y;
+        }
+    }
+}
+
+void XPBDWorld3D::register_destructible_structure(XPBDDestructibleStructure3D* structure) {
+    if (!structure) return;
+    if (std::find(registered_structures_.begin(), registered_structures_.end(), structure) == registered_structures_.end()) {
+        registered_structures_.push_back(structure);
+    }
+}
+
+void XPBDWorld3D::unregister_destructible_structure(XPBDDestructibleStructure3D* structure) {
+    if (!structure) return;
+    registered_structures_.erase(
+        std::remove(registered_structures_.begin(), registered_structures_.end(), structure),
+        registered_structures_.end()
+    );
+}
+
+void XPBDWorld3D::step_registered_structures(float dt) {
+    last_parallel_stepped_structures_ = 0;
+    last_parallel_batch_ms_ = 0.0;
+    if (!parallel_structure_stepping_ || registered_structures_.empty()) return;
+
+    // Phase 1 (Main Thread): Prepare Godot transforms, LOD, world->local colliders, and filter active structures.
+    active_structure_batch_.clear();
+    active_structure_batch_.reserve(registered_structures_.size());
+    for (XPBDDestructibleStructure3D* s : registered_structures_) {
+        if (!s || !s->is_inside_tree()) continue;
+        if (s->prepare_parallel_step(dt, this)) {
+            active_structure_batch_.push_back(s);
+        }
+        s->mark_stepped_by_world();
+    }
+
+    const size_t active_count = active_structure_batch_.size();
+    if (active_count == 0) return;
+
+    // Phase 2 (Parallel via JobSystem when active_count >= threshold): Pure C++ physics + impact + palette pack.
+    auto t0 = std::chrono::steady_clock::now();
+    if (jobs_ && active_count >= static_cast<size_t>(parallel_structure_threshold_)) {
+        jobs_->parallel_for(static_cast<uint32_t>(active_count), 1u, [&](uint32_t begin, uint32_t end) {
+            for (uint32_t i = begin; i < end; ++i) {
+                active_structure_batch_[i]->execute_parallel_step(dt);
+            }
+        });
+    } else {
+        for (size_t i = 0; i < active_count; ++i) {
+            active_structure_batch_[i]->execute_parallel_step(dt);
+        }
+    }
+    const double batch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    // Phase 3 (Main Thread): Commit Godot RigidBody3D feedback, transient colliders, GPU palette upload & PhysicsServer3D sync.
+    for (size_t i = 0; i < active_count; ++i) {
+        active_structure_batch_[i]->commit_parallel_step(this);
+    }
+
+    last_parallel_stepped_structures_ = static_cast<uint32_t>(active_count);
+    last_parallel_batch_ms_ = batch_ms;
+    report_node_step_ms(batch_ms);
 }
 
 void XPBDWorld3D::push_transient_colliders(
@@ -444,6 +668,11 @@ Dictionary XPBDWorld3D::get_telemetry() const {
     d["synced_shapes"] = get_synced_shape_count();
     d["two_way_impulses"] = total_feedback_impulses_;
     d["profile_tier"] = static_cast<int>(profile_.tier);
+    d["registered_structures"] = get_registered_structure_count();
+    d["parallel_stepped_structures"] = last_parallel_stepped_structures_;
+    d["parallel_structure_batch_ms"] = last_parallel_batch_ms_;
+    d["parallel_structure_stepping"] = parallel_structure_stepping_;
+    d["has_terrain_heightfield"] = has_terrain_heightfield();
     return d;
 }
 
@@ -488,6 +717,22 @@ void XPBDWorld3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_two_way_coupling_enabled", "enabled"), &XPBDWorld3D::set_two_way_coupling_enabled);
     ClassDB::bind_method(D_METHOD("get_two_way_coupling_enabled"), &XPBDWorld3D::get_two_way_coupling_enabled);
     ADD_PROPERTY(PropertyInfo(Variant::BOOL, "two_way_coupling_enabled"), "set_two_way_coupling_enabled", "get_two_way_coupling_enabled");
+
+    ClassDB::bind_method(D_METHOD("set_parallel_structure_stepping", "enabled"), &XPBDWorld3D::set_parallel_structure_stepping);
+    ClassDB::bind_method(D_METHOD("get_parallel_structure_stepping"), &XPBDWorld3D::get_parallel_structure_stepping);
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "parallel_structure_stepping"),
+                 "set_parallel_structure_stepping", "get_parallel_structure_stepping");
+
+    ClassDB::bind_method(D_METHOD("set_parallel_structure_threshold", "threshold"), &XPBDWorld3D::set_parallel_structure_threshold);
+    ClassDB::bind_method(D_METHOD("get_parallel_structure_threshold"), &XPBDWorld3D::get_parallel_structure_threshold);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "parallel_structure_threshold", PROPERTY_HINT_RANGE, "2,64,1"),
+                 "set_parallel_structure_threshold", "get_parallel_structure_threshold");
+
+    ClassDB::bind_method(D_METHOD("set_terrain_heightfield_data", "origin_xz", "cell_size", "width", "depth", "heights", "friction", "restitution"),
+                         &XPBDWorld3D::set_terrain_heightfield_data, DEFVAL(0.72f), DEFVAL(0.08f));
+    ClassDB::bind_method(D_METHOD("clear_terrain_heightfield"), &XPBDWorld3D::clear_terrain_heightfield);
+    ClassDB::bind_method(D_METHOD("has_terrain_heightfield"), &XPBDWorld3D::has_terrain_heightfield);
+    ClassDB::bind_method(D_METHOD("get_registered_structure_count"), &XPBDWorld3D::get_registered_structure_count);
 
     ClassDB::bind_method(D_METHOD("scan_group_colliders", "group_name"), &XPBDWorld3D::scan_group_colliders, DEFVAL(StringName()));
     ClassDB::bind_method(D_METHOD("register_collision_shape", "shape", "friction", "enable_two_way"),

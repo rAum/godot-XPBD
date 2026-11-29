@@ -30,6 +30,9 @@ var quality_override: int = 0
 @export_range(8, 256, 8) var max_baked_rubble_shapes: int = 96
 @export var enable_walkable_rubble: bool = true
 @export var auto_detect_ground_y: bool = false
+@export var enable_terrain_collision: bool = false
+@export_range(2.0, 128.0, 1.0) var terrain_sample_radius: float = 18.0
+@export_range(5, 97, 2) var terrain_grid_resolution: int = 33
 @export var sdf_concave_collision: bool = true
 @export var sdf_auto_split_disconnected: bool = true
 
@@ -54,6 +57,9 @@ func to_dictionary() -> Dictionary:
 		"max_baked_rubble_shapes": max_baked_rubble_shapes,
 		"enable_walkable_rubble": enable_walkable_rubble,
 		"auto_detect_ground_y": auto_detect_ground_y,
+		"enable_terrain_collision": enable_terrain_collision,
+		"terrain_sample_radius": terrain_sample_radius,
+		"terrain_grid_resolution": terrain_grid_resolution,
 		"sdf_concave_collision": sdf_concave_collision,
 		"sdf_auto_split_disconnected": sdf_auto_split_disconnected,
 	}

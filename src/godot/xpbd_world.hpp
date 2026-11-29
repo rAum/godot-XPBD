@@ -6,14 +6,18 @@
 #include <godot_cpp/classes/collision_shape3d.hpp>
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
+#include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/string_name.hpp>
 #include <godot_cpp/variant/transform3d.hpp>
+#include <godot_cpp/variant/vector2.hpp>
 #include <godot_cpp/variant/vector3.hpp>
 
 #include <memory>
 #include <vector>
 
 namespace xpbd {
+
+class XPBDDestructibleStructure3D;
 
 // Central XPBD simulation coordinator node.
 // Owns the Steam Deck core-budget-aware JobSystem, manual + auto-synced Godot CollisionShape3D
@@ -74,6 +78,38 @@ public:
     const std::vector<Collider>& colliders() const { return combined_colliders_; }
     JobSystem* job_system() const { return jobs_.get(); }
 
+    // World-level sloped/mountain terrain heightfield (manually uploaded or auto-synced from HeightMapShape3D)
+    void set_terrain_heightfield_data(
+        const godot::Vector2& origin_xz,
+        const godot::Vector2& cell_size,
+        int width,
+        int depth,
+        const godot::PackedFloat32Array& heights,
+        float friction = 0.72f,
+        float restitution = 0.08f
+    );
+    void clear_terrain_heightfield();
+    bool has_terrain_heightfield() const { return world_terrain_.valid(); }
+    const TerrainHeightfield& terrain_heightfield() const { return world_terrain_; }
+    uint64_t terrain_version() const { return world_terrain_version_; }
+
+    // Transform a world-space heightfield into a node's local space (handles translation, rotation, scale)
+    static void transform_terrain_to_local(
+        const godot::Transform3D& node_to_world,
+        const TerrainHeightfield& world_hf,
+        TerrainHeightfield& out_local
+    );
+
+    // Multi-structure parallel stepping via JobSystem (when multiple buildings collapse on the same frame)
+    void set_parallel_structure_stepping(bool enabled) { parallel_structure_stepping_ = enabled; }
+    bool get_parallel_structure_stepping() const { return parallel_structure_stepping_; }
+    void set_parallel_structure_threshold(int threshold) { parallel_structure_threshold_ = std::clamp(threshold, 2, 64); }
+    int get_parallel_structure_threshold() const { return parallel_structure_threshold_; }
+
+    void register_destructible_structure(XPBDDestructibleStructure3D* structure);
+    void unregister_destructible_structure(XPBDDestructibleStructure3D* structure);
+    int get_registered_structure_count() const { return static_cast<int>(registered_structures_.size()); }
+
     // Inject transient per-frame moving OBB colliders (e.g. falling building roof islands)
     // so they couple two-way with XPBDRagdoll3D, XPBDCloth3D, and XPBDFluid3D!
     void push_transient_colliders(
@@ -117,7 +153,9 @@ private:
 
     void rebuild_job_system(uint32_t thread_count);
     void sync_all_colliders(float dt);
+    void step_registered_structures(float dt);
     bool extract_shape_collider(SyncedShapeEntry& entry, float dt);
+    void extract_heightmap_terrain(godot::CollisionShape3D* cs, float friction);
 
     PerformanceProfile profile_ = PerformanceProfile::from_tier(PerformanceTier::STEAM_DECK_60FPS);
     std::unique_ptr<JobSystem> jobs_;
@@ -126,12 +164,24 @@ private:
 
     godot::StringName auto_sync_group_{"xpbd_collider"};
     bool two_way_coupling_ = true;
+    bool parallel_structure_stepping_ = true;
+    int parallel_structure_threshold_ = 4;
 
     std::vector<Collider> manual_colliders_;
     std::vector<SyncedShapeEntry> synced_shapes_;
     std::vector<Collider> transient_colliders_;
     std::vector<Collider> next_transient_colliders_;
     std::vector<Collider> combined_colliders_;
+
+    TerrainHeightfield world_terrain_;
+    bool manual_world_terrain_ = false;
+    uint64_t world_terrain_shape_id_ = 0;
+    uint64_t world_terrain_version_ = 0;
+
+    std::vector<XPBDDestructibleStructure3D*> registered_structures_;
+    std::vector<XPBDDestructibleStructure3D*> active_structure_batch_;
+    uint32_t last_parallel_stepped_structures_ = 0;
+    double last_parallel_batch_ms_ = 0.0;
 
     double frame_accum_ms_ = 0.0;
     double last_frame_ms_ = 0.0;
