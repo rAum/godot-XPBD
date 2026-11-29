@@ -74,6 +74,14 @@ public:
     const std::vector<Collider>& colliders() const { return combined_colliders_; }
     JobSystem* job_system() const { return jobs_.get(); }
 
+    // Inject transient per-frame moving OBB colliders (e.g. falling building roof islands)
+    // so they couple two-way with XPBDRagdoll3D, XPBDCloth3D, and XPBDFluid3D!
+    void push_transient_colliders(
+        const godot::Transform3D& node_to_world,
+        const std::vector<Collider>& local_colliders,
+        uint64_t source_node_id = 0
+    );
+
     // Two-way impulse feedback from XPBD nodes back to synced Godot RigidBody3D nodes
     void apply_collider_feedback(
         const godot::Transform3D& node_to_world,
@@ -81,10 +89,12 @@ public:
     );
 
     // Transform world-space colliders (including prev pose, OBB rotation & velocity) into node-local space
+    // Optionally skips transient colliders owned by exclude_source_node_id to prevent self-collision!
     static void transform_colliders_to_local(
         const godot::Transform3D& inv_xform,
         const std::vector<Collider>& world_cols,
-        std::vector<Collider>& out_local
+        std::vector<Collider>& out_local,
+        uint64_t exclude_source_node_id = 0
     );
 
     void report_node_step_ms(double ms);
@@ -119,6 +129,8 @@ private:
 
     std::vector<Collider> manual_colliders_;
     std::vector<SyncedShapeEntry> synced_shapes_;
+    std::vector<Collider> transient_colliders_;
+    std::vector<Collider> next_transient_colliders_;
     std::vector<Collider> combined_colliders_;
 
     double frame_accum_ms_ = 0.0;

@@ -1,0 +1,13 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://addons/xpbd_physics/destruction_vfx_controller.gd" id="1_vfx"]
+
+[node name="XPBDWorld3D" type="XPBDWorld3D"]
+
+[node name="SharedDebrisPool" type="XPBDDebrisPool3D" parent="."]
+capacity = 2048
+
+[node name="DestructionVFX" type="Node3D" parent="."]
+script = ExtResource("1_vfx")
+max_particles = 320
+auto_discover_siblings = true

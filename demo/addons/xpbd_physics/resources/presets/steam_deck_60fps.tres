@@ -1,0 +1,26 @@
+[gd_resource type="Resource" script_class="XPBDDestructionTuningProfile" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://addons/xpbd_physics/resources/destruction_tuning_profile.gd" id="1_prof"]
+
+[resource]
+script = ExtResource("1_prof")
+quality_override = 2
+solver_substeps = 4
+solver_equilibrium_iterations = 16
+solver_max_active_islands = 64
+voronoi_detail_scale = 0.85
+stress_cascade_rate = 5.5
+impact_fracture_speed = 1.65
+load_scale = 1.0
+sleep_delay = 0.45
+interior_displacement_mode = 0
+hinge_joints_mode = 0
+static_crushing_mode = 0
+rebar_spawning_mode = 0
+lod_distance_low = 42.0
+lod_distance_sleep = 90.0
+max_baked_rubble_shapes = 64
+enable_walkable_rubble = true
+auto_detect_ground_y = true
+sdf_concave_collision = true
+sdf_auto_split_disconnected = true
