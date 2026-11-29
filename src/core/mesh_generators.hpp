@@ -18,12 +18,36 @@ struct GeneratedMesh {
 // while `render_to_particle` preserves 1-to-1 mapping back to the original render vertex buffer!
 struct ImportedMeshResult {
     std::vector<uint32_t> render_to_particle; // Size = original render vertex count
-    std::vector<uint32_t> physics_triangles;  // Triangle indices in welded particle space
+    std::vector<uint32_t> physics_triangles;  // Triangle indices in welded particle space (1:1 with render triangles)
     uint32_t welded_particle_count = 0;
     uint32_t pinned_particle_count = 0;
     uint32_t structural_edge_count = 0;
     uint32_t bending_edge_count = 0;
+    uint32_t panel_join_count = 0;
 };
+
+// Resolved per-vertex pinning & skinned tether weights from mesh vertex colors (ARRAY_COLOR).
+// Supports:
+//  - Green-only tether painting (R=0, G in [0..1]; G <= 0.005 pins particle, G > 0.005 scales max_distance_scale)
+//  - Red + Green channel-packed masks (R > 0.5 pins particle, G scales max_distance_scale)
+//  - Red-only on black canvas (R > 0.5 pins particle, 1 - R scales max_distance_scale)
+//  - Red painted on default white (1,1,1) canvas (G drops to 0 at painted red pins -> G pins & tethers)
+//  - Grayscale weight maps (R == G in [0..1]; 0 = pinned, 1 = full tether)
+//  - Unpainted uniform white (1,1,1) or uniform black (0,0,0) GLTF defaults (ignored; allows auto_pin_top_band)
+struct ResolvedClothVertexColors {
+    std::vector<float> pin_weights;     // Per render vertex: > 0.5 pins the welded particle (inv_mass = 0)
+    std::vector<float> tether_weights;  // Per render vertex: [0..1] multiplier for max_distance_scale
+    bool has_explicit_painting = false; // True when non-default R or G weights are present
+    bool has_red_pins = false;
+    bool has_green_tether = false;
+    uint32_t pinned_vertex_count = 0;
+};
+
+ResolvedClothVertexColors resolve_cloth_vertex_colors(
+    const float* red_channel,
+    const float* green_channel,
+    uint32_t vertex_count
+);
 
 GeneratedMesh build_cloth_grid(
     XPBDSolver& solver,
@@ -40,21 +64,8 @@ GeneratedMesh build_cloth_grid(
     float break_strain = 0.0f
 );
 
-// Result of resolving artist-painted RGBA vertex colors on an imported cloth mesh.
-// Supports Red+Green, Green-only (R=0, G=0..1 tether slack), and Red-only (R>0.5 pin, G=0) workflows.
-struct ResolvedClothVertexColors {
-    std::vector<float> pin_weights;      // > 0.5 pins particle (inv_mass = 0)
-    std::vector<float> tether_weights;   // [0..1] multiplier for max_distance_scale
-    bool has_explicit_painting = false;  // When true, disables auto_pin_top_band fallback
-};
-
-ResolvedClothVertexColors resolve_cloth_vertex_colors(
-    const float* red_channel,
-    const float* green_channel,
-    uint32_t vertex_count
-);
-
-// Import ANY triangle mesh into XPBDSolver with automatic UV-seam welding, edge/bending extraction,
+// Import ANY triangle mesh into XPBDSolver with neighbor-checked spatial-hash UV-seam welding,
+// edge/bending + smooth-hem stabilization, optional cross-panel seam stitching (panel joins),
 // and vertex-color pinning (pin_weights[v] > 0.5) or automatic top-Y band pinning fallback.
 ImportedMeshResult import_arbitrary_cloth_mesh(
     XPBDSolver& solver,
@@ -67,7 +78,10 @@ ImportedMeshResult import_arbitrary_cloth_mesh(
     float stretch_compliance,
     float bend_compliance,
     float break_strain = 0.0f,
-    float weld_epsilon = 1e-4f
+    float weld_epsilon = 1e-4f,
+    float panel_join_distance = 0.0f,     // > 0 stitches nearby open boundary edges across disconnected/non-adjacent panels
+    float panel_join_compliance = 0.0001f,
+    float panel_join_min_y_ratio = 0.0f   // [0..1] normalized height above hem below which intentional coat slits stay open
 );
 
 void build_rope_chain(

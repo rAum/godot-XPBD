@@ -23,7 +23,7 @@ Engineered from day one for **Steam Deck minspec** (AMD Zen 2 4C/8T + RDNA 2 8 C
 
 | Simulation | Primary Path (Steam Deck Vulkan) | Fallback / Interactive Path | GPU Upload Strategy |
 |---|---|---|---|
-| **Cloth (`XPBDCloth3D`)** | **GPU Compute** (`RDClothCompute`) up to 128×128 verts | **CPU MT XPBD** (`XPBDSolver`) up to 48×48 verts with interactive tearing | **Zero-readback `Texture2DRD`** (GPU) / `RenderingServer::mesh_surface_update_vertex_region` + octahedral `uint16` normals (CPU) |
+| **Cloth (`XPBDCloth3D`)** | **GPU Compute** (`RDClothCompute`) for both high-density grids (128×128) & **GPU-skinned `Skeleton3D` `ArrayMesh` garments** (GPU LBS tethers, backstop, hem max-rise cap, panel joins, standing-safe bone colliders, CSR smooth normals) | **CPU MT XPBD** (`XPBDSolver`) up to 48×48 verts with optional interactive tearing | **Zero-readback `Texture2DRD`** (GPU) / `RenderingServer::mesh_surface_update_vertex_region` + octahedral `uint16` normals (CPU) |
 | **Ropes (`XPBDRope3D`)** | **CPU MT XPBD** with Bishop parallel-transport tubular mesh | Same | `RenderingServer::mesh_surface_update_vertex_region` |
 | **Destructible Meshes (`XPBDDestructibleMesh3D`)** | **CPU MT XPBD** (5-tet volume + breakable structural edges) | Same | `mesh_surface_update_vertex_region` + dynamic degenerate triangle pruning via `mesh_surface_update_index_region` (zero GPU realloc) |
 | **Structural Destruction (`XPBDDestructibleStructure3D` + `XPBDDebrisPool3D`)** | **SOTA Hybrid 3-Layer + Narrow-Band SDF**: Exact 3D Voronoi Fracture + **SDF-Guided Arbitrary `.glb` Mesh Slicer & `.xpbd_dest` Disk Baker (`0.1 ms` load)** + **Real-Time Volumetric SDF Crater Carving, Concave Collision & Cut-in-Half Splitting** + Iterative 6-DOF Equilibrium + Compliant Hinges + 10 Fantasy Materials / 8 Damage Types + Spreading Fire + **Native `PhysicsServer3D` Convex Colliders & Rubble Kicking** + **GPU Compute Debris** (`RDDebrisCompute`) | CPU MT Debris Pool Fallback + 3 Hardware Tiers (`LOW_END` / `BALANCED` / `HIGH_ULTRA`) + Distance LOD | **1-Draw-Call GPU Transform-Palette** (dirty-skip `4×N RGBAF` texture + dynamic tight AABB + reusable `xpbd_palette_transform.gdshaderinc` + full PBR/fire/glass uniforms + `.tres` presets) |
@@ -113,15 +113,17 @@ This emits `demo/bin/libxpbd_physics.linux.template_release.x86_64.so` and `temp
 Copy the self-contained folder `demo/addons/xpbd_physics/` into any Godot 4.7+ project's `addons/` directory and enable **XPBD Physics** in **Project → Project Settings → Plugins**:
 
 - **Automatic `CollisionShape3D` / `PhysicsBody3D` Sync**: Add any `StaticBody3D`, `CharacterBody3D`, `RigidBody3D`, or `CollisionShape3D` (`SphereShape3D`, `CapsuleShape3D`, `BoxShape3D` with full OBB rotation, `WorldBoundaryShape3D`) to the `"xpbd_collider"` group — `XPBDWorld3D` syncs poses every tick with **continuous substep interpolation** and **two-way `RigidBody3D` impulse feedback**.
-- **Arbitrary `ArrayMesh` / GLTF & `Skeleton3D` Skinned Cloth**: Assign any `Mesh` to `XPBDCloth3D.source_mesh` and a `Skeleton3D` to `skeleton_path`. Automatically welds UV seams, packs normal-map octahedral tangents (`ARRAY_TANGENT`), drives Havok/Chaos-style **max-distance tether & backstop sphere constraints** (`max_distance_scale`, `backstop_radius`), auto-handles teleports (`teleport_threshold`), and freezes/scales substeps by camera distance (`lod_medium_distance`, `lod_freeze_distance`).
-  - **Vertex Color Channel Convention (`ARRAY_COLOR`)**:
-    | Painting Style | Red (`R`) | Green (`G`) | Resulting Behavior |
-    |---|---|---|---|
-    | **Red + Green** *(recommended)* | `> 0.5` = hard pin (`inv_mass = 0`) | `0.0..1.0` = tether slack multiplier (`G * max_distance_scale`) | Hard pins follow skinned bones exactly; free vertices get `G * max_distance_scale` slack |
-    | **Green-only** (`R = 0` everywhere) | `0.0` | `≤ 0.005` = hard pin (`inv_mass = 0`), `> 0.005` = `G * max_distance_scale` | Respected directly **without requiring any Red vertices**; disables `auto_pin_top_band` fallback |
-    | **Red-only on black** (`G = 0` everywhere) | `> 0.5` = hard pin | `0.0` (unused) | Tether slack automatically falls back to `1.0 - R` (`0` on pins, `max_distance_scale` on free cloth) |
-    | **Unpainted / uniform white `(1,1,1)`** | — | — | Falls back to pinning the top `auto_pin_top_band` Y-fraction and full `max_distance_scale` slack |
-    Across welded UV seams, the tightest (minimum) Green tether weight wins so seams never pop open.
+- **Arbitrary `ArrayMesh` / GLTF & GPU-Skinned `Skeleton3D` Cloth**: Assign any `Mesh` (+ optional `Skin` & `surface_index`) to `XPBDCloth3D.source_mesh` and a `Skeleton3D` to `skeleton_path` on **either GPU Compute or CPU**. Uses 3×3×3 neighbor-checked UV-seam welding, smooth-hem bending, cross-panel seam stitching (`panel_join_distance`, `panel_join_min_y_ratio`), Havok/Chaos-style **max-distance tether, backstop sphere & hem max-rise cap** (`max_distance_scale`, `backstop_radius`, `max_rise_height`), **standing-safe rest-pose collider relief + bone-attached capsules** (`add_bone_capsule_collider`, `enable_rest_collider_relief`, `standing_collider_scale`), automatic teleport handling, and camera-distance LOD/freeze.
+  - **Vertex Color Channel Convention (`ARRAY_COLOR` / glTF `COLOR_0`)**:
+    | Painting Style | Pinning (`inv_mass = 0`) | Tether Slack (`max_distance = weight * max_distance_scale`) |
+    |---|---|---|
+    | **Green-only** (`R = 0`, `G ∈ [0, 1]`) | `G ≤ 0.005` pins particle | `G` directly (no Red required; `auto_pin_top_band` disabled) |
+    | **Red + Green** (`R > 0.5` pin, `G ∈ [0, 1]` tether) | `R > 0.5` or `G ≤ 0.005` | `0` when pinned, else `G` |
+    | **Red-only on black** (`R ∈ [0, 1]`, `G = 0`) | `R > 0.5` | `1 - R` |
+    | **Red on default white `(1,1,1)`** (`G = 0` where painted) | `G ≤ 0.005` | `G` (unpainted white skirt stays free) |
+    | **Grayscale weight map** (`R ≈ G ∈ [0, 1]`) | `G ≤ 0.005` | `G` (`0` = pinned, `1` = full slack) |
+    | **No colors / uniform `(1,1,1)` or `(0,0,0)`** | Falls back to `auto_pin_top_band` | `1.0` everywhere |
+    > Coincident vertices across welded UV seams take `min(tether_weight)` so the tightest constraint always wins.
 - **Production Ropes & Interlocking Metal Chains (`XPBDRope3D`)**: Switch `render_mode` between smooth Bishop-frame **TubeMesh** and single-draw-call instanced **ChainLinks (`MultiMesh`)** with alternating 90° interlocking links. Bind `start_anchor` / `end_anchor` `NodePath`s to any moving `Node3D` / `RigidBody3D` with optional two-way taut-rope tension coupling (`two_way_anchor_tension`).
 
 ## Running the Real-Game Use-Case Demo

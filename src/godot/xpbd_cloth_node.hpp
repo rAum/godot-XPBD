@@ -9,11 +9,13 @@
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/classes/skeleton3d.hpp>
+#include <godot_cpp/classes/skin.hpp>
 #include <godot_cpp/classes/texture2drd.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/node_path.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/rid.hpp>
+#include <godot_cpp/variant/string_name.hpp>
 #include <godot_cpp/variant/transform3d.hpp>
 
 #include <atomic>
@@ -25,10 +27,12 @@
 namespace xpbd {
 
 // Production Hybrid Cloth Node:
-// - Arbitrary ArrayMesh/GLTF import with UV-seam welding & normal-map octahedral tangent updates
-// - Skeleton3D bone-driven skinned cloth with Havok/Chaos-style max-distance tether & backstop spheres
+// - Arbitrary ArrayMesh/GLTF import with neighbor-checked spatial-hash UV-seam welding,
+//   smooth-hem stabilization, cross-panel seam stitching (panel joins), and octahedral tangent updates
+// - Skeleton3D + Skin bone-driven skinned cloth on BOTH CPU and ZERO-READBACK Vulkan/Metal GPU Compute!
+// - Havok/Chaos-style max-distance tether, backstop sphere, hem max-rise cap, bone-attached capsules,
+//   and standing-safe rest-pose collider relief
 // - Automatic teleport detection + camera-distance LOD & freeze (multi-NPC Steam Deck scaling)
-// - Multi-threaded CPU RenderingServer path + zero-readback Vulkan GPU Compute Texture2DRD path
 class XPBDCloth3D : public godot::Node3D {
     GDCLASS(XPBDCloth3D, godot::Node3D)
 
@@ -52,12 +56,50 @@ public:
     void apply_impulse(const godot::Vector3& world_center, float radius, float strength);
     godot::Dictionary get_stats() const;
 
+    // Panel join & garment collider APIs
+    void add_panel_join(int particle_a, int particle_b, float compliance = 0.0001f);
+    int add_bone_capsule_collider(
+        const godot::StringName& bone_name,
+        const godot::Vector3& local_a,
+        const godot::Vector3& local_b,
+        float radius,
+        float friction = 0.25f
+    );
+    int add_bone_sphere_collider(
+        const godot::StringName& bone_name,
+        const godot::Vector3& local_center,
+        float radius,
+        float friction = 0.25f
+    );
+    void clear_bone_colliders();
+    void capture_rest_collider_clearance(float extra_margin = 0.0f);
+    int get_welded_particle_count() const;
+    int get_panel_join_count() const { return static_cast<int>(panel_join_count_); }
+
     // Backend & Mesh Import
     void set_backend(int mode);
     int get_backend() const { return static_cast<int>(backend_); }
 
     void set_source_mesh(const godot::Ref<godot::Mesh>& mesh);
     godot::Ref<godot::Mesh> get_source_mesh() const { return source_mesh_; }
+
+    void set_surface_index(int idx) { surface_index_ = std::max(0, idx); }
+    int get_surface_index() const { return surface_index_; }
+
+    void set_skin(const godot::Ref<godot::Skin>& s) { skin_ = s; }
+    godot::Ref<godot::Skin> get_skin() const { return skin_; }
+
+    void set_weld_epsilon(float eps) { weld_epsilon_ = std::clamp(eps, 1e-6f, 0.05f); }
+    float get_weld_epsilon() const { return weld_epsilon_; }
+
+    void set_panel_join_distance(float d) { panel_join_distance_ = std::clamp(d, 0.0f, 0.25f); }
+    float get_panel_join_distance() const { return panel_join_distance_; }
+
+    void set_panel_join_compliance(float c) { panel_join_compliance_ = std::max(0.0f, c); }
+    float get_panel_join_compliance() const { return panel_join_compliance_; }
+
+    void set_panel_join_min_y_ratio(float r) { panel_join_min_y_ratio_ = std::clamp(r, 0.0f, 1.0f); }
+    float get_panel_join_min_y_ratio() const { return panel_join_min_y_ratio_; }
 
     void set_auto_pin_top_band(float ratio) { auto_pin_top_band_ = std::clamp(ratio, 0.0f, 0.5f); }
     float get_auto_pin_top_band() const { return auto_pin_top_band_; }
@@ -68,7 +110,7 @@ public:
     void set_enable_tangents(bool enabled) { enable_tangents_ = enabled; }
     bool get_enable_tangents() const { return enable_tangents_; }
 
-    // Skeleton3D Skinning + Max-Distance Tether & Backstop
+    // Skeleton3D Skinning + Max-Distance Tether, Backstop & Hem Max-Rise Cap
     void set_skeleton_path(const godot::NodePath& path) { skeleton_path_ = path; }
     godot::NodePath get_skeleton_path() const { return skeleton_path_; }
 
@@ -80,6 +122,28 @@ public:
 
     void set_backstop_offset(float o) { backstop_offset_ = std::max(0.0f, o); }
     float get_backstop_offset() const { return backstop_offset_; }
+
+    void set_max_rise_height(float h) { max_rise_height_ = h; }
+    float get_max_rise_height() const { return max_rise_height_; }
+
+    // Standing-Safe Garment Colliders
+    void set_particle_radius(float r) { particle_radius_ = std::clamp(r, 0.001f, 0.1f); }
+    float get_particle_radius() const { return particle_radius_; }
+
+    void set_use_world_colliders(bool enabled) { use_world_colliders_ = enabled; }
+    bool get_use_world_colliders() const { return use_world_colliders_; }
+
+    void set_collider_group(const godot::StringName& group) { collider_group_ = group; }
+    godot::StringName get_collider_group() const { return collider_group_; }
+
+    void set_enable_rest_collider_relief(bool enabled) { enable_rest_collider_relief_ = enabled; }
+    bool get_enable_rest_collider_relief() const { return enable_rest_collider_relief_; }
+
+    void set_standing_collider_scale(float s) { standing_collider_scale_ = std::clamp(s, 0.0f, 1.0f); }
+    float get_standing_collider_scale() const { return standing_collider_scale_; }
+
+    void set_standing_speed_threshold(float v) { standing_speed_threshold_ = std::max(0.01f, v); }
+    float get_standing_speed_threshold() const { return standing_speed_threshold_; }
 
     // Teleport & Steam Deck Camera-Distance LOD
     void set_teleport_threshold(float d) { teleport_threshold_ = std::max(0.1f, d); }
@@ -115,59 +179,106 @@ public:
 
     void set_material(const godot::Ref<godot::Material>& mat);
     godot::Ref<godot::Material> get_material() const { return material_; }
+    godot::Ref<godot::ShaderMaterial> get_gpu_shader_material() const { return gpu_shader_mat_; }
+    void sync_gpu_material_parameters();
+
+    // Distance fade for GPU cloth shader (-1 = inherit from StandardMaterial3D, 0 = Disabled,
+    // 1 = PixelAlpha, 2 = PixelDither, 3 = ObjectDither)
+    void set_distance_fade_mode(int mode);
+    int get_distance_fade_mode() const { return distance_fade_mode_; }
+    void set_distance_fade_min_distance(float d);
+    float get_distance_fade_min_distance() const { return distance_fade_min_distance_; }
+    void set_distance_fade_max_distance(float d);
+    float get_distance_fade_max_distance() const { return distance_fade_max_distance_; }
 
 protected:
     static void _bind_methods();
 
 private:
+    struct BoneColliderEntry {
+        godot::StringName bone_name;
+        int bone_index = -1;
+        ColliderType type = ColliderType::CAPSULE;
+        godot::Vector3 local_a{0, 0, 0};
+        godot::Vector3 local_b{0, 0.3f, 0};
+        float radius = 0.08f;
+        float friction = 0.25f;
+        Vec3 prev_a{0, 0, 0};
+        Vec3 prev_b{0, 0, 0};
+        bool has_prev = false;
+    };
+
     void create_rendering_server_mesh(
         const std::vector<Vec3>& render_verts,
+        const std::vector<Vec3>& render_norms,
         const std::vector<uint32_t>& render_indices,
-        const std::vector<float>& uvs
+        const std::vector<float>& uvs,
+        uint32_t gpu_tex_w,
+        uint32_t gpu_tex_h
     );
+    void configure_gpu_material(uint32_t tex_w, uint32_t tex_h, bool use_uv2);
     void sync_cpu_mesh_to_rendering_server();
     void update_world_space_pins();
+    uint32_t compute_bone_skin_matrices(godot::Skeleton3D*& out_skel);
+    void pack_bone_palette_3x4(uint32_t bone_count, std::vector<float>& out_rows);
     void update_skinned_tethers();
+    void collect_cloth_colliders(float dt, std::vector<Collider>& out_colliders);
     void free_rendering_resources();
     static godot::String resolve_shader_dir();
 
     void _rt_init_gpu(uint64_t gen);
-    void _rt_step_gpu(uint64_t gen, float dt);
+    void _rt_step_gpu(uint64_t gen);
     void _rt_cleanup_gpu();
 
     BackendMode backend_ = BACKEND_CPU_RENDERING_SERVER;
     bool gpu_active_ = false;
+    bool gpu_using_uv2_ = false;
+    uint32_t gpu_tex_w_ = 0;
+    uint32_t gpu_tex_h_ = 0;
     bool world_space_sim_ = false;
     bool enable_tangents_ = true;
     std::atomic<uint64_t> gpu_generation_{0};
 
-    struct GpuStepSnapshot {
-        SolverConfig config;
-        float elapsed_time = 0.0f;
-        std::vector<Collider> colliders;
-    };
-    struct GpuInitSnapshot {
-        uint32_t cols = 0;
-        uint32_t rows = 0;
-        std::unique_ptr<XPBDSolver> solver_copy;
-    };
     std::mutex rt_mutex_;
-    GpuStepSnapshot rt_step_snap_;
-    std::shared_ptr<GpuInitSnapshot> rt_init_snap_;
+    GPUClothFrameData rt_step_snap_;
+    std::shared_ptr<GPUClothInitData> rt_init_snap_;
+    bool pending_gpu_snap_ = false;
+    bool pending_gpu_teleport_ = false;
+    Vec3 pending_gpu_teleport_delta_{0, 0, 0};
+    bool pending_gpu_clearance_upload_ = false;
 
     godot::Ref<godot::Mesh> source_mesh_;
+    int surface_index_ = 0;
+    godot::Ref<godot::Skin> skin_;
+    float weld_epsilon_ = 0.0005f;
+    float panel_join_distance_ = 0.0f;
+    float panel_join_compliance_ = 0.0001f;
+    float panel_join_min_y_ratio_ = 0.0f;
+    uint32_t panel_join_count_ = 0;
     float auto_pin_top_band_ = 0.05f;
 
-    // Skeleton3D skinning + max-distance tether / backstop parameters
+    // Skeleton3D skinning + max-distance tether / backstop / hem max-rise cap
     godot::NodePath skeleton_path_;
     float max_distance_scale_ = 0.0f;
     float backstop_radius_ = 0.0f;
     float backstop_offset_ = 0.04f;
+    float max_rise_height_ = -1.0f; // < 0 disabled; >= 0 caps hem rise above skinned target
     bool has_skeleton_skinning_ = false;
+    bool use_tethers_ = false;
     std::vector<SkinWeight4> particle_skin_weights_;
     std::vector<Vec3> particle_rest_pos_;
     std::vector<Vec3> particle_rest_norm_;
     std::vector<godot::Transform3D> bone_skin_matrices_;
+
+    // Standing-safe garment collider settings
+    float particle_radius_ = 0.012f;
+    bool use_world_colliders_ = true;
+    godot::StringName collider_group_;
+    bool enable_rest_collider_relief_ = true;
+    bool rest_clearance_captured_ = false;
+    float standing_collider_scale_ = 1.0f;
+    float standing_speed_threshold_ = 0.25f;
+    std::vector<BoneColliderEntry> bone_colliders_;
 
     // Teleport & Camera-Distance LOD state
     float teleport_threshold_ = 2.0f;
@@ -184,7 +295,7 @@ private:
     float height_ = 2.0f;
     float stretch_compliance_ = 0.0001f;
     float bend_compliance_ = 0.025f;
-    bool tearing_enabled_ = true;
+    bool tearing_enabled_ = false; // Opt-in so character garments never accidentally shred hems!
     float break_strain_ = 1.5f;
     bool pin_top_edge_ = false;
     float elapsed_time_ = 0.0f;
@@ -202,6 +313,13 @@ private:
     godot::Ref<godot::Material> material_;
     bool has_user_material_ = false;
     godot::Ref<godot::ShaderMaterial> gpu_shader_mat_;
+    bool gpu_shader_uses_alpha_ = false;
+    int distance_fade_mode_ = -1; // -1 = inherit from StandardMaterial3D, 0..3 = explicit override
+    float distance_fade_min_distance_ = 0.0f;
+    float distance_fade_max_distance_ = 10.0f;
+    int cached_gpu_fade_mode_ = -99;
+    float cached_gpu_fade_min_ = -1.0f;
+    float cached_gpu_fade_max_ = -1.0f;
     godot::Ref<godot::Texture2DRD> pos_tex_rd_;
     godot::Ref<godot::Texture2DRD> norm_tex_rd_;
 

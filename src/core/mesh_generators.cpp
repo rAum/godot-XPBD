@@ -137,54 +137,63 @@ ResolvedClothVertexColors resolve_cloth_vertex_colors(
     uint32_t vertex_count
 ) {
     ResolvedClothVertexColors out;
-    if (!red_channel || !green_channel || vertex_count == 0) return out;
+    if (!red_channel || !green_channel || vertex_count == 0) {
+        return out;
+    }
 
-    float min_r = 1.0f;
-    float max_r = 0.0f;
-    float min_g = 1.0f;
-    float max_g = 0.0f;
+    out.pin_weights.assign(vertex_count, 0.0f);
+    out.tether_weights.assign(vertex_count, 1.0f);
+
+    float min_r = 1.0f, max_r = 0.0f;
+    float min_g = 1.0f, max_g = 0.0f;
+    float max_rg_diff = 0.0f;
     for (uint32_t i = 0; i < vertex_count; ++i) {
-        float r = std::clamp(red_channel[i], 0.0f, 1.0f);
-        float g = std::clamp(green_channel[i], 0.0f, 1.0f);
+        const float r = std::clamp(std::isfinite(red_channel[i]) ? red_channel[i] : 0.0f, 0.0f, 1.0f);
+        const float g = std::clamp(std::isfinite(green_channel[i]) ? green_channel[i] : 1.0f, 0.0f, 1.0f);
         min_r = std::min(min_r, r);
         max_r = std::max(max_r, r);
         min_g = std::min(min_g, g);
         max_g = std::max(max_g, g);
+        max_rg_diff = std::max(max_rg_diff, std::abs(r - g));
     }
 
-    // Distinguish true Red pins from a default white (1,1,1) canvas painted with red (1,0,0)
-    const bool has_red_pins = (max_r > 0.5f) && (min_r < 0.5f || max_g <= 0.005f);
-    // Red-only on a black (0,0,0) canvas: R marks pins, G was left 0 everywhere as unused default.
-    const bool red_only_black_canvas = (has_red_pins && max_g <= 0.005f);
-    // Uniform white (1,1,1) default vertex colors from a 3D exporter with zero actual painting:
-    const bool uniform_unpainted_white = (min_g >= 0.995f && min_r >= 0.995f);
-    // Green channel carries real constraint info whenever any vertex has G < 1.0 (not Red-only black canvas).
-    const bool has_green_constraint = (!red_only_black_canvas && min_g < 0.995f);
-
-    out.pin_weights.resize(vertex_count, 0.0f);
-    out.tether_weights.resize(vertex_count, 1.0f);
-
-    if (uniform_unpainted_white) {
-        // Exported default white vertex colors carry no cloth paint -> treat as unpainted
-        out.has_explicit_painting = false;
+    // 1. Guard against unpainted uniform-white (1,1,1) or uniform-black (0,0,0) GLTF COLOR_0 defaults
+    const bool uniform_white = (min_r >= 0.995f && min_g >= 0.995f);
+    const bool uniform_black = (max_r <= 0.005f && max_g <= 0.005f);
+    if (uniform_white || uniform_black) {
         return out;
     }
 
-    out.has_explicit_painting = has_red_pins || has_green_constraint;
+    // 2. Detect explicit Red pins without misclassifying:
+    //    - Red (1,0,0) painted on a default white (1,1,1) canvas (where min_r >= 0.5), or
+    //    - Grayscale weight maps (R == G in [0..1], where 0 = pinned and 1 = free).
+    const bool is_grayscale = (max_rg_diff <= 0.01f);
+    const bool has_red_pins = !is_grayscale && (max_r > 0.5f) && (min_r < 0.5f);
+    const bool red_only_black_canvas = has_red_pins && (max_g <= 0.005f);
+    const bool has_green_tether = !red_only_black_canvas && (min_g < 0.995f);
+
+    out.has_red_pins = has_red_pins;
+    out.has_green_tether = has_green_tether;
+    out.has_explicit_painting = has_red_pins || has_green_tether;
+
+    if (!out.has_explicit_painting) {
+        return out;
+    }
 
     for (uint32_t i = 0; i < vertex_count; ++i) {
-        float r = std::clamp(red_channel[i], 0.0f, 1.0f);
-        float g = std::clamp(green_channel[i], 0.0f, 1.0f);
+        const float r = std::clamp(std::isfinite(red_channel[i]) ? red_channel[i] : 0.0f, 0.0f, 1.0f);
+        const float g = std::clamp(std::isfinite(green_channel[i]) ? green_channel[i] : 1.0f, 0.0f, 1.0f);
 
         if (red_only_black_canvas) {
-            out.pin_weights[i] = (r > 0.5f) ? 1.0f : 0.0f;
-            out.tether_weights[i] = 1.0f - r;
+            const bool pinned = (r > 0.5f);
+            out.pin_weights[i] = pinned ? 1.0f : 0.0f;
+            out.tether_weights[i] = pinned ? 0.0f : (1.0f - r);
+            if (pinned) out.pinned_vertex_count++;
         } else {
-            // Respect Green channel directly even when NO Red vertices were painted!
-            // G <= 0.005 (zero slack) also pins the particle (inv_mass = 0) so colliders never push belt/waist off hips.
-            bool pinned = (has_red_pins && r > 0.5f) || (g <= 0.005f);
+            const bool pinned = (has_red_pins && r > 0.5f) || (g <= 0.005f);
             out.pin_weights[i] = pinned ? 1.0f : 0.0f;
             out.tether_weights[i] = pinned ? 0.0f : g;
+            if (pinned) out.pinned_vertex_count++;
         }
     }
 
@@ -202,7 +211,10 @@ ImportedMeshResult import_arbitrary_cloth_mesh(
     float stretch_compliance,
     float bend_compliance,
     float break_strain,
-    float weld_epsilon
+    float weld_epsilon,
+    float panel_join_distance,
+    float panel_join_compliance,
+    float panel_join_min_y_ratio
 ) {
     solver.clear();
     ImportedMeshResult res;
@@ -210,10 +222,13 @@ ImportedMeshResult import_arbitrary_cloth_mesh(
         return res;
     }
 
-    // 1. Spatial quantization welding: merges duplicate render vertices across UV seams / split normals
-    const float inv_eps = 1.0f / std::max(weld_epsilon, 1e-6f);
-    std::unordered_map<QuantizedKey, uint32_t, QuantizedKeyHash> weld_map;
-    weld_map.reserve(render_vertex_count);
+    // 1. Neighbor-checked 3x3x3 spatial-hash welding: merges coincident render vertices across
+    // UV seams / split normals / folded hems without quantization-cell boundary misses!
+    const float eps = std::max(weld_epsilon, 1e-6f);
+    const float eps_sq = eps * eps;
+    const float inv_eps = 1.0f / eps;
+    std::unordered_map<QuantizedKey, std::vector<uint32_t>, QuantizedKeyHash> weld_grid;
+    weld_grid.reserve(render_vertex_count);
 
     res.render_to_particle.resize(render_vertex_count, 0u);
     std::vector<uint8_t> particle_pinned;
@@ -226,19 +241,36 @@ ImportedMeshResult import_arbitrary_cloth_mesh(
         min_y = std::min(min_y, p.y);
         max_y = std::max(max_y, p.y);
 
-        QuantizedKey key{
-            static_cast<int64_t>(std::llround(p.x * inv_eps)),
-            static_cast<int64_t>(std::llround(p.y * inv_eps)),
-            static_cast<int64_t>(std::llround(p.z * inv_eps))
-        };
-        auto it = weld_map.find(key);
+        const int64_t cx = static_cast<int64_t>(std::floor(p.x * inv_eps));
+        const int64_t cy = static_cast<int64_t>(std::floor(p.y * inv_eps));
+        const int64_t cz = static_cast<int64_t>(std::floor(p.z * inv_eps));
+
+        uint32_t found_pid = UINT32_MAX;
+        float best_d2 = eps_sq;
+        for (int64_t dz = -1; dz <= 1; ++dz) {
+            for (int64_t dy = -1; dy <= 1; ++dy) {
+                for (int64_t dx = -1; dx <= 1; ++dx) {
+                    auto it = weld_grid.find(QuantizedKey{cx + dx, cy + dy, cz + dz});
+                    if (it == weld_grid.end()) continue;
+                    for (uint32_t cand : it->second) {
+                        Vec3 cp = solver.particles().get_pos(cand);
+                        float d2 = (p - cp).length_sq();
+                        if (d2 <= best_d2) {
+                            best_d2 = d2;
+                            found_pid = cand;
+                        }
+                    }
+                }
+            }
+        }
+
         uint32_t pid = 0;
-        if (it == weld_map.end()) {
+        if (found_pid == UINT32_MAX) {
             pid = solver.particles().add_particle(p, 1.0f);
-            weld_map.emplace(key, pid);
+            weld_grid[QuantizedKey{cx, cy, cz}].push_back(pid);
             particle_pinned.push_back(0u);
         } else {
-            pid = it->second;
+            pid = found_pid;
         }
         res.render_to_particle[v] = pid;
         if (pin_weights && pin_weights[v] > 0.5f) {
@@ -270,7 +302,8 @@ ImportedMeshResult import_arbitrary_cloth_mesh(
     }
     res.pinned_particle_count = pinned_count;
 
-    // 3. Remap triangles to welded particle space, extract structural edges + shared-edge bending!
+    // 3. Remap triangles to welded particle space (keeping 1:1 triangle indexing with render_indices!),
+    //    extract structural edges, shared-edge bending, and open boundary edges.
     struct EdgeAdjacency {
         uint32_t v0 = 0;
         uint32_t v1 = 0;
@@ -280,7 +313,7 @@ ImportedMeshResult import_arbitrary_cloth_mesh(
     std::unordered_map<uint64_t, EdgeAdjacency> edges;
     const uint32_t tri_count = index_count / 3;
     edges.reserve(tri_count * 2);
-    res.physics_triangles.reserve(index_count);
+    res.physics_triangles.reserve(tri_count * 3);
 
     auto register_edge = [&](uint32_t a, uint32_t b, uint32_t opp) {
         if (a == b) return;
@@ -297,30 +330,197 @@ ImportedMeshResult import_arbitrary_cloth_mesh(
         uint32_t rv0 = triangle_indices[t * 3 + 0];
         uint32_t rv1 = triangle_indices[t * 3 + 1];
         uint32_t rv2 = triangle_indices[t * 3 + 2];
-        if (rv0 >= render_vertex_count || rv1 >= render_vertex_count || rv2 >= render_vertex_count) continue;
+        if (rv0 >= render_vertex_count || rv1 >= render_vertex_count || rv2 >= render_vertex_count) {
+            res.physics_triangles.push_back(0u);
+            res.physics_triangles.push_back(0u);
+            res.physics_triangles.push_back(0u);
+            continue;
+        }
 
         uint32_t p0 = res.render_to_particle[rv0];
         uint32_t p1 = res.render_to_particle[rv1];
         uint32_t p2 = res.render_to_particle[rv2];
-        if (p0 == p1 || p1 == p2 || p2 == p0) continue; // Skip degenerate zero-area triangles safely
-
+        // Always emit triangle so triangle index t matches render_indices_ 1:1 (degenerate tris yield 0 area)
         res.physics_triangles.push_back(p0);
         res.physics_triangles.push_back(p1);
         res.physics_triangles.push_back(p2);
+
+        if (p0 == p1 || p1 == p2 || p2 == p0) continue;
 
         register_edge(p0, p1, p2);
         register_edge(p1, p2, p0);
         register_edge(p2, p0, p1);
     }
 
+    // Track 1-ring adjacency, connected shells (Union-Find), and boundary adjacency for hem smoothing & panel joins
+    const uint32_t pcount = res.welded_particle_count;
+    std::vector<uint32_t> uf_parent(pcount);
+    for (uint32_t i = 0; i < pcount; ++i) uf_parent[i] = i;
+    auto uf_find = [&](uint32_t x) {
+        while (uf_parent[x] != x) {
+            uf_parent[x] = uf_parent[uf_parent[x]];
+            x = uf_parent[x];
+        }
+        return x;
+    };
+    auto uf_unite = [&](uint32_t a, uint32_t b) {
+        a = uf_find(a);
+        b = uf_find(b);
+        if (a != b) uf_parent[a] = b;
+    };
+
+    std::vector<std::vector<uint32_t>> adj(pcount);
+    std::vector<std::vector<uint32_t>> boundary_adj(pcount);
+    std::vector<uint8_t> is_boundary(pcount, 0u);
+
     for (const auto& kv : edges) {
         const EdgeAdjacency& e = kv.second;
         solver.add_distance_constraint(e.v0, e.v1, stretch_compliance, break_strain);
         res.structural_edge_count++;
 
-        if (bend_compliance >= 0.0f && e.opp0 != UINT32_MAX && e.opp1 != UINT32_MAX) {
-            solver.add_bending_constraint(e.v0, e.v1, e.opp0, e.opp1, bend_compliance);
-            res.bending_edge_count++;
+        uf_unite(e.v0, e.v1);
+        adj[e.v0].push_back(e.v1);
+        adj[e.v1].push_back(e.v0);
+
+        if (e.opp0 != UINT32_MAX && e.opp1 != UINT32_MAX) {
+            if (bend_compliance >= 0.0f) {
+                solver.add_bending_constraint(e.v0, e.v1, e.opp0, e.opp1, bend_compliance);
+                res.bending_edge_count++;
+            }
+        } else {
+            // Open boundary edge (e.g., skirt hem or coat panel edge)
+            is_boundary[e.v0] = 1u;
+            is_boundary[e.v1] = 1u;
+            boundary_adj[e.v0].push_back(e.v1);
+            boundary_adj[e.v1].push_back(e.v0);
+        }
+    }
+
+    // 4. Smooth hem / open-boundary 2-hop bending stabilization:
+    //    Open hem vertices lack shared-edge dihedral pairs; adding 2-hop bending along smooth
+    //    boundary curves (interior angle >= 120 deg) prevents jagged hem crumpling/shredding!
+    std::unordered_set<uint64_t> extra_edges;
+    if (bend_compliance >= 0.0f) {
+        const float hem_bend_comp = std::max(bend_compliance, 0.002f);
+        for (uint32_t b = 0; b < pcount; ++b) {
+            if (boundary_adj[b].size() != 2) continue;
+            uint32_t n0 = boundary_adj[b][0];
+            uint32_t n1 = boundary_adj[b][1];
+            if (n0 == n1) continue;
+            uint64_t k = edge_id(n0, n1);
+            if (edges.count(k) || extra_edges.count(k)) continue;
+
+            Vec3 pb = solver.particles().get_pos(b);
+            Vec3 d0 = (solver.particles().get_pos(n0) - pb).normalized();
+            Vec3 d1 = (solver.particles().get_pos(n1) - pb).normalized();
+            // Smooth continuation along hem (angle >= ~120 degrees, not a sharp corner)
+            if (d0.dot(d1) < -0.5f) {
+                solver.add_distance_constraint(n0, n1, hem_bend_comp, 0.0f);
+                extra_edges.insert(k);
+                res.bending_edge_count++;
+            }
+        }
+    }
+
+    // 5. Cross-panel seam stitching (Panel Joins):
+    //    Connects nearby open boundary vertices belonging to separate garment panels (or >= 3 hops apart)
+    //    above `panel_join_min_y_ratio` so coat/skirt panels stay joined cleanly while preserving lower slits!
+    if (panel_join_distance > 1e-5f) {
+        const float pjd = panel_join_distance;
+        const float pjd_sq = pjd * pjd;
+        const float inv_pjd = 1.0f / pjd;
+        const float y_span = std::max(max_y - min_y, 1e-4f);
+        const float min_join_y = min_y + y_span * std::clamp(panel_join_min_y_ratio, 0.0f, 1.0f);
+
+        std::unordered_map<QuantizedKey, std::vector<uint32_t>, QuantizedKeyHash> bgrid;
+        std::vector<uint32_t> eligible_boundary;
+        for (uint32_t i = 0; i < pcount; ++i) {
+            if (!is_boundary[i]) continue;
+            if (solver.particles().pos_y[i] + 1e-5f < min_join_y) continue;
+            eligible_boundary.push_back(i);
+            Vec3 p = solver.particles().get_pos(i);
+            QuantizedKey bk{
+                static_cast<int64_t>(std::floor(p.x * inv_pjd)),
+                static_cast<int64_t>(std::floor(p.y * inv_pjd)),
+                static_cast<int64_t>(std::floor(p.z * inv_pjd))
+            };
+            bgrid[bk].push_back(i);
+        }
+
+        auto within_two_hops = [&](uint32_t a, uint32_t b) -> bool {
+            if (a == b) return true;
+            for (uint32_t na : adj[a]) {
+                if (na == b) return true;
+            }
+            for (uint32_t na : adj[a]) {
+                for (uint32_t nb : adj[b]) {
+                    if (na == nb) return true;
+                }
+            }
+            return false;
+        };
+
+        std::vector<std::pair<uint32_t, uint32_t>> join_pairs;
+        for (uint32_t u : eligible_boundary) {
+            Vec3 pu = solver.particles().get_pos(u);
+            const int64_t cx = static_cast<int64_t>(std::floor(pu.x * inv_pjd));
+            const int64_t cy = static_cast<int64_t>(std::floor(pu.y * inv_pjd));
+            const int64_t cz = static_cast<int64_t>(std::floor(pu.z * inv_pjd));
+            const uint32_t shell_u = uf_find(u);
+
+            uint32_t best_v = UINT32_MAX;
+            float best_d2 = pjd_sq;
+            for (int64_t dz = -1; dz <= 1; ++dz) {
+                for (int64_t dy = -1; dy <= 1; ++dy) {
+                    for (int64_t dx = -1; dx <= 1; ++dx) {
+                        auto it = bgrid.find(QuantizedKey{cx + dx, cy + dy, cz + dz});
+                        if (it == bgrid.end()) continue;
+                        for (uint32_t v : it->second) {
+                            if (v == u) continue;
+                            Vec3 pv = solver.particles().get_pos(v);
+                            float d2 = (pu - pv).length_sq();
+                            if (d2 > best_d2) continue;
+                            uint64_t k = edge_id(u, v);
+                            if (edges.count(k)) continue;
+                            // Allow join if on different disconnected panels OR >= 3 graph hops apart
+                            if (uf_find(v) == shell_u && within_two_hops(u, v)) continue;
+                            best_d2 = d2;
+                            best_v = v;
+                        }
+                    }
+                }
+            }
+
+            if (best_v != UINT32_MAX) {
+                uint64_t k = edge_id(u, best_v);
+                if (extra_edges.insert(k).second) {
+                    float rest_len = std::sqrt(best_d2);
+                    // Non-tearable sewing constraint across panel seam (keep >= 1e-4 rest len to avoid zero-div)
+                    solver.add_distance_constraint(
+                        u, best_v, std::max(0.0f, panel_join_compliance), 0.0f, std::max(rest_len, 1e-4f)
+                    );
+                    join_pairs.push_back({u, best_v});
+                    res.panel_join_count++;
+                }
+            }
+        }
+
+        // Add subtle cross-seam diagonal bending stabilizers so stitched panels drape as one continuous sheet
+        if (bend_compliance >= 0.0f && !join_pairs.empty()) {
+            const float seam_stab_comp = std::max(panel_join_compliance * 2.0f, bend_compliance * 0.5f);
+            for (const auto& jp : join_pairs) {
+                uint32_t u = jp.first;
+                uint32_t v = jp.second;
+                for (uint32_t un : boundary_adj[u]) {
+                    uint64_t k = edge_id(un, v);
+                    if (edges.count(k) || !extra_edges.insert(k).second) continue;
+                    float d = (solver.particles().get_pos(un) - solver.particles().get_pos(v)).length();
+                    if (d > 1e-4f && d <= pjd * 3.0f) {
+                        solver.add_distance_constraint(un, v, seam_stab_comp, 0.0f, d);
+                        res.panel_join_count++;
+                    }
+                }
+            }
         }
     }
 

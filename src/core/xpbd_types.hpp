@@ -558,7 +558,8 @@ struct PinConstraint {
     float compliance = 0.0f;
 };
 
-// Havok / Unreal Chaos-style per-vertex skinned cloth tether & backstop constraint.
+// Havok / Unreal Chaos-style per-vertex skinned cloth tether, backstop, hem rise cap,
+// and standing rest-pose collider relief constraint.
 // Limits maximum deviation from an animated Skeleton3D pose while pushing cloth forward
 // off a virtual backstop sphere behind the skinned surface so limbs never clip through clothes.
 struct SkinnedTetherConstraint {
@@ -566,9 +567,11 @@ struct SkinnedTetherConstraint {
     Vec3 target_pos{0, 0, 0};
     Vec3 prev_target_pos{0, 0, 0};
     Vec3 target_normal{0, 0, 1};
-    float max_distance = -1.0f;    // 0 = hard pin to bone, > 0 = max tether sphere radius, < 0 = free
-    float backstop_radius = 0.0f;  // > 0 activates backstop sphere behind skinned surface
-    float backstop_offset = 0.04f; // Distance behind skinned surface before backstop begins
+    float max_distance = -1.0f;           // 0 = hard pin to bone, > 0 = max tether sphere radius, < 0 = free
+    float backstop_radius = 0.0f;         // > 0 activates backstop sphere behind skinned surface
+    float backstop_offset = 0.04f;        // Distance behind skinned surface before backstop begins
+    float max_rise_height = -1.0f;        // >= 0 caps upward rise (p - target).dot(up) <= max_rise_height; < 0 disabled
+    float rest_collider_clearance = 0.0f; // >= 0 discounts rest-pose collider overlap so standing pose stays clean
     bool has_prev = false;
 };
 

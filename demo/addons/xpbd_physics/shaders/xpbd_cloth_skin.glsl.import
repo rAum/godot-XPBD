@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://cupdem33j1tvy"
+path="res://.godot/imported/xpbd_cloth_skin.glsl-ac1a46c18751946807ae3a9e73c820a7.res"
+
+[deps]
+
+source_file="res://addons/xpbd_physics/shaders/xpbd_cloth_skin.glsl"
+dest_files=["res://.godot/imported/xpbd_cloth_skin.glsl-ac1a46c18751946807ae3a9e73c820a7.res"]
+
+[params]
+

@@ -1,7 +1,8 @@
 #[compute]
 #version 450
 
-// GPU High-Density Cloth Pass 2: Graph-colored lock-free XPBD distance/bending constraint batch.
+// GPU High-Density & Skinned Cloth Pass 2: Graph-colored lock-free XPBD distance,
+// bending, and panel-join constraint batch with stability correction clamp.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 struct GPUConstraint {
@@ -22,7 +23,7 @@ layout(push_constant, std430) uniform Params {
     uint batch_offset;
     uint batch_count;
     float inv_h2;
-    float pad0;
+    float max_corr;
 } pc;
 
 void main() {
@@ -45,6 +46,8 @@ void main() {
     float C = len - c.rest_length;
     float alpha_tilde = c.compliance * pc.inv_h2;
     float dlambda = -C / (w_sum + alpha_tilde);
+    float max_dl = pc.max_corr / max(w_sum, 1e-4);
+    dlambda = clamp(dlambda, -max_dl, max_dl);
     vec3 corr = (diff / len) * dlambda;
 
     if (w0 > 0.0) pos[c.i0].xyz = p0.xyz + corr * w0;

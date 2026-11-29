@@ -12,31 +12,85 @@
 
 namespace xpbd {
 
-// Vulkan / RenderingDevice GPU High-Density Cloth Solver.
-// Executes graph-colored XPBD constraints entirely on GPU and writes vertex positions & smooth normals
-// straight into RGBA32F storage textures bound to Godot Texture2DRD uniforms — ZERO CPU READBACK!
+// Complete topology, skinning, and tether initialization payload for GPU Cloth (grid OR arbitrary skinned mesh).
+struct GPUClothInitData {
+    uint32_t vertex_count = 0;
+    uint32_t cols = 0;
+    uint32_t rows = 0;
+    bool is_grid_mode = true;
+    bool use_tethers = false;
+    bool has_skinning = false;
+
+    std::vector<Vec3> init_pos;
+    std::vector<float> inv_mass;
+    std::vector<Vec3> rest_pos;
+    std::vector<Vec3> rest_norm;
+
+    std::vector<float> max_distance;            // 0 = hard pin, >0 = tether radius, <0 = free
+    std::vector<float> backstop_radius;
+    std::vector<float> backstop_offset;
+    std::vector<float> max_rise_height;         // >=0 caps upward rise, <0 disabled
+    std::vector<float> rest_collider_clearance; // >=0 rest-pose overlap relief
+    std::vector<uint8_t> tether_active;
+
+    std::vector<SkinWeight4> skin_weights;
+    std::vector<DistanceConstraint> merged_constraints;
+    std::vector<uint32_t> triangles; // Welded particle indices (3 * T) for arbitrary-mesh CSR normals
+};
+
+// Per-frame GPU step payload (tiny upload: bone palette + colliders + control flags, ZERO vertex readback!).
+struct GPUClothFrameData {
+    float dt = 1.0f / 60.0f;
+    float elapsed_time = 0.0f;
+    SolverConfig config;
+    std::vector<Collider> colliders;
+
+    // 3x4 affine bone matrices (12 floats/bone) + 1 trailing fallback node transform!
+    uint32_t bone_count = 0;
+    std::vector<float> bone_rows_3x4;
+
+    bool snap_to_skinned_targets = false;
+    bool has_teleport_delta = false;
+    Vec3 teleport_delta{0.0f, 0.0f, 0.0f};
+
+    // Optional updated per-particle rest collider clearance (when captured after first collider sync)
+    std::vector<float> updated_rest_clearance;
+};
+
+// Vulkan / RenderingDevice GPU Cloth Solver supporting BOTH:
+//  1) High-density procedural grids (up to 256x256)
+//  2) Arbitrary skinned ArrayMesh garments with GPU LBS bone skinning, substep tether interpolation,
+//     backstop spheres, hem max-rise cap, panel joins, standing-safe OBB/Capsule/Sphere/Plane colliders,
+//     and lock-free CSR smooth vertex normals written directly to RGBA32F Texture2DRD (ZERO CPU READBACK!).
 class RDClothCompute {
 public:
+    static constexpr uint32_t kMaxGpuBones = 256u;
+
     RDClothCompute() = default;
     ~RDClothCompute() = default;
 
-    bool initialize_on_render_thread(
+    // Deterministic atlas dimensions shared by CPU mesh UV2 setup and GPU Texture2DRD creation
+    static void compute_texture_dims(
+        uint32_t vertex_count,
+        bool is_grid_mode,
         uint32_t cols,
         uint32_t rows,
-        const XPBDSolver& cpu_template,
+        uint32_t& out_w,
+        uint32_t& out_h
+    );
+
+    bool initialize_on_render_thread(
+        const GPUClothInitData& init_data,
         const godot::String& shader_dir = "res://shaders"
     );
 
-    void step_on_render_thread(
-        float dt,
-        float elapsed_time,
-        const SolverConfig& config,
-        const std::vector<Collider>& colliders
-    );
+    void step_on_render_thread(const GPUClothFrameData& frame);
 
     void cleanup_on_render_thread();
 
     bool is_initialized() const { return initialized_; }
+    uint32_t texture_width() const { return tex_w_; }
+    uint32_t texture_height() const { return tex_h_; }
     godot::RID position_texture_rd() const { return tex_pos_; }
     godot::RID normal_texture_rd() const { return tex_norm_; }
 
@@ -44,17 +98,25 @@ private:
     godot::RID load_compute_shader(godot::RenderingDevice* rd, const godot::String& path);
 
     bool initialized_ = false;
+    bool is_grid_mode_ = true;
+    bool use_tethers_ = false;
+    bool has_prev_target_ = false;
     uint32_t cols_ = 0;
     uint32_t rows_ = 0;
+    uint32_t tex_w_ = 0;
+    uint32_t tex_h_ = 0;
     uint32_t vertex_count_ = 0;
     uint32_t max_colliders_ = 64;
 
     std::vector<ColorBatch> batches_;
+    std::vector<float> cached_tether_params_; // 4 floats per vertex for fast clearance updates
 
+    godot::RID shader_skin_;
     godot::RID shader_predict_;
     godot::RID shader_constraints_;
     godot::RID shader_finalize_;
 
+    godot::RID pipe_skin_;
     godot::RID pipe_predict_;
     godot::RID pipe_constraints_;
     godot::RID pipe_finalize_;
@@ -65,9 +127,24 @@ private:
     godot::RID buf_constraints_;
     godot::RID buf_colliders_;
 
+    // Skinned cloth + tether + CSR normal buffers
+    godot::RID buf_rest_pos_;
+    godot::RID buf_rest_norm_;
+    godot::RID buf_tether_params_;
+    godot::RID buf_skin_bones_;
+    godot::RID buf_skin_weights_;
+    godot::RID buf_bones_;
+    godot::RID buf_target_pos_;
+    godot::RID buf_prev_target_pos_;
+    godot::RID buf_target_norm_;
+    godot::RID buf_tri_indices_;
+    godot::RID buf_vert_tri_offsets_;
+    godot::RID buf_vert_tri_list_;
+
     godot::RID tex_pos_;
     godot::RID tex_norm_;
 
+    godot::RID uset_skin_;
     godot::RID uset_predict_;
     godot::RID uset_constraints_;
     godot::RID uset_finalize_;
