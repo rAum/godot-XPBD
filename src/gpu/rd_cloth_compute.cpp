@@ -81,7 +81,7 @@ struct alignas(16) GPUClothCollider {
     float has_prev_pose = 0.0f;
 
     float pos_b[3] = {0, 1, 0};
-    float pad1 = 0.0f;
+    float strength = 1.0f;
 
     float rot[4] = {0, 0, 0, 1};
 
@@ -197,6 +197,7 @@ bool RDClothCompute::initialize_on_render_thread(
     std::vector<float> rest_pos_f(vertex_count_ * 4u, 0.0f);
     std::vector<float> rest_norm_f(vertex_count_ * 4u, 0.0f);
     cached_tether_params_.assign(vertex_count_ * 4u, 0.0f);
+    cached_pin_state_.assign(vertex_count_ * 4u, 0.0f);
     std::vector<uint32_t> skin_bones_u(vertex_count_ * 4u, 0u);
     std::vector<float> skin_weights_f(vertex_count_ * 4u, 0.0f);
 
@@ -214,6 +215,12 @@ bool RDClothCompute::initialize_on_render_thread(
         rest_pos_f[i * 4 + 1] = rp.y;
         rest_pos_f[i * 4 + 2] = rp.z;
         rest_pos_f[i * 4 + 3] = md;
+
+        const bool is_orig_pin = (im <= 0.0f) || (md == 0.0f);
+        cached_pin_state_[i * 4 + 0] = is_orig_pin ? 1.0f : 0.0f;
+        cached_pin_state_[i * 4 + 1] = -1.0f; // Inherit global pin_strength
+        cached_pin_state_[i * 4 + 2] = im;
+        cached_pin_state_[i * 4 + 3] = 0.0f;
 
         const Vec3 rn = (i < init_data.rest_norm.size()) ? init_data.rest_norm[i] : Vec3{0, 0, 1};
         const float br = (i < init_data.backstop_radius.size()) ? init_data.backstop_radius[i] : 0.0f;
@@ -306,6 +313,7 @@ bool RDClothCompute::initialize_on_render_thread(
     PackedByteArray tri_bytes = vec_to_bytes(tri_indices);
     PackedByteArray voff_bytes = vec_to_bytes(vert_tri_offsets);
     PackedByteArray vlist_bytes = vec_to_bytes(vert_tri_list);
+    PackedByteArray pin_bytes = vec_to_bytes(cached_pin_state_);
 
     buf_pos_ = rd->storage_buffer_create(pos_bytes.size(), pos_bytes);
     buf_prev_pos_ = rd->storage_buffer_create(pos_bytes.size(), pos_bytes);
@@ -325,6 +333,7 @@ bool RDClothCompute::initialize_on_render_thread(
     buf_tri_indices_ = rd->storage_buffer_create(tri_bytes.size(), tri_bytes);
     buf_vert_tri_offsets_ = rd->storage_buffer_create(voff_bytes.size(), voff_bytes);
     buf_vert_tri_list_ = rd->storage_buffer_create(vlist_bytes.size(), vlist_bytes);
+    buf_pin_state_ = rd->storage_buffer_create(pin_bytes.size(), pin_bytes);
 
     // 5. Create packed RGBA32F output textures for Texture2DRD (zero readback!)
     Ref<RDTextureFormat> fmt;
@@ -398,6 +407,7 @@ bool RDClothCompute::initialize_on_render_thread(
         u.push_back(make_ssbo_uniform(0, buf_pos_));
         u.push_back(make_ssbo_uniform(1, buf_prev_pos_));
         u.push_back(make_ssbo_uniform(2, buf_vel_));
+        u.push_back(make_ssbo_uniform(3, buf_pin_state_));
         uset_predict_ = rd->uniform_set_create(u, shader_predict_, 0);
     }
     {
@@ -423,6 +433,7 @@ bool RDClothCompute::initialize_on_render_thread(
         u.push_back(make_ssbo_uniform(12, buf_tri_indices_));
         u.push_back(make_ssbo_uniform(13, buf_vert_tri_offsets_));
         u.push_back(make_ssbo_uniform(14, buf_vert_tri_list_));
+        u.push_back(make_ssbo_uniform(15, buf_pin_state_));
         uset_finalize_ = rd->uniform_set_create(u, shader_finalize_, 0);
     }
 
@@ -436,13 +447,20 @@ void RDClothCompute::step_on_render_thread(const GPUClothFrameData& frame) {
     RenderingDevice* rd = RenderingServer::get_singleton()->get_rendering_device();
     if (!rd) return;
 
-    // 1. Optional updated per-particle rest collider clearance upload
+    // 1. Optional updated per-particle rest collider clearance & per-particle pin strengths upload
     if (frame.updated_rest_clearance.size() == vertex_count_) {
         for (uint32_t i = 0; i < vertex_count_; ++i) {
             cached_tether_params_[i * 4 + 2] = frame.updated_rest_clearance[i];
         }
         PackedByteArray tp_bytes = vec_to_bytes(cached_tether_params_);
         rd->buffer_update(buf_tether_params_, 0, tp_bytes.size(), tp_bytes);
+    }
+    if (frame.updated_pin_strengths.size() == vertex_count_) {
+        for (uint32_t i = 0; i < vertex_count_; ++i) {
+            cached_pin_state_[i * 4 + 1] = frame.updated_pin_strengths[i];
+        }
+        PackedByteArray ps_bytes = vec_to_bytes(cached_pin_state_);
+        rd->buffer_update(buf_pin_state_, 0, ps_bytes.size(), ps_bytes);
     }
 
     // 2. Upload bone palette (tiny: (bone_count + 1) * 48 bytes!)
@@ -479,6 +497,7 @@ void RDClothCompute::step_on_render_thread(const GPUClothFrameData& frame) {
             g.pos_a[0] = c.pos_a.x; g.pos_a[1] = c.pos_a.y; g.pos_a[2] = c.pos_a.z;
             g.has_prev_pose = (frame.config.interpolate_colliders && c.has_prev_pose) ? 1.0f : 0.0f;
             g.pos_b[0] = c.pos_b.x; g.pos_b[1] = c.pos_b.y; g.pos_b[2] = c.pos_b.z;
+            g.strength = std::clamp(c.strength, 0.0f, 1.0f);
             g.rot[0] = c.rot.x; g.rot[1] = c.rot.y; g.rot[2] = c.rot.z; g.rot[3] = c.rot.w;
             g.prev_pos_a[0] = c.prev_pos_a.x; g.prev_pos_a[1] = c.prev_pos_a.y; g.prev_pos_a[2] = c.prev_pos_a.z;
             g.prev_pos_b[0] = c.prev_pos_b.x; g.prev_pos_b[1] = c.prev_pos_b.y; g.prev_pos_b[2] = c.prev_pos_b.z;
@@ -524,18 +543,26 @@ void RDClothCompute::step_on_render_thread(const GPUClothFrameData& frame) {
     for (uint32_t s = 0; s < substeps; ++s) {
         const float substep_alpha = static_cast<float>(s + 1u) / static_cast<float>(substeps);
 
-        // Pass 1: Predict
+        // Pass 1: Predict (plus substep-0 rigid motion carry & dynamic pin_strength inv_mass)
         {
+            const bool do_carry = (s == 0u) && frame.has_motion_carry && !frame.snap_to_skinned_targets && !frame.has_teleport_delta;
             struct PredictPC {
                 float gx, gy, gz, h;
                 float wx, wy, wz, time;
-                float damping, wind_strength, p0, p1;
+                float damping, wind_strength, pin_strength, has_carry;
                 uint32_t vcount, cols, rows, p2;
+                float piv_x, piv_y, piv_z, piv_pad;
+                float del_x, del_y, del_z, del_pad;
+                float rot_x, rot_y, rot_z, rot_w;
             } pc{
                 frame.config.gravity.x, frame.config.gravity.y, frame.config.gravity.z, h,
                 frame.config.wind_velocity.x, frame.config.wind_velocity.y, frame.config.wind_velocity.z, frame.elapsed_time,
-                frame.config.linear_damping, std::max(0.05f, frame.config.wind_drag * 12.0f), 0.0f, 0.0f,
-                vertex_count_, cols_, rows_, 0u
+                frame.config.linear_damping, std::max(0.05f, frame.config.wind_drag * 12.0f),
+                std::clamp(frame.config.pin_strength, 0.0f, 1.0f), do_carry ? 1.0f : 0.0f,
+                vertex_count_, cols_, rows_, 0u,
+                frame.carry_pivot.x, frame.carry_pivot.y, frame.carry_pivot.z, 0.0f,
+                frame.carry_delta.x, frame.carry_delta.y, frame.carry_delta.z, 0.0f,
+                frame.carry_rot.x, frame.carry_rot.y, frame.carry_rot.z, frame.carry_rot.w
             };
             auto bytes = to_bytes(pc);
             rd->compute_list_bind_compute_pipeline(cl, pipe_predict_);
@@ -572,11 +599,13 @@ void RDClothCompute::step_on_render_thread(const GPUClothFrameData& frame) {
                 uint32_t col_cnt, cols, rows, pad0;
                 float inv_h, prad, max_vel, alpha;
                 float up_x, up_y, up_z, sleep_vel;
+                float pin_strength, inv_substeps, pad1, pad2;
             } pc{
                 vertex_count_, tex_w_, tex_h_, base_flags,
                 col_count, cols_, rows_, 0u,
                 1.0f / h, frame.config.particle_radius, frame.config.max_velocity, substep_alpha,
-                up_dir.x, up_dir.y, up_dir.z, frame.config.sleep_velocity
+                up_dir.x, up_dir.y, up_dir.z, frame.config.sleep_velocity,
+                std::clamp(frame.config.pin_strength, 0.0f, 1.0f), 1.0f / static_cast<float>(substeps), 0.0f, 0.0f
             };
             auto bytes = to_bytes(pc);
             rd->compute_list_bind_compute_pipeline(cl, pipe_finalize_);
@@ -637,11 +666,13 @@ void RDClothCompute::cleanup_on_render_thread() {
     free_if(buf_tri_indices_);
     free_if(buf_vert_tri_offsets_);
     free_if(buf_vert_tri_list_);
+    free_if(buf_pin_state_);
     free_if(tex_pos_);
     free_if(tex_norm_);
 
     batches_.clear();
     cached_tether_params_.clear();
+    cached_pin_state_.clear();
     has_prev_target_ = false;
     initialized_ = false;
 }

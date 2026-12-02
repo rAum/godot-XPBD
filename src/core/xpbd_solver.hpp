@@ -34,6 +34,9 @@ struct SolverConfig {
     float standing_collider_scale = 1.0f;    // [0..1] radius multiplier when collider speed == 0 (1.0 = disabled)
     float standing_speed_threshold = 0.25f;  // Collider speed (m/s) at which full radius is restored
 
+    // Dynamic pin strength (0 = pinned points simulate freely, 1 = rigidly pinned, (0..1) = smooth pull after collisions)
+    float pin_strength = 1.0f;
+
     // Closed-mesh overpressure soft-body parameters (balloons, tires, slimes, cushions)
     bool enable_pressure = false;
     float pressure_factor = 1.05f;     // Target volume multiplier relative to rest volume V0
@@ -74,6 +77,15 @@ public:
     void update_pin_target(uint32_t pin_index, const Vec3& target);
     void clear_pins() { pins_.clear(); }
 
+    // Dynamic pin strength without rebuilding cloth (0 = free, 1 = fully pinned, <0 per-particle = inherit global)
+    void set_pin_strength(float strength);
+    float get_pin_strength() const { return config_.pin_strength; }
+    void set_particle_pin_strength(uint32_t particle, float strength);
+    float get_particle_pin_strength(uint32_t particle) const;
+    void ensure_pin_state_synced();
+    const std::vector<uint8_t>& particle_pinned_mask() const { return particle_originally_pinned_; }
+    const std::vector<float>& particle_pin_strengths() const { return particle_pin_strength_; }
+
     // Skinned cloth tether, backstop, hem max-rise cap & standing rest-pose collider clearance
     void set_skinned_tethers(std::vector<SkinnedTetherConstraint> tethers);
     void update_skinned_target(uint32_t tether_idx, const Vec3& target_pos, const Vec3& target_normal);
@@ -93,8 +105,9 @@ public:
         std::vector<Collider>& out
     );
 
-    // Teleport & reset helpers (prevents cross-map cloth stretching on character respawn/cutscene)
+    // Teleport, motion carry & reset helpers
     void teleport_offset(const Vec3& delta);
+    void apply_motion_carry(const Vec3& pivot, const Vec3& delta_pos, const Quat& delta_rot);
     void snap_to_skinned_targets();
 
     void set_triangles(std::vector<uint32_t> indices);
@@ -142,6 +155,7 @@ private:
     void substep_solve_pins(float inv_h2);
     void substep_solve_skinned_pins(float substep_alpha);
     void substep_solve_skinned_tethers(float substep_alpha);
+    void substep_apply_soft_pins(float substep_alpha, uint32_t substeps);
     void substep_solve_collisions(float substep_alpha, float h);
     void substep_solve_self_collisions();
     void substep_integrate(float h);
@@ -179,6 +193,10 @@ private:
     std::vector<Collider> interp_colliders_;
     std::vector<ColliderImpulseFeedback> collider_feedback_;
     std::vector<float> particle_rest_clearance_; // Per-particle rest-pose overlap allowance (>= 0)
+    std::vector<uint8_t> particle_originally_pinned_; // 1 if particle was originally pinned (inv_mass == 0 or max_distance == 0)
+    std::vector<float> particle_pin_strength_;        // Per-particle pin strength override (< 0 = inherit config_.pin_strength)
+    bool pin_state_initialized_ = false;
+    bool pin_state_dirty_ = true;
     SpatialHashGrid self_collision_grid_;
 
     bool batches_dirty_ = true;

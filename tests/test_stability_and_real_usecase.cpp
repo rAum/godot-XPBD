@@ -699,6 +699,128 @@ static void test_cloth_vertex_color_resolution() {
     std::printf("[PASS] test_cloth_vertex_color_resolution (Green-only, non-zero G, R+G, R-only, R-on-white, grayscale, uniform defaults, skinned flap)\n");
 }
 
+static void test_cloth_pin_strength_ellipsoid_strength_and_motion_carry() {
+    JobSystem jobs(4);
+
+    // 1. Dynamic pin_strength (0 = free, 0.5 = smooth pull, 1 = rigid pin, plus per-particle override — zero rebuild!)
+    {
+        XPBDSolver cloth(&jobs);
+        cloth.config().substeps = 6;
+        build_cloth_grid(cloth, 6, 6, 1.0f, 1.0f, {0.0f, 2.0f, 0.0f}, true, false, true, 0.0001f, 0.02f);
+
+        std::vector<SkinnedTetherConstraint> tethers;
+        for (uint32_t i = 0; i < cloth.particles().count; ++i) {
+            SkinnedTetherConstraint t;
+            t.particle = i;
+            t.target_pos = cloth.particles().get_pos(i);
+            t.prev_target_pos = t.target_pos;
+            t.max_distance = (cloth.particles().inv_mass[i] <= 0.0f) ? 0.0f : -1.0f;
+            t.has_prev = true;
+            tethers.push_back(t);
+        }
+        cloth.set_skinned_tethers(tethers);
+
+        Vec3 pin0_rest = cloth.particles().get_pos(0);
+        Vec3 pin5_rest = cloth.particles().get_pos(5);
+
+        // At pin_strength = 1.0: top edge stays rigidly locked
+        cloth.set_pin_strength(1.0f);
+        for (int f = 0; f < 10; ++f) cloth.step(1.0f / 60.0f);
+        EXPECT_TRUE((cloth.particles().get_pos(0) - pin0_rest).length() < 1e-4f, "pin_strength=1.0 holds pinned particle rigidly");
+
+        // Drop pin_strength to 0.0 (no rebuild!): pin 0 falls freely under gravity while far corner pin 5 stays locked!
+        cloth.set_pin_strength(0.0f);
+        cloth.set_particle_pin_strength(5, 1.0f);
+        for (int f = 0; f < 25; ++f) cloth.step(1.0f / 60.0f);
+        float drop_y = pin0_rest.y - cloth.particles().get_pos(0).y;
+        EXPECT_TRUE(drop_y > 0.45f, "pin_strength=0.0 releases pinned particle to fall freely without rebuild");
+        EXPECT_TRUE((cloth.particles().get_pos(5) - pin5_rest).length() < 1e-4f, "Per-particle pin_strength=1.0 overrides global 0.0");
+
+        // Ramp pin_strength to 0.5: pin 0 smoothly pulls back toward pin0_rest
+        float dist_before = (cloth.particles().get_pos(0) - pin0_rest).length();
+        cloth.set_pin_strength(0.5f);
+        cloth.step(1.0f / 60.0f);
+        float dist_after = (cloth.particles().get_pos(0) - pin0_rest).length();
+        EXPECT_TRUE(dist_after < dist_before * 0.72f, "pin_strength=0.5 pulls loosened pin smoothly toward target each step");
+
+        // Ramp back to 1.0: snaps cleanly onto target with finite velocity
+        cloth.set_pin_strength(1.0f);
+        cloth.step(1.0f / 60.0f);
+        EXPECT_TRUE((cloth.particles().get_pos(0) - pin0_rest).length() < 1e-4f, "pin_strength=1.0 cleanly re-glues to target");
+        EXPECT_TRUE(cloth.particles().get_vel(0).is_finite(), "Re-glued particle velocity is finite");
+    }
+
+    // 2. Oriented Ellipsoid collider & per-collider strength fade [0..1]
+    {
+        XPBDSolver cloth(&jobs);
+        cloth.config().substeps = 4;
+        cloth.config().gravity = {0.0f, 0.0f, 0.0f};
+        cloth.config().particle_radius = 0.02f;
+        uint32_t p0 = cloth.particles().add_particle({0.35f, 0.05f, 0.10f}, 1.0f);
+
+        Collider ellip;
+        ellip.type = ColliderType::ELLIPSOID;
+        ellip.pos_a = {0.0f, 0.0f, 0.0f};
+        ellip.pos_b = {0.80f, 0.35f, 0.50f}; // Oval hump/trunk radii
+        ellip.rot = Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, 0.52f);
+        ellip.prev_pos_a = ellip.pos_a;
+        ellip.prev_pos_b = ellip.pos_b;
+        ellip.prev_rot = ellip.rot;
+        ellip.friction = 0.0f;
+
+        // Strength = 0.0 -> collider completely ignored
+        ellip.strength = 0.0f;
+        cloth.set_colliders({ellip});
+        cloth.step(1.0f / 60.0f);
+        EXPECT_TRUE((cloth.particles().get_pos(p0) - Vec3{0.35f, 0.05f, 0.10f}).length() < 1e-5f,
+                    "Ellipsoid collider with strength=0.0 does not move particle");
+
+        // Strength = 0.2 -> partial smooth push-out (still inside or partially out after 1 substep, not flung!)
+        ellip.strength = 0.2f;
+        cloth.set_colliders({ellip});
+        cloth.step(1.0f / 60.0f);
+        Vec3 p_partial = cloth.particles().get_pos(p0);
+        EXPECT_TRUE((p_partial - Vec3{0.35f, 0.05f, 0.10f}).length() > 0.05f,
+                    "Ellipsoid collider with strength=0.2 gently pushes particle outward");
+
+        // Strength = 1.0 -> full smooth push-out directly onto ellipsoid surface (|q| >= 1, no overshoot)
+        cloth.config().substeps = 1;
+        cloth.particles().set_pos(p0, {0.35f, 0.05f, 0.10f});
+        cloth.particles().set_prev(p0, {0.35f, 0.05f, 0.10f});
+        cloth.particles().set_vel(p0, {0.0f, 0.0f, 0.0f});
+        ellip.strength = 1.0f;
+        cloth.set_colliders({ellip});
+        cloth.step(1.0f / 60.0f);
+        Vec3 p_out = cloth.particles().get_pos(p0);
+        Vec3 loc = ellip.rot.inv_rotate(p_out - ellip.pos_a);
+        Vec3 R = ellip.pos_b + Vec3{0.02f, 0.02f, 0.02f};
+        float q_norm = Vec3{loc.x / R.x, loc.y / R.y, loc.z / R.z}.length();
+        EXPECT_TRUE(q_norm >= 0.99f && q_norm <= 1.08f, "Ellipsoid collider with strength=1.0 pushes cleanly onto oval surface");
+    }
+
+    // 3. Motion carry (translation + rotation for free particles, no velocity spike, leaves rigid pins untouched)
+    {
+        XPBDSolver cloth(&jobs);
+        uint32_t pinned = cloth.particles().add_particle({0.0f, 1.0f, 0.0f}, 0.0f);
+        uint32_t free_p = cloth.particles().add_particle({1.0f, 1.0f, 0.0f}, 1.0f);
+
+        Vec3 pivot{0.0f, 1.0f, 0.0f};
+        Vec3 delta_pos{2.0f, 0.0f, 0.0f};
+        Quat delta_rot = Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, 1.5707963f); // +90 deg around Y: (1,0,0) -> (0,0,-1)
+        cloth.apply_motion_carry(pivot, delta_pos, delta_rot);
+
+        EXPECT_TRUE((cloth.particles().get_pos(pinned) - Vec3{0.0f, 1.0f, 0.0f}).length() < 1e-5f,
+                    "Motion carry does not disturb rigidly pinned particles");
+        Vec3 expected_free{2.0f, 1.0f, -1.0f};
+        EXPECT_TRUE((cloth.particles().get_pos(free_p) - expected_free).length() < 1e-4f,
+                    "Motion carry applies exact translation + rotation around pivot to free particles");
+        EXPECT_TRUE((cloth.particles().get_prev(free_p) - expected_free).length() < 1e-4f,
+                    "Motion carry updates prev_pos alongside pos so no artificial velocity spike is injected");
+    }
+
+    std::printf("[PASS] test_cloth_pin_strength_ellipsoid_strength_and_motion_carry\n");
+}
+
 int main() {
     std::printf("=== Running Stability & Real-Game Use-Case Soak Tests ===\n");
     test_arbitrary_array_mesh_uv_welding();
@@ -708,6 +830,7 @@ int main() {
     test_skinned_tethers_teleport_tangents_and_chains();
     test_coat_skirt_garment_parity();
     test_cloth_vertex_color_resolution();
+    test_cloth_pin_strength_ellipsoid_strength_and_motion_carry();
 
     if (g_failures == 0) {
         std::printf("\nALL STABILITY & REAL-USE-CASE TESTS PASSED!\n");

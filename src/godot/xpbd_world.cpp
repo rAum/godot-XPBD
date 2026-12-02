@@ -104,16 +104,20 @@ int XPBDWorld3D::scan_group_colliders(const StringName& group_name) {
     return added;
 }
 
-void XPBDWorld3D::register_collision_shape(CollisionShape3D* shape, float friction, bool enable_two_way) {
+void XPBDWorld3D::register_collision_shape(CollisionShape3D* shape, float friction, bool enable_two_way, float strength) {
     if (!shape) return;
     uint64_t sid = shape->get_instance_id();
-    for (const auto& e : synced_shapes_) {
-        if (e.shape_id == sid) return;
+    for (auto& e : synced_shapes_) {
+        if (e.shape_id == sid) {
+            e.strength = std::clamp(strength, 0.0f, 1.0f);
+            return;
+        }
     }
 
     SyncedShapeEntry entry;
     entry.shape_id = sid;
     entry.friction = std::clamp(friction, 0.0f, 1.0f);
+    entry.strength = std::clamp(strength, 0.0f, 1.0f);
     entry.enable_two_way = enable_two_way;
 
     // Walk up parent chain to detect owning RigidBody3D for two-way impulse coupling
@@ -123,6 +127,19 @@ void XPBDWorld3D::register_collision_shape(CollisionShape3D* shape, float fricti
     }
 
     synced_shapes_.push_back(entry);
+}
+
+void XPBDWorld3D::set_shape_collider_strength(CollisionShape3D* shape, float strength) {
+    if (!shape) return;
+    uint64_t sid = shape->get_instance_id();
+    float s = std::clamp(strength, 0.0f, 1.0f);
+    for (auto& e : synced_shapes_) {
+        if (e.shape_id == sid) {
+            e.strength = s;
+            e.cached_collider.strength = s;
+            return;
+        }
+    }
 }
 
 void XPBDWorld3D::unregister_collision_shape(CollisionShape3D* shape) {
@@ -159,12 +176,33 @@ bool XPBDWorld3D::extract_shape_collider(SyncedShapeEntry& entry, float dt) {
     }
 
     next.friction = entry.friction;
+    float eff_strength = entry.strength;
+    if (cs->has_meta("xpbd_collider_strength")) {
+        eff_strength = std::clamp(static_cast<float>(double(cs->get_meta("xpbd_collider_strength"))), 0.0f, 1.0f);
+    }
+    next.strength = eff_strength;
     next.body_instance_id = (two_way_coupling_ && entry.enable_two_way) ? entry.rigid_body_id : 0;
 
     if (auto* sph = Object::cast_to<SphereShape3D>(shape.ptr())) {
-        next.type = ColliderType::SPHERE;
-        next.pos_a = {gx.origin.x, gx.origin.y, gx.origin.z};
-        next.radius = std::max(0.01f, sph->get_radius() * max_scale);
+        float sx = std::abs(scale.x), sy = std::abs(scale.y), sz = std::abs(scale.z);
+        float min_s = std::min({sx, sy, sz});
+        float r = std::max(0.005f, sph->get_radius());
+        if (max_scale - min_s > 1e-3f * max_scale) {
+            // Non-uniformly scaled SphereShape3D acts as an exact oriented ellipsoid!
+            next.type = ColliderType::ELLIPSOID;
+            next.pos_a = {gx.origin.x, gx.origin.y, gx.origin.z};
+            next.pos_b = {
+                std::max(0.005f, r * sx),
+                std::max(0.005f, r * sy),
+                std::max(0.005f, r * sz)
+            };
+            next.rot = Quat{q.x, q.y, q.z, q.w}.normalized();
+            next.radius = r * max_scale;
+        } else {
+            next.type = ColliderType::SPHERE;
+            next.pos_a = {gx.origin.x, gx.origin.y, gx.origin.z};
+            next.radius = std::max(0.01f, r * max_scale);
+        }
     } else if (auto* cap = Object::cast_to<CapsuleShape3D>(shape.ptr())) {
         next.type = ColliderType::CAPSULE;
         float r = std::max(0.01f, cap->get_radius() * std::max(std::abs(scale.x), std::abs(scale.z)));
@@ -675,7 +713,7 @@ void XPBDWorld3D::transform_colliders_to_local(
             c.pos_b = {lb.x, lb.y, lb.z};
             c.prev_pos_a = {lpa.x, lpa.y, lpa.z};
             c.prev_pos_b = {lpb.x, lpb.y, lpb.z};
-        } else if (c.type == ColliderType::BOX) {
+        } else if (c.type == ColliderType::BOX || c.type == ColliderType::ELLIPSOID) {
             Vector3 lp = inv_xform.xform(Vector3(c.pos_a.x, c.pos_a.y, c.pos_a.z));
             Vector3 lpp = inv_xform.xform(Vector3(c.prev_pos_a.x, c.prev_pos_a.y, c.prev_pos_a.z));
             c.pos_a = {lp.x, lp.y, lp.z};
@@ -737,6 +775,42 @@ int XPBDWorld3D::add_box_collider(const Vector3& center, const Vector3& half_ext
     manual_colliders_.push_back(c);
     sync_all_colliders(1.0f / 60.0f);
     return static_cast<int>(manual_colliders_.size() - 1);
+}
+
+int XPBDWorld3D::add_ellipsoid_collider(
+    const Vector3& center,
+    const Vector3& radii,
+    const Quaternion& rotation,
+    float friction,
+    float strength
+) {
+    Collider c;
+    c.type = ColliderType::ELLIPSOID;
+    c.pos_a = {center.x, center.y, center.z};
+    c.pos_b = {
+        std::max(0.005f, std::abs(radii.x)),
+        std::max(0.005f, std::abs(radii.y)),
+        std::max(0.005f, std::abs(radii.z))
+    };
+    c.rot = Quat{rotation.x, rotation.y, rotation.z, rotation.w}.normalized();
+    c.prev_pos_a = c.pos_a;
+    c.prev_pos_b = c.pos_b;
+    c.prev_rot = c.rot;
+    c.radius = std::max({c.pos_b.x, c.pos_b.y, c.pos_b.z});
+    c.friction = std::clamp(friction, 0.0f, 1.0f);
+    c.strength = std::clamp(strength, 0.0f, 1.0f);
+    manual_colliders_.push_back(c);
+    sync_all_colliders(1.0f / 60.0f);
+    return static_cast<int>(manual_colliders_.size() - 1);
+}
+
+void XPBDWorld3D::set_collider_strength(int index, float strength) {
+    if (index < 0 || static_cast<size_t>(index) >= manual_colliders_.size()) return;
+    float s = std::clamp(strength, 0.0f, 1.0f);
+    manual_colliders_[index].strength = s;
+    if (static_cast<size_t>(index) < combined_colliders_.size()) {
+        combined_colliders_[index].strength = s;
+    }
 }
 
 void XPBDWorld3D::update_sphere_collider(int index, const Vector3& center, float radius) {
@@ -844,8 +918,9 @@ void XPBDWorld3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_registered_structure_count"), &XPBDWorld3D::get_registered_structure_count);
 
     ClassDB::bind_method(D_METHOD("scan_group_colliders", "group_name"), &XPBDWorld3D::scan_group_colliders, DEFVAL(StringName()));
-    ClassDB::bind_method(D_METHOD("register_collision_shape", "shape", "friction", "enable_two_way"),
-                         &XPBDWorld3D::register_collision_shape, DEFVAL(0.3f), DEFVAL(true));
+    ClassDB::bind_method(D_METHOD("register_collision_shape", "shape", "friction", "enable_two_way", "strength"),
+                         &XPBDWorld3D::register_collision_shape, DEFVAL(0.3f), DEFVAL(true), DEFVAL(1.0f));
+    ClassDB::bind_method(D_METHOD("set_shape_collider_strength", "shape", "strength"), &XPBDWorld3D::set_shape_collider_strength);
     ClassDB::bind_method(D_METHOD("unregister_collision_shape", "shape"), &XPBDWorld3D::unregister_collision_shape);
     ClassDB::bind_method(D_METHOD("clear_synced_shapes"), &XPBDWorld3D::clear_synced_shapes);
 
@@ -854,7 +929,10 @@ void XPBDWorld3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("add_sphere_collider", "center", "radius", "friction"), &XPBDWorld3D::add_sphere_collider, DEFVAL(0.25f));
     ClassDB::bind_method(D_METHOD("add_capsule_collider", "point_a", "point_b", "radius", "friction"), &XPBDWorld3D::add_capsule_collider, DEFVAL(0.25f));
     ClassDB::bind_method(D_METHOD("add_box_collider", "center", "half_extents", "friction"), &XPBDWorld3D::add_box_collider, DEFVAL(0.3f));
+    ClassDB::bind_method(D_METHOD("add_ellipsoid_collider", "center", "radii", "rotation", "friction", "strength"),
+                         &XPBDWorld3D::add_ellipsoid_collider, DEFVAL(Quaternion()), DEFVAL(0.25f), DEFVAL(1.0f));
     ClassDB::bind_method(D_METHOD("update_sphere_collider", "index", "center", "radius"), &XPBDWorld3D::update_sphere_collider);
+    ClassDB::bind_method(D_METHOD("set_collider_strength", "index", "strength"), &XPBDWorld3D::set_collider_strength);
     ClassDB::bind_method(D_METHOD("get_collider_count"), &XPBDWorld3D::get_collider_count);
     ClassDB::bind_method(D_METHOD("get_synced_shape_count"), &XPBDWorld3D::get_synced_shape_count);
     ClassDB::bind_method(D_METHOD("get_telemetry"), &XPBDWorld3D::get_telemetry);

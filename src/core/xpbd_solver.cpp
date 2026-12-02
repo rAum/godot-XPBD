@@ -61,12 +61,27 @@ inline float compute_collider_signed_distance(const Collider& col, const Vec3& p
             float in_d = std::min(std::max(q.x, std::max(q.y, q.z)), 0.0f);
             return out_d + in_d;
         }
+        case ColliderType::ELLIPSOID: {
+            Vec3 local = col.rot.inv_rotate(p - col.pos_a);
+            Vec3 R{
+                std::max(1e-4f, col.pos_b.x),
+                std::max(1e-4f, col.pos_b.y),
+                std::max(1e-4f, col.pos_b.z)
+            };
+            Vec3 q{local.x / R.x, local.y / R.y, local.z / R.z};
+            float k0 = q.length();
+            if (k0 < 1e-6f) return -std::min(R.x, std::min(R.y, R.z));
+            Vec3 q2{q.x / R.x, q.y / R.y, q.z / R.z};
+            float k1 = q2.length();
+            return (k1 > 1e-8f) ? (k0 * (k0 - 1.0f) / k1) : 0.0f;
+        }
     }
     return 1e9f;
 }
 
-// Analytical collision projection supporting Plane, Sphere, Capsule, and full Oriented Box (OBB).
+// Analytical collision projection supporting Plane, Sphere, Capsule, Oriented Box (OBB), and Ellipsoid.
 // `radius` may be reduced by per-particle rest-pose collider clearance so standing garments don't puff out.
+// `col.strength` [0..1] scales the push-out smoothly (0 = ignored, 1 = full push).
 // Returns true on contact, writing position correction vector `out_corr` for two-way impulse feedback.
 inline bool solve_collider_for_particle(
     const Collider& col,
@@ -76,6 +91,9 @@ inline bool solve_collider_for_particle(
     float prev_x, float prev_y, float prev_z,
     Vec3& out_corr
 ) {
+    const float strength = clampf(col.strength, 0.0f, 1.0f);
+    if (strength <= 1e-5f) return false;
+
     Vec3 p{px, py, pz};
     Vec3 corr{0, 0, 0};
     Vec3 normal{0, 1, 0};
@@ -153,9 +171,39 @@ inline bool solve_collider_for_particle(
             }
             break;
         }
+        case ColliderType::ELLIPSOID: {
+            Vec3 local = col.rot.inv_rotate(p - col.pos_a);
+            Vec3 R{
+                std::max(1e-4f, col.pos_b.x + radius),
+                std::max(1e-4f, col.pos_b.y + radius),
+                std::max(1e-4f, col.pos_b.z + radius)
+            };
+            Vec3 q{local.x / R.x, local.y / R.y, local.z / R.z};
+            float q_len_sq = q.length_sq();
+            if (q_len_sq < 1.0f) {
+                float q_len = std::sqrt(std::max(q_len_sq, 1e-12f));
+                Vec3 local_n{0, 1, 0};
+                float pen = 0.0f;
+                if (q_len > 1e-4f) {
+                    Vec3 grad{q.x / R.x, q.y / R.y, q.z / R.z};
+                    local_n = grad.normalized();
+                    Vec3 p_surf = local * (1.0f / q_len);
+                    pen = std::max(0.0f, (p_surf - local).dot(local_n));
+                } else {
+                    if (R.x <= R.y && R.x <= R.z) { local_n = {1.0f, 0.0f, 0.0f}; pen = R.x; }
+                    else if (R.y <= R.x && R.y <= R.z) { local_n = {0.0f, 1.0f, 0.0f}; pen = R.y; }
+                    else { local_n = {0.0f, 0.0f, 1.0f}; pen = R.z; }
+                }
+                normal = col.rot.rotate(local_n);
+                corr = normal * pen;
+                hit = true;
+            }
+            break;
+        }
     }
 
     if (hit) {
+        corr *= strength;
         p += corr;
         // Position-based Coulomb friction relative to moving collider surface velocity
         if (col.friction > 0.0f) {
@@ -207,6 +255,10 @@ void XPBDSolver::clear() {
     triangle_active_.clear();
     collider_feedback_.clear();
     particle_rest_clearance_.clear();
+    particle_originally_pinned_.clear();
+    particle_pin_strength_.clear();
+    pin_state_initialized_ = false;
+    pin_state_dirty_ = true;
     rest_enclosed_volume_ = 0.0f;
     pressure_volume_sign_ = 1.0f;
     effective_pressure_factor_ = config_.pressure_factor;
@@ -453,7 +505,7 @@ void XPBDSolver::apply_standing_collider_scaling(
         float speed = col.velocity.length();
         float move_t = clampf(speed / speed_threshold, 0.0f, 1.0f);
         float eff_scale = sc + (1.0f - sc) * move_t;
-        if (col.type == ColliderType::BOX) {
+        if (col.type == ColliderType::BOX || col.type == ColliderType::ELLIPSOID) {
             col.pos_b *= eff_scale;
             col.prev_pos_b *= eff_scale;
         } else {
@@ -497,6 +549,79 @@ void XPBDSolver::teleport_offset(const Vec3& delta) {
     for (auto& p : pins_) {
         p.target += delta;
     }
+}
+
+void XPBDSolver::apply_motion_carry(const Vec3& pivot, const Vec3& delta_pos, const Quat& delta_rot) {
+    if (!pivot.is_finite() || !delta_pos.is_finite() || !delta_rot.is_finite()) return;
+    ensure_pin_state_synced();
+    const Quat q = delta_rot.normalized();
+    const uint32_t n = particles_.count;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (particles_.inv_mass[i] <= 0.0f) continue;
+        Vec3 p = particles_.get_pos(i);
+        Vec3 p_new = pivot + delta_pos + q.rotate(p - pivot);
+        Vec3 prev = particles_.get_prev(i);
+        Vec3 prev_new = pivot + delta_pos + q.rotate(prev - pivot);
+        Vec3 v = particles_.get_vel(i);
+        particles_.set_pos(i, p_new);
+        particles_.set_prev(i, prev_new);
+        particles_.set_vel(i, q.rotate(v));
+    }
+}
+
+void XPBDSolver::set_pin_strength(float strength) {
+    config_.pin_strength = clampf(strength, 0.0f, 1.0f);
+    pin_state_dirty_ = true;
+}
+
+void XPBDSolver::set_particle_pin_strength(uint32_t particle, float strength) {
+    if (particle >= particles_.count) return;
+    if (!pin_state_initialized_ || particle_pin_strength_.size() != particles_.count) {
+        ensure_pin_state_synced();
+    }
+    particle_pin_strength_[particle] = (strength < 0.0f) ? -1.0f : clampf(strength, 0.0f, 1.0f);
+    pin_state_dirty_ = true;
+}
+
+float XPBDSolver::get_particle_pin_strength(uint32_t particle) const {
+    if (particle >= particles_.count) return config_.pin_strength;
+    if (particle < particle_pin_strength_.size() && particle_pin_strength_[particle] >= 0.0f) {
+        return particle_pin_strength_[particle];
+    }
+    return config_.pin_strength;
+}
+
+void XPBDSolver::ensure_pin_state_synced() {
+    const uint32_t n = particles_.count;
+    if (n == 0) return;
+
+    if (!pin_state_initialized_ || particle_originally_pinned_.size() != n) {
+        particle_originally_pinned_.assign(n, 0);
+        particle_pin_strength_.assign(n, -1.0f);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (particles_.inv_mass[i] <= 0.0f) {
+                particle_originally_pinned_[i] = 1;
+            }
+        }
+        for (const auto& pin : pins_) {
+            if (pin.particle < n) particle_originally_pinned_[pin.particle] = 1;
+        }
+        for (const auto& t : skinned_tethers_) {
+            if (t.particle < n && t.max_distance == 0.0f) {
+                particle_originally_pinned_[t.particle] = 1;
+            }
+        }
+        pin_state_initialized_ = true;
+        pin_state_dirty_ = true;
+    }
+
+    if (!pin_state_dirty_) return;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!particle_originally_pinned_[i]) continue;
+        float s = (particle_pin_strength_[i] >= 0.0f) ? particle_pin_strength_[i] : config_.pin_strength;
+        particles_.inv_mass[i] = (s >= 0.999f) ? 0.0f : std::max(0.05f, 1.0f - s);
+    }
+    pin_state_dirty_ = false;
 }
 
 void XPBDSolver::snap_to_skinned_targets() {
@@ -695,6 +820,8 @@ void XPBDSolver::step(float dt) {
         }
     }
 
+    ensure_pin_state_synced();
+
     for (uint32_t s = 0; s < substeps; ++s) {
         const float substep_alpha = static_cast<float>(s + 1) / static_cast<float>(substeps);
 
@@ -721,6 +848,7 @@ void XPBDSolver::step(float dt) {
         if (config_.enable_self_collision && particles_.count > 1) {
             substep_solve_self_collisions();
         }
+        substep_apply_soft_pins(substep_alpha, substeps);
         stats_.collision_ms += ms_since(t2);
 
         auto t3 = Clock::now();
@@ -941,6 +1069,9 @@ void XPBDSolver::substep_solve_constraints(float h) {
 void XPBDSolver::substep_solve_pins(float inv_h2) {
     for (const auto& pin : pins_) {
         uint32_t i = pin.particle;
+        if (i >= particles_.count) continue;
+        float s = get_particle_pin_strength(i);
+        if (s < 0.999f) continue; // Loosened pins are pulled post-collision in substep_apply_soft_pins()
         float w = particles_.inv_mass[i];
         if (w <= 0.0f || pin.compliance <= 0.0f) {
             particles_.set_pos(i, pin.target);
@@ -964,6 +1095,8 @@ void XPBDSolver::substep_solve_skinned_pins(float substep_alpha) {
     const float* __restrict inv_m = particles_.inv_mass.data();
     const SkinnedTetherConstraint* tethers = skinned_tethers_.data();
     const uint32_t pcount = particles_.count;
+    const float* __restrict pstr = (particle_pin_strength_.size() == pcount) ? particle_pin_strength_.data() : nullptr;
+    const float global_s = config_.pin_strength;
 
     jobs_->parallel_for(count, 1024, [=](uint32_t begin, uint32_t end) {
         for (uint32_t k = begin; k < end; ++k) {
@@ -971,6 +1104,8 @@ void XPBDSolver::substep_solve_skinned_pins(float substep_alpha) {
             const uint32_t i = t.particle;
             if (i >= pcount) continue;
             if (t.max_distance == 0.0f || inv_m[i] <= 0.0f) {
+                float s = (pstr && pstr[i] >= 0.0f) ? pstr[i] : global_s;
+                if (s < 0.999f) continue; // Loosened pins settle after collisions in substep_apply_soft_pins()
                 Vec3 target = t.has_prev
                     ? lerp_vec3(t.prev_target_pos, t.target_pos, substep_alpha)
                     : t.target_pos;
@@ -993,6 +1128,8 @@ void XPBDSolver::substep_solve_skinned_tethers(float substep_alpha) {
     const SkinnedTetherConstraint* tethers = skinned_tethers_.data();
 
     const uint32_t pcount = particles_.count;
+    const float* __restrict pstr = (particle_pin_strength_.size() == pcount) ? particle_pin_strength_.data() : nullptr;
+    const float global_s = config_.pin_strength;
     const Vec3 up_dir = (config_.gravity.length_sq() > 1e-6f)
         ? (-config_.gravity).normalized()
         : Vec3{0.0f, 1.0f, 0.0f};
@@ -1009,9 +1146,12 @@ void XPBDSolver::substep_solve_skinned_tethers(float substep_alpha) {
 
             // 1. Hard pin (max_distance == 0) or pinned inv_mass == 0
             if (t.max_distance == 0.0f || inv_m[i] <= 0.0f) {
-                px[i] = target.x;
-                py[i] = target.y;
-                pz[i] = target.z;
+                float s = (pstr && pstr[i] >= 0.0f) ? pstr[i] : global_s;
+                if (s >= 0.999f) {
+                    px[i] = target.x;
+                    py[i] = target.y;
+                    pz[i] = target.z;
+                }
                 continue;
             }
 
@@ -1569,6 +1709,46 @@ void XPBDSolver::substep_solve_pressure(float inv_h2) {
     }
 }
 
+void XPBDSolver::substep_apply_soft_pins(float substep_alpha, uint32_t substeps) {
+    const uint32_t n = particles_.count;
+    if (n == 0 || particle_originally_pinned_.size() != n) return;
+
+    const float inv_sub = 1.0f / static_cast<float>(std::max(1u, substeps));
+    auto pull_particle = [&](uint32_t i, const Vec3& target) {
+        if (i >= n || !particle_originally_pinned_[i]) return;
+        float s = get_particle_pin_strength(i);
+        if (s <= 1e-5f || s >= 0.999f) return; // 0 = free; 1 = already snapped rigidly
+        float pull = 1.0f - std::pow(1.0f - s, inv_sub);
+        Vec3 p = particles_.get_pos(i);
+        particles_.set_pos(i, lerp_vec3(p, target, pull));
+    };
+
+    if (!skinned_tethers_.empty()) {
+        for (const auto& t : skinned_tethers_) {
+            if (t.particle < n && particle_originally_pinned_[t.particle]) {
+                Vec3 target = t.has_prev
+                    ? lerp_vec3(t.prev_target_pos, t.target_pos, substep_alpha)
+                    : t.target_pos;
+                pull_particle(t.particle, target);
+            }
+        }
+        return;
+    }
+
+    if (!pins_.empty()) {
+        for (const auto& pin : pins_) {
+            pull_particle(pin.particle, pin.target);
+        }
+        return;
+    }
+
+    for (uint32_t i = 0; i < n; ++i) {
+        if (particle_originally_pinned_[i]) {
+            pull_particle(i, Vec3{particles_.rest_x[i], particles_.rest_y[i], particles_.rest_z[i]});
+        }
+    }
+}
+
 void XPBDSolver::substep_solve_collisions(float substep_alpha, float h) {
     if (colliders_.empty()) return;
 
@@ -1585,7 +1765,7 @@ void XPBDSolver::substep_solve_collisions(float substep_alpha, float h) {
             float speed = col.velocity.length();
             float move_t = clampf(speed / config_.standing_speed_threshold, 0.0f, 1.0f);
             float eff_scale = config_.standing_collider_scale + (1.0f - config_.standing_collider_scale) * move_t;
-            if (col.type == ColliderType::BOX) {
+            if (col.type == ColliderType::BOX || col.type == ColliderType::ELLIPSOID) {
                 col.pos_b *= eff_scale;
             } else {
                 col.radius *= eff_scale;

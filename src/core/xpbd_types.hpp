@@ -368,10 +368,11 @@ struct PerformanceProfile {
 // and optional two-way RigidBody3D impulse feedback!
 // -----------------------------------------------------------------------------
 enum class ColliderType : uint32_t {
-    PLANE   = 0,
-    SPHERE  = 1,
-    CAPSULE = 2,
-    BOX     = 3   // Full Oriented Bounding Box (OBB) using `rot` quaternion!
+    PLANE     = 0,
+    SPHERE    = 1,
+    CAPSULE   = 2,
+    BOX       = 3, // Full Oriented Bounding Box (OBB) using `rot` quaternion!
+    ELLIPSOID = 4  // Oriented Ellipsoid: center=pos_a, radii=pos_b, orientation=rot!
 };
 
 // Compact 48-byte GPU layout (3 x vec4) uploaded directly to Vulkan compute shaders
@@ -407,6 +408,7 @@ struct alignas(16) Collider {
     uint64_t body_instance_id = 0; // Non-zero when synced from a dynamic RigidBody3D
     uint64_t source_node_id = 0;   // Non-zero for transient colliders exported by an XPBD node (prevents self-collision!)
     float feedback_scale = 0.35f;  // Scales two-way reaction impulse for stability
+    float strength = 1.0f;         // [0..1] push-out strength (0 = ignored, 1 = full push, allows smooth fade-in!)
 
     GPUCollider to_gpu() const {
         GPUCollider g;
@@ -426,7 +428,7 @@ struct alignas(16) Collider {
         c.pos_b = lerp_vec3(prev_pos_b, pos_b, t);
         if (type == ColliderType::PLANE) {
             c.pos_a = c.pos_a.normalized();
-        } else if (type == ColliderType::BOX) {
+        } else if (type == ColliderType::BOX || type == ColliderType::ELLIPSOID) {
             c.rot = Quat::nlerp(prev_rot, rot, t);
         }
         return c;

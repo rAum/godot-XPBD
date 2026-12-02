@@ -545,6 +545,24 @@ void XPBDRigidRagdollSolver::solve_world_collisions(
                     }
                     break;
                 }
+                case ColliderType::ELLIPSOID: {
+                    Vec3 loc = col.rot.inv_rotate(p - col.pos_a);
+                    Vec3 R{
+                        std::max(1e-4f, col.pos_b.x + body.radius),
+                        std::max(1e-4f, col.pos_b.y + body.radius),
+                        std::max(1e-4f, col.pos_b.z + body.radius)
+                    };
+                    Vec3 q{loc.x / R.x, loc.y / R.y, loc.z / R.z};
+                    float q2 = q.length_sq();
+                    if (q2 < 1.0f) {
+                        float ql = std::sqrt(std::max(q2, 1e-12f));
+                        Vec3 ln = (ql > 1e-4f) ? Vec3{q.x / R.x, q.y / R.y, q.z / R.z}.normalized() : Vec3{0, 1, 0};
+                        Vec3 p_surf = (ql > 1e-4f) ? (loc * (1.0f / ql)) : Vec3{0, R.y, 0};
+                        pen = std::max(0.0f, (p_surf - loc).dot(ln));
+                        normal = col.rot.rotate(ln);
+                    }
+                    break;
+                }
             }
 
             if (pen > 1e-6f) {

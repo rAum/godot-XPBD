@@ -53,8 +53,16 @@ struct GPUClothFrameData {
     bool has_teleport_delta = false;
     Vec3 teleport_delta{0.0f, 0.0f, 0.0f};
 
+    // Optional frame motion carry (translation + rotation for free particles on substep 0)
+    bool has_motion_carry = false;
+    Vec3 carry_pivot{0.0f, 0.0f, 0.0f};
+    Vec3 carry_delta{0.0f, 0.0f, 0.0f};
+    Quat carry_rot{0.0f, 0.0f, 0.0f, 1.0f};
+
     // Optional updated per-particle rest collider clearance (when captured after first collider sync)
     std::vector<float> updated_rest_clearance;
+    // Optional updated per-particle pin strength overrides (< 0 = inherit config.pin_strength)
+    std::vector<float> updated_pin_strengths;
 };
 
 // Vulkan / RenderingDevice GPU Cloth Solver supporting BOTH:
@@ -110,6 +118,7 @@ private:
 
     std::vector<ColorBatch> batches_;
     std::vector<float> cached_tether_params_; // 4 floats per vertex for fast clearance updates
+    std::vector<float> cached_pin_state_;     // 4 floats per vertex (is_orig_pinned, override_strength, base_inv_mass, 0)
 
     godot::RID shader_skin_;
     godot::RID shader_predict_;
@@ -140,6 +149,7 @@ private:
     godot::RID buf_tri_indices_;
     godot::RID buf_vert_tri_offsets_;
     godot::RID buf_vert_tri_list_;
+    godot::RID buf_pin_state_;
 
     godot::RID tex_pos_;
     godot::RID tex_norm_;

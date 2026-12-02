@@ -7,6 +7,7 @@
 #include <godot_cpp/classes/material.hpp>
 #include <godot_cpp/classes/mesh.hpp>
 #include <godot_cpp/classes/node3d.hpp>
+#include <godot_cpp/classes/shader.hpp>
 #include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/classes/skeleton3d.hpp>
 #include <godot_cpp/classes/skin.hpp>
@@ -177,8 +178,31 @@ public:
     void set_pin_top_edge(bool p) { pin_top_edge_ = p; }
     bool get_pin_top_edge() const { return pin_top_edge_; }
 
+    // Dynamic pin strength (0 = free, 1 = fully pinned, smooth pull after collisions, CPU + GPU, zero rebuild)
+    void set_pin_strength(float strength);
+    float get_pin_strength() const { return pin_strength_; }
+    void set_particle_pin_strength(int index, float strength);
+    float get_particle_pin_strength(int index) const;
+
+    // Frame motion carry [0..1]: drags free particles along with node translation + rotation during fast lunges (CPU + GPU)
+    void set_motion_carry(float carry) { motion_carry_ = std::clamp(carry, 0.0f, 1.0f); }
+    float get_motion_carry() const { return motion_carry_; }
+
+    // Bone-attached ellipsoid collider & per-bone-collider strength fade [0..1]
+    int add_bone_ellipsoid_collider(
+        const godot::StringName& bone_name,
+        const godot::Vector3& local_center,
+        const godot::Vector3& radii,
+        const godot::Quaternion& local_rot = godot::Quaternion(),
+        float friction = 0.25f,
+        float strength = 1.0f
+    );
+    void set_bone_collider_strength(int index, float strength);
+
     void set_material(const godot::Ref<godot::Material>& mat);
     godot::Ref<godot::Material> get_material() const { return material_; }
+    void set_custom_gpu_shader(const godot::Ref<godot::Shader>& shader);
+    godot::Ref<godot::Shader> get_custom_gpu_shader() const { return custom_gpu_shader_; }
     godot::Ref<godot::ShaderMaterial> get_gpu_shader_material() const { return gpu_shader_mat_; }
     void sync_gpu_material_parameters();
 
@@ -201,10 +225,13 @@ private:
         ColliderType type = ColliderType::CAPSULE;
         godot::Vector3 local_a{0, 0, 0};
         godot::Vector3 local_b{0, 0.3f, 0};
+        godot::Quaternion local_rot{};
         float radius = 0.08f;
         float friction = 0.25f;
+        float strength = 1.0f;
         Vec3 prev_a{0, 0, 0};
         Vec3 prev_b{0, 0, 0};
+        Quat prev_rot{0, 0, 0, 1};
         bool has_prev = false;
     };
 
@@ -245,7 +272,12 @@ private:
     bool pending_gpu_snap_ = false;
     bool pending_gpu_teleport_ = false;
     Vec3 pending_gpu_teleport_delta_{0, 0, 0};
+    bool pending_gpu_carry_ = false;
+    Vec3 pending_gpu_carry_pivot_{0, 0, 0};
+    Vec3 pending_gpu_carry_delta_{0, 0, 0};
+    Quat pending_gpu_carry_rot_{0, 0, 0, 1};
     bool pending_gpu_clearance_upload_ = false;
+    bool pending_gpu_pin_strength_upload_ = false;
 
     godot::Ref<godot::Mesh> source_mesh_;
     int surface_index_ = 0;
@@ -280,12 +312,14 @@ private:
     float standing_speed_threshold_ = 0.25f;
     std::vector<BoneColliderEntry> bone_colliders_;
 
-    // Teleport & Camera-Distance LOD state
+    // Teleport, Motion Carry & Camera-Distance LOD state
     float teleport_threshold_ = 2.0f;
+    float motion_carry_ = 0.0f;
+    float pin_strength_ = 1.0f;
     float lod_medium_distance_ = 16.0f;
     float lod_freeze_distance_ = 36.0f;
-    godot::Vector3 last_global_origin_{0, 0, 0};
-    bool has_last_origin_ = false;
+    godot::Transform3D last_global_xform_;
+    bool has_last_xform_ = false;
     int lod_level_ = 0; // 0 = Full, 1 = Half Substeps, 2 = Frozen
     uint32_t base_substeps_ = 6;
 
@@ -311,6 +345,7 @@ private:
     godot::RID mesh_rid_;
     godot::RID instance_rid_;
     godot::Ref<godot::Material> material_;
+    godot::Ref<godot::Shader> custom_gpu_shader_;
     bool has_user_material_ = false;
     godot::Ref<godot::ShaderMaterial> gpu_shader_mat_;
     bool gpu_shader_uses_alpha_ = false;

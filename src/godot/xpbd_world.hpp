@@ -61,7 +61,8 @@ public:
     bool get_two_way_coupling_enabled() const { return two_way_coupling_; }
 
     int scan_group_colliders(const godot::StringName& group_name = godot::StringName());
-    void register_collision_shape(godot::CollisionShape3D* shape, float friction = 0.3f, bool enable_two_way = true);
+    void register_collision_shape(godot::CollisionShape3D* shape, float friction = 0.3f, bool enable_two_way = true, float strength = 1.0f);
+    void set_shape_collider_strength(godot::CollisionShape3D* shape, float strength);
     void unregister_collision_shape(godot::CollisionShape3D* shape);
     void clear_synced_shapes() { synced_shapes_.clear(); }
 
@@ -71,7 +72,15 @@ public:
     int add_sphere_collider(const godot::Vector3& center, float radius, float friction = 0.25f);
     int add_capsule_collider(const godot::Vector3& point_a, const godot::Vector3& point_b, float radius, float friction = 0.25f);
     int add_box_collider(const godot::Vector3& center, const godot::Vector3& half_extents, float friction = 0.3f);
+    int add_ellipsoid_collider(
+        const godot::Vector3& center,
+        const godot::Vector3& radii,
+        const godot::Quaternion& rotation = godot::Quaternion(),
+        float friction = 0.25f,
+        float strength = 1.0f
+    );
     void update_sphere_collider(int index, const godot::Vector3& center, float radius);
+    void set_collider_strength(int index, float strength);
     int get_collider_count() const { return static_cast<int>(combined_colliders_.size()); }
     int get_synced_shape_count() const { return static_cast<int>(synced_shapes_.size()); }
 
@@ -156,6 +165,7 @@ private:
         uint64_t shape_id = 0;
         uint64_t rigid_body_id = 0;
         float friction = 0.3f;
+        float strength = 1.0f;
         bool enable_two_way = true;
         Collider cached_collider{};
         bool initialized = false;

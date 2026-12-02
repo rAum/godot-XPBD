@@ -157,6 +157,64 @@ void XPBDCloth3D::clear_bone_colliders() {
     rest_clearance_captured_ = false;
 }
 
+int XPBDCloth3D::add_bone_ellipsoid_collider(
+    const StringName& bone_name,
+    const Vector3& local_center,
+    const Vector3& radii,
+    const Quaternion& local_rot,
+    float friction,
+    float strength
+) {
+    BoneColliderEntry e;
+    e.bone_name = bone_name;
+    e.type = ColliderType::ELLIPSOID;
+    e.local_a = local_center;
+    e.local_b = Vector3(
+        std::max(0.005f, std::abs(radii.x)),
+        std::max(0.005f, std::abs(radii.y)),
+        std::max(0.005f, std::abs(radii.z))
+    );
+    e.local_rot = local_rot.normalized();
+    e.radius = std::max({e.local_b.x, e.local_b.y, e.local_b.z});
+    e.friction = std::clamp(friction, 0.0f, 1.0f);
+    e.strength = std::clamp(strength, 0.0f, 1.0f);
+    bone_colliders_.push_back(e);
+    rest_clearance_captured_ = false;
+    return static_cast<int>(bone_colliders_.size() - 1);
+}
+
+void XPBDCloth3D::set_bone_collider_strength(int index, float strength) {
+    if (index < 0 || static_cast<size_t>(index) >= bone_colliders_.size()) return;
+    bone_colliders_[static_cast<size_t>(index)].strength = std::clamp(strength, 0.0f, 1.0f);
+}
+
+void XPBDCloth3D::set_pin_strength(float strength) {
+    pin_strength_ = std::clamp(strength, 0.0f, 1.0f);
+    if (solver_) {
+        solver_->set_pin_strength(pin_strength_);
+    }
+}
+
+void XPBDCloth3D::set_particle_pin_strength(int index, float strength) {
+    if (!solver_ || index < 0) return;
+    solver_->set_particle_pin_strength(static_cast<uint32_t>(index), strength);
+    if (gpu_active_) {
+        pending_gpu_pin_strength_upload_ = true;
+    }
+}
+
+float XPBDCloth3D::get_particle_pin_strength(int index) const {
+    if (!solver_ || index < 0) return pin_strength_;
+    return solver_->get_particle_pin_strength(static_cast<uint32_t>(index));
+}
+
+void XPBDCloth3D::set_custom_gpu_shader(const Ref<Shader>& shader) {
+    custom_gpu_shader_ = shader;
+    if (gpu_active_) {
+        sync_gpu_material_parameters();
+    }
+}
+
 int XPBDCloth3D::get_welded_particle_count() const {
     return solver_ ? static_cast<int>(solver_->particles().count) : 0;
 }
@@ -209,12 +267,19 @@ void XPBDCloth3D::configure_gpu_material(uint32_t tex_w, uint32_t tex_h, bool us
     RenderingServer* rs = RenderingServer::get_singleton();
     if (!rs || !mesh_rid_.is_valid()) return;
 
-    // If the user explicitly passed a custom ShaderMaterial, bind our Texture2DRD uniforms onto it directly!
+    // If the user explicitly passed a custom ShaderMaterial, bind our Texture2DRD + distance-fade uniforms onto it directly!
     if (auto* custom_sm = Object::cast_to<ShaderMaterial>(material_.ptr())) {
         custom_sm->set_shader_parameter("pos_tex", pos_tex_rd_);
         custom_sm->set_shader_parameter("norm_tex", norm_tex_rd_);
         custom_sm->set_shader_parameter("grid_dims", Vector2i(static_cast<int>(tex_w), static_cast<int>(tex_h)));
         custom_sm->set_shader_parameter("use_uv2_lookup", use_uv2);
+        custom_sm->set_shader_parameter("use_object_world_pos", world_space_sim_);
+        custom_sm->set_shader_parameter("object_world_pos", get_global_position());
+        if (distance_fade_mode_ >= 0) {
+            custom_sm->set_shader_parameter("distance_fade_mode", distance_fade_mode_);
+            custom_sm->set_shader_parameter("distance_fade_min", distance_fade_min_distance_);
+            custom_sm->set_shader_parameter("distance_fade_max", distance_fade_max_distance_);
+        }
         rs->mesh_surface_set_material(mesh_rid_, 0, custom_sm->get_rid());
         return;
     }
@@ -240,15 +305,21 @@ void XPBDCloth3D::configure_gpu_material(uint32_t tex_w, uint32_t tex_h, bool us
         }
     }
 
-    String sdir = resolve_shader_dir();
-    String shader_file = need_alpha_shader
-        ? "xpbd_gpu_cloth_surface_alpha.gdshader"
-        : "xpbd_gpu_cloth_surface.gdshader";
-    Ref<Shader> shader = ResourceLoader::get_singleton()->load(sdir.path_join(shader_file));
-    if (!shader.is_valid() && need_alpha_shader) {
-        // Fallback to opaque shader (dither distance fade) if alpha shader isn't present
-        shader = ResourceLoader::get_singleton()->load(sdir.path_join("xpbd_gpu_cloth_surface.gdshader"));
-        need_alpha_shader = false;
+    Ref<Shader> shader;
+    if (custom_gpu_shader_.is_valid()) {
+        // Shader inversion escape hatch: game provides its own Shader while keeping automatic PBR forwarding!
+        shader = custom_gpu_shader_;
+    } else {
+        String sdir = resolve_shader_dir();
+        String shader_file = need_alpha_shader
+            ? "xpbd_gpu_cloth_surface_alpha.gdshader"
+            : "xpbd_gpu_cloth_surface.gdshader";
+        shader = ResourceLoader::get_singleton()->load(sdir.path_join(shader_file));
+        if (!shader.is_valid() && need_alpha_shader) {
+            // Fallback to opaque shader (dither distance fade) if alpha shader isn't present
+            shader = ResourceLoader::get_singleton()->load(sdir.path_join("xpbd_gpu_cloth_surface.gdshader"));
+            need_alpha_shader = false;
+        }
     }
     if (!shader.is_valid()) return;
 
@@ -279,6 +350,7 @@ void XPBDCloth3D::configure_gpu_material(uint32_t tex_w, uint32_t tex_h, bool us
         gpu_shader_mat_->set_shader_parameter("albedo_color", smat->get_albedo());
         gpu_shader_mat_->set_shader_parameter("roughness_val", smat->get_roughness());
         gpu_shader_mat_->set_shader_parameter("metallic_val", smat->get_metallic());
+        gpu_shader_mat_->set_shader_parameter("specular_val", smat->get_specular());
         gpu_shader_mat_->set_shader_parameter("procedural_weave", false);
 
         Vector3 uv_sc = smat->get_uv1_scale();
@@ -317,12 +389,37 @@ void XPBDCloth3D::configure_gpu_material(uint32_t tex_w, uint32_t tex_h, bool us
             gpu_shader_mat_->set_shader_parameter("normal_map_tex", ntex);
             gpu_shader_mat_->set_shader_parameter("normal_scale", smat->get_normal_scale());
         }
+
+        Ref<Texture2D> aotex = smat->get_texture(BaseMaterial3D::TEXTURE_AMBIENT_OCCLUSION);
+        bool use_ao = smat->get_feature(BaseMaterial3D::FEATURE_AMBIENT_OCCLUSION) && aotex.is_valid();
+        gpu_shader_mat_->set_shader_parameter("use_ao_tex", use_ao);
+        if (use_ao) {
+            gpu_shader_mat_->set_shader_parameter("ao_tex", aotex);
+            gpu_shader_mat_->set_shader_parameter("ao_channel", texture_channel_mask(smat->get_ao_texture_channel()));
+            gpu_shader_mat_->set_shader_parameter("ao_light_affect", smat->get_ao_light_affect());
+        }
+
+        bool use_rim = smat->get_feature(BaseMaterial3D::FEATURE_RIM);
+        gpu_shader_mat_->set_shader_parameter("use_rim", use_rim);
+        if (use_rim) {
+            gpu_shader_mat_->set_shader_parameter("rim_val", smat->get_rim());
+            gpu_shader_mat_->set_shader_parameter("rim_tint", smat->get_rim_tint());
+            Ref<Texture2D> rimtex = smat->get_texture(BaseMaterial3D::TEXTURE_RIM);
+            gpu_shader_mat_->set_shader_parameter("use_rim_tex", rimtex.is_valid());
+            if (rimtex.is_valid()) {
+                gpu_shader_mat_->set_shader_parameter("rim_tex", rimtex);
+            }
+        }
     } else {
         gpu_shader_mat_->set_shader_parameter("procedural_weave", true);
+        gpu_shader_mat_->set_shader_parameter("specular_val", 0.5f);
         gpu_shader_mat_->set_shader_parameter("use_albedo_tex", false);
         gpu_shader_mat_->set_shader_parameter("use_roughness_tex", false);
         gpu_shader_mat_->set_shader_parameter("use_metallic_tex", false);
         gpu_shader_mat_->set_shader_parameter("use_normal_map", false);
+        gpu_shader_mat_->set_shader_parameter("use_ao_tex", false);
+        gpu_shader_mat_->set_shader_parameter("use_rim", false);
+        gpu_shader_mat_->set_shader_parameter("use_rim_tex", false);
         gpu_shader_mat_->set_shader_parameter("use_alpha_scissor", false);
         gpu_shader_mat_->set_shader_parameter("uv1_scale", Vector2(1.0f, 1.0f));
         gpu_shader_mat_->set_shader_parameter("uv1_offset", Vector2(0.0f, 0.0f));
@@ -342,7 +439,9 @@ void XPBDCloth3D::rebuild_cloth() {
     particle_rest_norm_.clear();
     has_skeleton_skinning_ = false;
     use_tethers_ = false;
-    has_last_origin_ = false;
+    has_last_xform_ = false;
+    pending_gpu_carry_ = false;
+    pending_gpu_pin_strength_upload_ = false;
     rest_clearance_captured_ = false;
     pending_gpu_snap_ = false;
     pending_gpu_teleport_ = false;
@@ -585,8 +684,8 @@ void XPBDCloth3D::rebuild_cloth() {
     // Configure Havok/Chaos-style skinned max-distance tether, backstop & hem max-rise cap
     const auto& pts = solver_->particles();
     Transform3D gx = get_global_transform();
-    last_global_origin_ = gx.origin;
-    has_last_origin_ = true;
+    last_global_xform_ = gx;
+    has_last_xform_ = true;
 
     use_tethers_ = (has_skeleton_skinning_ && !skeleton_path_.is_empty()) ||
                    (max_distance_scale_ > 0.0f) ||
@@ -743,8 +842,8 @@ void XPBDCloth3D::rebuild_cloth() {
 void XPBDCloth3D::teleport_reset() {
     if (!solver_) return;
     Transform3D gx = get_global_transform();
-    last_global_origin_ = gx.origin;
-    has_last_origin_ = true;
+    last_global_xform_ = gx;
+    has_last_xform_ = true;
 
     if (gpu_active_) {
         pending_gpu_snap_ = true;
@@ -923,10 +1022,28 @@ void XPBDCloth3D::collect_cloth_colliders(float dt, std::vector<Collider>& out_c
 
                 Collider c;
                 c.friction = 0.25f;
+                if (cs->has_meta("xpbd_collider_strength")) {
+                    c.strength = std::clamp(static_cast<float>(double(cs->get_meta("xpbd_collider_strength"))), 0.0f, 1.0f);
+                }
                 if (auto* sph = Object::cast_to<SphereShape3D>(shape.ptr())) {
-                    c.type = ColliderType::SPHERE;
-                    c.pos_a = {sx.origin.x, sx.origin.y, sx.origin.z};
-                    c.radius = std::max(0.005f, sph->get_radius() * max_sc);
+                    float sx_a = std::abs(sc.x), sy_a = std::abs(sc.y), sz_a = std::abs(sc.z);
+                    float min_sc = std::min({sx_a, sy_a, sz_a});
+                    float r = std::max(0.005f, sph->get_radius());
+                    if (max_sc - min_sc > 1e-3f * max_sc) {
+                        c.type = ColliderType::ELLIPSOID;
+                        c.pos_a = {sx.origin.x, sx.origin.y, sx.origin.z};
+                        c.pos_b = {
+                            std::max(0.005f, r * sx_a),
+                            std::max(0.005f, r * sy_a),
+                            std::max(0.005f, r * sz_a)
+                        };
+                        c.rot = Quat{q.x, q.y, q.z, q.w}.normalized();
+                        c.radius = r * max_sc;
+                    } else {
+                        c.type = ColliderType::SPHERE;
+                        c.pos_a = {sx.origin.x, sx.origin.y, sx.origin.z};
+                        c.radius = std::max(0.005f, r * max_sc);
+                    }
                 } else if (auto* cap = Object::cast_to<CapsuleShape3D>(shape.ptr())) {
                     c.type = ColliderType::CAPSULE;
                     float r = std::max(0.005f, cap->get_radius() * std::max(std::abs(sc.x), std::abs(sc.z)));
@@ -995,30 +1112,38 @@ void XPBDCloth3D::collect_cloth_colliders(float dt, std::vector<Collider>& out_c
 
                 Transform3D bx = skel_xform * skel->get_bone_global_pose(bc.bone_index);
                 Vector3 pa = bx.xform(bc.local_a);
-                Vector3 pb = bx.xform(bc.local_b);
+                Vector3 pb = (bc.type == ColliderType::ELLIPSOID) ? bc.local_b : bx.xform(bc.local_b);
 
                 Collider c;
                 c.type = bc.type;
                 c.radius = bc.radius;
                 c.friction = bc.friction;
+                c.strength = bc.strength;
                 c.pos_a = {pa.x, pa.y, pa.z};
                 c.pos_b = {pb.x, pb.y, pb.z};
+                if (bc.type == ColliderType::ELLIPSOID) {
+                    Quaternion bq = bx.basis.orthonormalized().get_rotation_quaternion() * bc.local_rot;
+                    c.rot = Quat{bq.x, bq.y, bq.z, bq.w}.normalized();
+                }
                 if (bc.has_prev) {
                     c.prev_pos_a = bc.prev_a;
                     c.prev_pos_b = bc.prev_b;
+                    c.prev_rot = bc.prev_rot;
                     c.has_prev_pose = true;
                     // Use max endpoint speed so rotating thighs register full velocity for standing relief!
                     Vec3 va = (c.pos_a - bc.prev_a) * inv_dt;
-                    Vec3 vb = (c.pos_b - bc.prev_b) * inv_dt;
+                    Vec3 vb = (bc.type == ColliderType::ELLIPSOID) ? va : ((c.pos_b - bc.prev_b) * inv_dt);
                     c.velocity = (vb.length_sq() > va.length_sq()) ? vb : va;
                 } else {
                     c.prev_pos_a = c.pos_a;
                     c.prev_pos_b = c.pos_b;
+                    c.prev_rot = c.rot;
                     c.has_prev_pose = false;
                     c.velocity = {0, 0, 0};
                 }
                 bc.prev_a = c.pos_a;
                 bc.prev_b = c.pos_b;
+                bc.prev_rot = c.rot;
                 bc.has_prev = true;
                 out_colliders.push_back(c);
             }
@@ -1165,7 +1290,9 @@ void XPBDCloth3D::_rt_step_gpu(uint64_t gen) {
         // Consume one-shot control flags after copying snapshot
         rt_step_snap_.snap_to_skinned_targets = false;
         rt_step_snap_.has_teleport_delta = false;
+        rt_step_snap_.has_motion_carry = false;
         rt_step_snap_.updated_rest_clearance.clear();
+        rt_step_snap_.updated_pin_strengths.clear();
     }
     gpu_compute_.step_on_render_thread(snap);
 }
@@ -1183,10 +1310,10 @@ void XPBDCloth3D::_physics_process(double delta) {
     elapsed_time_ += dt;
     Transform3D gx = get_global_transform();
 
-    // 1. Automatic Teleport Detection (works on BOTH CPU and GPU!)
+    // 1. Automatic Teleport Detection & Frame Motion Carry (works on BOTH CPU and GPU!)
     if (world_space_sim_) {
-        if (has_last_origin_) {
-            Vector3 jump = gx.origin - last_global_origin_;
+        if (has_last_xform_) {
+            Vector3 jump = gx.origin - last_global_xform_.origin;
             if (jump.length() > teleport_threshold_) {
                 if (gpu_active_) {
                     pending_gpu_teleport_ = true;
@@ -1194,10 +1321,27 @@ void XPBDCloth3D::_physics_process(double delta) {
                 } else {
                     solver_->teleport_offset({jump.x, jump.y, jump.z});
                 }
+            } else if (motion_carry_ > 1e-4f) {
+                Quaternion q_prev = last_global_xform_.basis.orthonormalized().get_rotation_quaternion();
+                Quaternion q_curr = gx.basis.orthonormalized().get_rotation_quaternion();
+                Quaternion q_delta = (q_curr * q_prev.inverse()).normalized();
+                Quaternion q_carry = Quaternion().slerp(q_delta, motion_carry_).normalized();
+                Vector3 carry_delta = jump * motion_carry_;
+                Vec3 piv{last_global_xform_.origin.x, last_global_xform_.origin.y, last_global_xform_.origin.z};
+                Vec3 del{carry_delta.x, carry_delta.y, carry_delta.z};
+                Quat qrot{q_carry.x, q_carry.y, q_carry.z, q_carry.w};
+                if (gpu_active_) {
+                    pending_gpu_carry_ = true;
+                    pending_gpu_carry_pivot_ = piv;
+                    pending_gpu_carry_delta_ = del;
+                    pending_gpu_carry_rot_ = qrot;
+                } else {
+                    solver_->apply_motion_carry(piv, del, qrot);
+                }
             }
         }
-        last_global_origin_ = gx.origin;
-        has_last_origin_ = true;
+        last_global_xform_ = gx;
+        has_last_xform_ = true;
     }
 
     // 2. Steam Deck Multi-NPC Camera-Distance LOD & Freeze
@@ -1217,6 +1361,7 @@ void XPBDCloth3D::_physics_process(double delta) {
     solver_->config().particle_radius = particle_radius_;
     solver_->config().standing_collider_scale = standing_collider_scale_;
     solver_->config().standing_speed_threshold = standing_speed_threshold_;
+    solver_->config().pin_strength = pin_strength_;
 
     RenderingServer* rs = RenderingServer::get_singleton();
     if (rs && instance_rid_.is_valid()) {
@@ -1254,6 +1399,11 @@ void XPBDCloth3D::_physics_process(double delta) {
     }
 
     if (gpu_active_) {
+        if (auto* custom_sm = Object::cast_to<ShaderMaterial>(material_.ptr())) {
+            if (world_space_sim_) {
+                custom_sm->set_shader_parameter("object_world_pos", gx.origin);
+            }
+        }
         if (gpu_shader_mat_.is_valid()) {
             if (world_space_sim_) {
                 gpu_shader_mat_->set_shader_parameter("object_world_pos", gx.origin);
@@ -1307,9 +1457,20 @@ void XPBDCloth3D::_physics_process(double delta) {
                     rt_step_snap_.teleport_delta = pending_gpu_teleport_delta_;
                     pending_gpu_teleport_ = false;
                 }
+                if (pending_gpu_carry_) {
+                    rt_step_snap_.has_motion_carry = true;
+                    rt_step_snap_.carry_pivot = pending_gpu_carry_pivot_;
+                    rt_step_snap_.carry_delta = pending_gpu_carry_delta_;
+                    rt_step_snap_.carry_rot = pending_gpu_carry_rot_;
+                    pending_gpu_carry_ = false;
+                }
                 if (pending_gpu_clearance_upload_) {
                     rt_step_snap_.updated_rest_clearance = solver_->particle_rest_clearance();
                     pending_gpu_clearance_upload_ = false;
+                }
+                if (pending_gpu_pin_strength_upload_) {
+                    rt_step_snap_.updated_pin_strengths = solver_->particle_pin_strengths();
+                    pending_gpu_pin_strength_upload_ = false;
                 }
             }
             rs->call_on_render_thread(
@@ -1650,10 +1811,31 @@ void XPBDCloth3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_pin_top_edge"), &XPBDCloth3D::get_pin_top_edge);
     ADD_PROPERTY(PropertyInfo(Variant::BOOL, "pin_top_edge"), "set_pin_top_edge", "get_pin_top_edge");
 
+    ClassDB::bind_method(D_METHOD("set_pin_strength", "strength"), &XPBDCloth3D::set_pin_strength);
+    ClassDB::bind_method(D_METHOD("get_pin_strength"), &XPBDCloth3D::get_pin_strength);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "pin_strength", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"),
+                 "set_pin_strength", "get_pin_strength");
+    ClassDB::bind_method(D_METHOD("set_particle_pin_strength", "index", "strength"), &XPBDCloth3D::set_particle_pin_strength);
+    ClassDB::bind_method(D_METHOD("get_particle_pin_strength", "index"), &XPBDCloth3D::get_particle_pin_strength);
+
+    ClassDB::bind_method(D_METHOD("set_motion_carry", "carry"), &XPBDCloth3D::set_motion_carry);
+    ClassDB::bind_method(D_METHOD("get_motion_carry"), &XPBDCloth3D::get_motion_carry);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_carry", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"),
+                 "set_motion_carry", "get_motion_carry");
+
+    ClassDB::bind_method(D_METHOD("add_bone_ellipsoid_collider", "bone_name", "local_center", "radii", "local_rot", "friction", "strength"),
+                         &XPBDCloth3D::add_bone_ellipsoid_collider, DEFVAL(Quaternion()), DEFVAL(0.25f), DEFVAL(1.0f));
+    ClassDB::bind_method(D_METHOD("set_bone_collider_strength", "index", "strength"), &XPBDCloth3D::set_bone_collider_strength);
+
     ClassDB::bind_method(D_METHOD("set_material", "material"), &XPBDCloth3D::set_material);
     ClassDB::bind_method(D_METHOD("get_material"), &XPBDCloth3D::get_material);
     ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "material", PROPERTY_HINT_RESOURCE_TYPE, "Material"),
                  "set_material", "get_material");
+
+    ClassDB::bind_method(D_METHOD("set_custom_gpu_shader", "shader"), &XPBDCloth3D::set_custom_gpu_shader);
+    ClassDB::bind_method(D_METHOD("get_custom_gpu_shader"), &XPBDCloth3D::get_custom_gpu_shader);
+    ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "custom_gpu_shader", PROPERTY_HINT_RESOURCE_TYPE, "Shader"),
+                 "set_custom_gpu_shader", "get_custom_gpu_shader");
 
     ClassDB::bind_method(D_METHOD("get_gpu_shader_material"), &XPBDCloth3D::get_gpu_shader_material);
     ClassDB::bind_method(D_METHOD("sync_gpu_material_parameters"), &XPBDCloth3D::sync_gpu_material_parameters);
