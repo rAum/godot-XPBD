@@ -197,9 +197,13 @@ void XPBDCloth3D::set_pin_strength(float strength) {
 
 void XPBDCloth3D::set_particle_pin_strength(int index, float strength) {
     if (!solver_ || index < 0) return;
-    solver_->set_particle_pin_strength(static_cast<uint32_t>(index), strength);
+    const uint32_t idx = static_cast<uint32_t>(index);
+    if (idx >= solver_->particles().count) return;
+    solver_->set_particle_pin_strength(idx, strength);
     if (gpu_active_) {
         pending_gpu_pin_strength_upload_ = true;
+        gpu_pin_dirty_min_ = std::min(gpu_pin_dirty_min_, idx);
+        gpu_pin_dirty_max_ = std::max(gpu_pin_dirty_max_, idx);
     }
 }
 
@@ -442,6 +446,9 @@ void XPBDCloth3D::rebuild_cloth() {
     has_last_xform_ = false;
     pending_gpu_carry_ = false;
     pending_gpu_pin_strength_upload_ = false;
+    gpu_pin_dirty_min_ = UINT32_MAX;
+    gpu_pin_dirty_max_ = 0;
+    pending_gpu_radial_impulse_ = false;
     rest_clearance_captured_ = false;
     pending_gpu_snap_ = false;
     pending_gpu_teleport_ = false;
@@ -1291,7 +1298,9 @@ void XPBDCloth3D::_rt_step_gpu(uint64_t gen) {
         rt_step_snap_.snap_to_skinned_targets = false;
         rt_step_snap_.has_teleport_delta = false;
         rt_step_snap_.has_motion_carry = false;
+        rt_step_snap_.has_radial_impulse = false;
         rt_step_snap_.updated_rest_clearance.clear();
+        rt_step_snap_.updated_pin_strength_offset = 0;
         rt_step_snap_.updated_pin_strengths.clear();
     }
     gpu_compute_.step_on_render_thread(snap);
@@ -1464,12 +1473,31 @@ void XPBDCloth3D::_physics_process(double delta) {
                     rt_step_snap_.carry_rot = pending_gpu_carry_rot_;
                     pending_gpu_carry_ = false;
                 }
+                if (pending_gpu_radial_impulse_) {
+                    rt_step_snap_.has_radial_impulse = true;
+                    rt_step_snap_.radial_impulse_center = pending_gpu_impulse_center_;
+                    rt_step_snap_.radial_impulse_radius = pending_gpu_impulse_radius_;
+                    rt_step_snap_.radial_impulse_strength = pending_gpu_impulse_strength_;
+                    pending_gpu_radial_impulse_ = false;
+                }
                 if (pending_gpu_clearance_upload_) {
                     rt_step_snap_.updated_rest_clearance = solver_->particle_rest_clearance();
                     pending_gpu_clearance_upload_ = false;
                 }
                 if (pending_gpu_pin_strength_upload_) {
-                    rt_step_snap_.updated_pin_strengths = solver_->particle_pin_strengths();
+                    const auto& all_pins = solver_->particle_pin_strengths();
+                    if (!all_pins.empty() && gpu_pin_dirty_min_ <= gpu_pin_dirty_max_ && gpu_pin_dirty_max_ < all_pins.size()) {
+                        rt_step_snap_.updated_pin_strength_offset = gpu_pin_dirty_min_;
+                        rt_step_snap_.updated_pin_strengths.assign(
+                            all_pins.begin() + static_cast<std::ptrdiff_t>(gpu_pin_dirty_min_),
+                            all_pins.begin() + static_cast<std::ptrdiff_t>(gpu_pin_dirty_max_ + 1u)
+                        );
+                    } else {
+                        rt_step_snap_.updated_pin_strength_offset = 0;
+                        rt_step_snap_.updated_pin_strengths = all_pins;
+                    }
+                    gpu_pin_dirty_min_ = UINT32_MAX;
+                    gpu_pin_dirty_max_ = 0;
                     pending_gpu_pin_strength_upload_ = false;
                 }
             }
@@ -1570,8 +1598,15 @@ int XPBDCloth3D::tear_along_segment(const Vector3& world_a, const Vector3& world
 }
 
 void XPBDCloth3D::apply_impulse(const Vector3& world_center, float radius, float strength) {
-    if (!solver_ || gpu_active_) return;
+    if (!solver_ || radius <= 1e-5f || std::abs(strength) <= 1e-6f) return;
     Vector3 p = world_space_sim_ ? world_center : get_global_transform().affine_inverse().xform(world_center);
+    if (gpu_active_) {
+        pending_gpu_radial_impulse_ = true;
+        pending_gpu_impulse_center_ = {p.x, p.y, p.z};
+        pending_gpu_impulse_radius_ = radius;
+        pending_gpu_impulse_strength_ = strength;
+        return;
+    }
     solver_->apply_radial_impulse({p.x, p.y, p.z}, radius, strength);
 }
 

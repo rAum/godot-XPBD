@@ -20,13 +20,14 @@ layout(set = 0, binding = 3, std430) readonly buffer PinStateBuffer {
 };
 
 layout(push_constant, std430) uniform Params {
-    vec4 gravity_dt;   // xyz = gravity, w = h
-    vec4 wind_time;    // xyz = wind_velocity, w = elapsed_time
-    vec4 damping_info; // x = linear_damping, y = wind_strength, z = global_pin_strength, w = has_carry (>0.5 on substep 0)
-    uvec4 counts;      // x = vertex_count, y = cols, z = rows, w = 0
-    vec4 carry_pivot;  // xyz = carry pivot in sim space, w = 0
-    vec4 carry_delta;  // xyz = carry translation delta, w = 0
-    vec4 carry_rot;    // xyzw = carry rotation quaternion
+    vec4 gravity_dt;     // xyz = gravity, w = h
+    vec4 wind_time;      // xyz = wind_velocity, w = elapsed_time
+    vec4 damping_info;   // x = linear_damping, y = wind_strength, z = global_pin_strength, w = has_carry (>0.5 on substep 0)
+    uvec4 counts;        // x = vertex_count, y = cols, z = rows, w = 0
+    vec4 carry_pivot;    // xyz = carry pivot in sim space, w = radial_impulse_radius (>0 on substep 0)
+    vec4 carry_delta;    // xyz = carry translation delta, w = max_velocity
+    vec4 carry_rot;      // xyzw = carry rotation quaternion
+    vec4 radial_impulse; // xyz = radial impulse center in sim space, w = radial impulse strength
 } pc;
 
 vec3 quat_rotate(vec4 q, vec3 v) {
@@ -57,6 +58,23 @@ void main() {
         p = piv + pc.carry_delta.xyz + quat_rotate(pc.carry_rot, p - piv);
         v = quat_rotate(pc.carry_rot, v);
         pw.xyz = p;
+    }
+
+    // Substep-0 radial impulse (matches CPU XPBDSolver::apply_radial_impulse, zero CPU readback)
+    if (inv_m > 0.0 && pc.carry_pivot.w > 1e-5 && abs(pc.radial_impulse.w) > 1e-6) {
+        vec3 d = p - pc.radial_impulse.xyz;
+        float r = pc.carry_pivot.w;
+        float d2 = dot(d, d);
+        if (d2 < r * r && d2 > 1e-10) {
+            float dist = sqrt(d2);
+            float falloff = 1.0 - dist / r;
+            v += (d / dist) * (pc.radial_impulse.w * falloff * inv_m);
+            float max_v = pc.carry_delta.w;
+            float v2 = dot(v, v);
+            if (max_v > 0.0 && v2 > max_v * max_v) {
+                v *= max_v / sqrt(v2);
+            }
+        }
     }
 
     prev_pos[id] = pw;

@@ -7,7 +7,7 @@ path="res://.godot/imported/xpbd_cloth_predict.glsl-bd414a74b841d4229eb3e2559def
 
 [deps]
 
-source_file="res://shaders/xpbd_cloth_predict.glsl"
+source_file="res://addons/xpbd_physics/shaders/xpbd_cloth_predict.glsl"
 dest_files=["res://.godot/imported/xpbd_cloth_predict.glsl-bd414a74b841d4229eb3e2559def01f8.res"]
 
 [params]

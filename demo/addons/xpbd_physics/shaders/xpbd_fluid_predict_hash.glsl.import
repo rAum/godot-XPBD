@@ -7,7 +7,7 @@ path="res://.godot/imported/xpbd_fluid_predict_hash.glsl-bb561f9b894b7a118398fab
 
 [deps]
 
-source_file="res://shaders/xpbd_fluid_predict_hash.glsl"
+source_file="res://addons/xpbd_physics/shaders/xpbd_fluid_predict_hash.glsl"
 dest_files=["res://.godot/imported/xpbd_fluid_predict_hash.glsl-bb561f9b894b7a118398fab8def59dc6.res"]
 
 [params]

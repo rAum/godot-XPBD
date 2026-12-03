@@ -59,9 +59,16 @@ struct GPUClothFrameData {
     Vec3 carry_delta{0.0f, 0.0f, 0.0f};
     Quat carry_rot{0.0f, 0.0f, 0.0f, 1.0f};
 
+    // Optional substep-0 radial impulse (matches CPU XPBDSolver::apply_radial_impulse, zero readback)
+    bool has_radial_impulse = false;
+    Vec3 radial_impulse_center{0.0f, 0.0f, 0.0f};
+    float radial_impulse_radius = 0.0f;
+    float radial_impulse_strength = 0.0f;
+
     // Optional updated per-particle rest collider clearance (when captured after first collider sync)
     std::vector<float> updated_rest_clearance;
-    // Optional updated per-particle pin strength overrides (< 0 = inherit config.pin_strength)
+    // Optional dirty-range per-particle pin strength overrides (< 0 = inherit config.pin_strength)
+    uint32_t updated_pin_strength_offset = 0;
     std::vector<float> updated_pin_strengths;
 };
 
@@ -89,7 +96,7 @@ public:
 
     bool initialize_on_render_thread(
         const GPUClothInitData& init_data,
-        const godot::String& shader_dir = "res://shaders"
+        const godot::String& shader_dir = "res://addons/xpbd_physics/shaders"
     );
 
     void step_on_render_thread(const GPUClothFrameData& frame);

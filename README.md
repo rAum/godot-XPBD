@@ -60,7 +60,7 @@ Engineered from day one for **Steam Deck minspec** (AMD Zen 2 4C/8T + RDNA 2 8 C
 │   └── bench_steamdeck.cpp                # Steam Deck minspec workload benchmark
 └── demo/                                  # Ready-to-run Godot 4.7+ showcase project (1280x800)
     ├── bin/xpbd_physics.gdextension
-    ├── shaders/                           # GLSL 450 compute shaders + Texture2DRD Spatial shader
+    ├── addons/xpbd_physics/shaders/       # GLSL 450 compute shaders + Texture2DRD Spatial shaders & .gdshaderinc
     └── scenes/main_showcase.tscn & .gd    # Interactive scene + live Steam Deck budget HUD
 ```
 
@@ -124,6 +124,31 @@ Copy the self-contained folder `demo/addons/xpbd_physics/` into any Godot 4.7+ p
     | **Grayscale weight map** (`R ≈ G ∈ [0, 1]`) | `G ≤ 0.005` | `G` (`0` = pinned, `1` = full slack) |
     | **No colors / uniform `(1,1,1)` or `(0,0,0)`** | Falls back to `auto_pin_top_band` | `1.0` everywhere |
     > Coincident vertices across welded UV seams take `min(tether_weight)` so the tightest constraint always wins.
+  - **Runtime Cloth Controls (CPU + GPU Compute)**:
+    - **Dynamic pin strength (zero rebuild)**: `cloth.pin_strength = 0.0..1.0` smoothly loosens/tightens all pinned vertices (0 = free, 1 = rigid pin, intermediate values smoothly pull post-collision with no snap), or override per particle with `cloth.set_particle_pin_strength(index, value)` (uses dirty-range GPU SSBO uploads).
+    - **Oriented ellipsoid colliders & collider fade**: non-uniformly scaled `SphereShape3D` nodes auto-convert to oriented ellipsoids, or register explicitly via `world.add_ellipsoid_collider(center, radii, rot, ...)` / `cloth.add_bone_ellipsoid_collider(bone, local_center, radii, local_rot)`. Fade any collider in/out cleanly (`0.0..1.0`) via `world.set_collider_strength(id, s)`, `world.set_shape_collider_strength(node, s)`, `cloth.set_bone_collider_strength(idx, s)`, or `node.set_meta("xpbd_collider_strength", s)`.
+    - **Frame motion carry & radial impulses**: `cloth.motion_carry = 0.0..1.0` carries free particles by a fraction of the cloth node's per-frame translation + SLERP rotation (ideal for fast lunges without neck stretching), and `cloth.apply_impulse(world_center, radius, strength)` applies localized radial bursts on both CPU and GPU paths with zero readback.
+  - **Custom GPU Cloth Shaders (`custom_gpu_shader` escape hatch)**:
+    The built-in GPU cloth surface shader auto-forwards `StandardMaterial3D` PBR properties (including `specular`, `ao_texture`/`ao_light_affect`, and `rim`/`rim_tint`/`rim_texture`). To write your own fragment lighting/effects without modifying the extension, assign a `.gdshader` to `cloth.custom_gpu_shader` and `#include` the vertex helper:
+    ```glsl
+    shader_type spatial;
+    render_mode cull_disabled;
+
+    #include "res://addons/xpbd_physics/shaders/xpbd_gpu_cloth_vertex.gdshaderinc"
+
+    uniform vec4 albedo_color : source_color = vec4(1.0);
+    uniform float roughness_val = 0.85;
+
+    void vertex() {
+        xpbd_cloth_apply_vertex(VERTEX, NORMAL, UV2);
+    }
+
+    void fragment() {
+        ALBEDO = albedo_color.rgb;
+        ROUGHNESS = roughness_val;
+    }
+    ```
+    All `Texture2DRD` uniforms (`pos_tex`, `norm_tex`, `tex_size`, `is_world_space`, `object_world_pos`) and any matching `StandardMaterial3D` uniforms are bound automatically; read `cloth.get_gpu_shader_material()` to set your own custom uniforms.
 - **Production Ropes & Interlocking Metal Chains (`XPBDRope3D`)**: Switch `render_mode` between smooth Bishop-frame **TubeMesh** and single-draw-call instanced **ChainLinks (`MultiMesh`)** with alternating 90° interlocking links. Bind `start_anchor` / `end_anchor` `NodePath`s to any moving `Node3D` / `RigidBody3D` with optional two-way taut-rope tension coupling (`two_way_anchor_tension`).
 
 ## Running the Real-Game Use-Case Demo

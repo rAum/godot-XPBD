@@ -455,12 +455,21 @@ void RDClothCompute::step_on_render_thread(const GPUClothFrameData& frame) {
         PackedByteArray tp_bytes = vec_to_bytes(cached_tether_params_);
         rd->buffer_update(buf_tether_params_, 0, tp_bytes.size(), tp_bytes);
     }
-    if (frame.updated_pin_strengths.size() == vertex_count_) {
-        for (uint32_t i = 0; i < vertex_count_; ++i) {
-            cached_pin_state_[i * 4 + 1] = frame.updated_pin_strengths[i];
+    if (!frame.updated_pin_strengths.empty() && frame.updated_pin_strength_offset < vertex_count_) {
+        const uint32_t offset = frame.updated_pin_strength_offset;
+        const uint32_t count = std::min(
+            static_cast<uint32_t>(frame.updated_pin_strengths.size()),
+            vertex_count_ - offset
+        );
+        for (uint32_t i = 0; i < count; ++i) {
+            cached_pin_state_[(offset + i) * 4u + 1u] = frame.updated_pin_strengths[i];
         }
-        PackedByteArray ps_bytes = vec_to_bytes(cached_pin_state_);
-        rd->buffer_update(buf_pin_state_, 0, ps_bytes.size(), ps_bytes);
+        const uint32_t byte_offset = offset * 4u * sizeof(float);
+        const uint32_t byte_size = count * 4u * sizeof(float);
+        PackedByteArray ps_bytes;
+        ps_bytes.resize(static_cast<int64_t>(byte_size));
+        std::memcpy(ps_bytes.ptrw(), &cached_pin_state_[offset * 4u], byte_size);
+        rd->buffer_update(buf_pin_state_, byte_offset, byte_size, ps_bytes);
     }
 
     // 2. Upload bone palette (tiny: (bone_count + 1) * 48 bytes!)
@@ -543,26 +552,32 @@ void RDClothCompute::step_on_render_thread(const GPUClothFrameData& frame) {
     for (uint32_t s = 0; s < substeps; ++s) {
         const float substep_alpha = static_cast<float>(s + 1u) / static_cast<float>(substeps);
 
-        // Pass 1: Predict (plus substep-0 rigid motion carry & dynamic pin_strength inv_mass)
+        // Pass 1: Predict (plus substep-0 rigid motion carry, radial impulse & dynamic pin_strength inv_mass)
         {
             const bool do_carry = (s == 0u) && frame.has_motion_carry && !frame.snap_to_skinned_targets && !frame.has_teleport_delta;
+            const bool do_impulse = (s == 0u) && frame.has_radial_impulse && frame.radial_impulse_radius > 1e-5f;
             struct PredictPC {
                 float gx, gy, gz, h;
                 float wx, wy, wz, time;
                 float damping, wind_strength, pin_strength, has_carry;
                 uint32_t vcount, cols, rows, p2;
-                float piv_x, piv_y, piv_z, piv_pad;
-                float del_x, del_y, del_z, del_pad;
+                float piv_x, piv_y, piv_z, radial_radius;
+                float del_x, del_y, del_z, max_velocity;
                 float rot_x, rot_y, rot_z, rot_w;
-            } pc{
+                float imp_x, imp_y, imp_z, imp_strength;
+            };
+            static_assert(sizeof(PredictPC) == 128, "PredictPC must fit Vulkan 128-byte guaranteed push constant limit");
+            PredictPC pc{
                 frame.config.gravity.x, frame.config.gravity.y, frame.config.gravity.z, h,
                 frame.config.wind_velocity.x, frame.config.wind_velocity.y, frame.config.wind_velocity.z, frame.elapsed_time,
                 frame.config.linear_damping, std::max(0.05f, frame.config.wind_drag * 12.0f),
                 std::clamp(frame.config.pin_strength, 0.0f, 1.0f), do_carry ? 1.0f : 0.0f,
                 vertex_count_, cols_, rows_, 0u,
-                frame.carry_pivot.x, frame.carry_pivot.y, frame.carry_pivot.z, 0.0f,
-                frame.carry_delta.x, frame.carry_delta.y, frame.carry_delta.z, 0.0f,
-                frame.carry_rot.x, frame.carry_rot.y, frame.carry_rot.z, frame.carry_rot.w
+                frame.carry_pivot.x, frame.carry_pivot.y, frame.carry_pivot.z, do_impulse ? frame.radial_impulse_radius : 0.0f,
+                frame.carry_delta.x, frame.carry_delta.y, frame.carry_delta.z, frame.config.max_velocity,
+                frame.carry_rot.x, frame.carry_rot.y, frame.carry_rot.z, frame.carry_rot.w,
+                frame.radial_impulse_center.x, frame.radial_impulse_center.y, frame.radial_impulse_center.z,
+                do_impulse ? frame.radial_impulse_strength : 0.0f
             };
             auto bytes = to_bytes(pc);
             rd->compute_list_bind_compute_pipeline(cl, pipe_predict_);

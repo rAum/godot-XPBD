@@ -24,7 +24,7 @@ public:
         uint32_t capacity,
         const godot::RID& multimesh_buffer_rd_rid,
         bool multimesh_has_color,
-        const godot::String& shader_dir = "res://shaders"
+        const godot::String& shader_dir = "res://addons/xpbd_physics/shaders"
     );
 
     void step_on_render_thread(

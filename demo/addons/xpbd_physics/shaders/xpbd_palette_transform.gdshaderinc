@@ -4,7 +4,7 @@
 // stylized PBR, foliage, etc.) to inherit zero-CPU-skinning Voronoi destruction:
 //
 //   uniform sampler2D chunk_palette : filter_nearest, repeat_disable;
-//   #include "res://shaders/xpbd_palette_transform.gdshaderinc"
+//   #include "res://addons/xpbd_physics/shaders/xpbd_palette_transform.gdshaderinc"
 //
 //   void vertex() {
 //       vec3 sp, sn;

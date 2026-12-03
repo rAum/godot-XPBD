@@ -28,7 +28,7 @@ public:
         const FluidConfig& config,
         const godot::RID& multimesh_buffer_rd_rid,
         bool multimesh_has_color,
-        const godot::String& shader_dir = "res://shaders"
+        const godot::String& shader_dir = "res://addons/xpbd_physics/shaders"
     );
 
     // Dispatch one frame of GPU PBF fluid substeps on the render thread.

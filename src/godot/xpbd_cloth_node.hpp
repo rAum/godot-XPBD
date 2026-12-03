@@ -278,6 +278,12 @@ private:
     Quat pending_gpu_carry_rot_{0, 0, 0, 1};
     bool pending_gpu_clearance_upload_ = false;
     bool pending_gpu_pin_strength_upload_ = false;
+    uint32_t gpu_pin_dirty_min_ = UINT32_MAX;
+    uint32_t gpu_pin_dirty_max_ = 0;
+    bool pending_gpu_radial_impulse_ = false;
+    Vec3 pending_gpu_impulse_center_{0, 0, 0};
+    float pending_gpu_impulse_radius_ = 0.0f;
+    float pending_gpu_impulse_strength_ = 0.0f;
 
     godot::Ref<godot::Mesh> source_mesh_;
     int surface_index_ = 0;
