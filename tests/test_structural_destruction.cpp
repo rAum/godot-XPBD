@@ -4,6 +4,7 @@
 #include "core/structural_destruction.hpp"
 #include "core/voronoi_fracture.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -927,6 +928,234 @@ static void test_foundation_vs_floating_overhang_grounding_diagnostics() {
                 regrounded, diag[base_r].ground_clearance);
 }
 
+static bool event_has_chunk(const std::vector<DestructionEvent>& evs, DestructionEvent::Type type, uint32_t chunk) {
+    for (const auto& ev : evs) {
+        if (ev.type != type) continue;
+        for (uint32_t c : ev.chunks) if (c == chunk) return true;
+    }
+    return false;
+}
+
+// Vertical post of axis-aligned 0.2 x 0.4 x 0.2 m segments, bottom one grounded
+static void build_post(StructuralDestructionSolver& solver, DestructionMaterialType mat, uint32_t segments) {
+    for (uint32_t i = 0; i < segments; ++i) {
+        solver.add_chunk({0.0f, 0.2f + 0.4f * static_cast<float>(i), 0.0f}, Quat{}, {0.1f, 0.2f, 0.1f}, mat,
+                         ChunkRole::STRUCTURAL, (i == 0) ? CHUNK_GROUNDED : CHUNK_NONE);
+    }
+    solver.auto_generate_bonds(0.02f, 1.0f);
+    solver.analyze_structure();
+}
+
+static void test_cpu_chunk_state_release_destroy_and_island_events() {
+    StructuralDestructionSolver solver;
+    build_post(solver, DestructionMaterialType::WOOD, 5);
+    CHECK(solver.bonds().size() == 4u);
+    CHECK(solver.is_intact());
+    for (uint32_t i = 0; i < 5; ++i) CHECK(solver.chunk_state(i) == ChunkSimState::STATIC);
+
+    // Release the top segment: it alone becomes a falling rigid body, reported with its chunk id
+    CHECK(solver.release_chunk(4, {1.5f, 0.0f, 0.0f}));
+    CHECK(solver.chunk_state(4) == ChunkSimState::FALLING);
+    CHECK(solver.chunk_state(3) == ChunkSimState::STATIC);
+    std::vector<DestructionEvent> evs;
+    solver.drain_events(evs);
+    CHECK(event_has_chunk(evs, DestructionEvent::ISLAND_DETACHED, 4));
+    CHECK(!event_has_chunk(evs, DestructionEvent::ISLAND_DETACHED, 3));
+
+    bool slept = false;
+    int sleep_frame = -1;
+    for (int f = 0; f < 600 && !slept; ++f) {
+        solver.step(1.0f / 60.0f);
+        evs.clear();
+        solver.drain_events(evs);
+        if (event_has_chunk(evs, DestructionEvent::ISLAND_SLEPT, 4)) { slept = true; sleep_frame = f; }
+    }
+    CHECK(slept);
+    CHECK(solver.chunk_state(4) == ChunkSimState::SLEEPING);
+    CHECK(solver.chunks()[4].pos.y < 0.6f);
+
+    // Destroy the middle segment: reported as removed, and the segment above loses support
+    CHECK(solver.destroy_chunk(2, true));
+    CHECK(solver.chunk_state(2) == ChunkSimState::DESTROYED);
+    CHECK(solver.chunk_state(3) == ChunkSimState::FALLING);
+    CHECK(solver.chunk_state(1) == ChunkSimState::STATIC);
+    evs.clear();
+    solver.drain_events(evs);
+    CHECK(event_has_chunk(evs, DestructionEvent::CHUNK_REMOVED, 2));
+    CHECK(event_has_chunk(evs, DestructionEvent::ISLAND_DETACHED, 3));
+    CHECK(!solver.destroy_chunk(2, true));
+    CHECK(!solver.release_chunk(2));
+
+    // Releasing a grounded chunk frees it too
+    CHECK(solver.release_chunk(0));
+    CHECK(solver.chunk_state(0) != ChunkSimState::STATIC);
+
+    std::printf("[PASS] test_cpu_chunk_state_release_destroy_and_island_events (sleep_frame=%d)\n", sleep_frame);
+}
+
+static void test_blade_cut_severs_only_crossed_bonds() {
+    // Wood post: a horizontal blade between segment 2 and 3 breaks exactly that joint
+    StructuralDestructionSolver solver;
+    build_post(solver, DestructionMaterialType::WOOD, 5);
+
+    // A swing that passes beside the post touches nothing
+    CHECK(solver.apply_cut({1.0f, 1.2f, -0.5f}, {1.0f, 1.2f, 0.5f}, {0.5f, 0.0f, 0.0f}) == 0u);
+    // A swing through the middle of a segment (not through a joint) breaks nothing either
+    CHECK(solver.apply_cut({-0.5f, 1.0f, -0.5f}, {-0.5f, 1.0f, 0.5f}, {1.0f, 0.0f, 0.0f}) == 0u);
+    CHECK(solver.is_intact());
+
+    uint32_t cut = solver.apply_cut({-0.5f, 1.2f, -0.5f}, {-0.5f, 1.2f, 0.5f}, {1.0f, 0.0f, 0.0f}, 1.25f, DamageType::SLASH, 1.0f);
+    CHECK(cut == 1u);
+    CHECK(solver.chunk_state(2) == ChunkSimState::STATIC);
+    CHECK(solver.chunk_state(3) == ChunkSimState::FALLING);
+    CHECK(solver.chunk_state(4) == ChunkSimState::FALLING);
+    CHECK(solver.chunks()[3].island_index == solver.chunks()[4].island_index);
+
+    // Cut the falling piece again in mid-air: the blade follows the moved joint and splits the island
+    for (int f = 0; f < 6; ++f) solver.step(1.0f / 60.0f);
+    const auto& c3 = solver.chunks()[3];
+    const auto& c4 = solver.chunks()[4];
+    Vec3 joint = (c3.pos + c4.pos) * 0.5f;
+    Vec3 axis = (c4.pos - c3.pos).normalized();
+    Vec3 side = axis.cross({0, 0, 1}).normalized();
+    Vec3 across = axis.cross(side).normalized();
+    uint32_t cut2 = solver.apply_cut(joint - side * 0.5f - across * 0.5f, joint - side * 0.5f + across * 0.5f, side * 1.0f);
+    CHECK(cut2 == 1u);
+    CHECK(solver.chunks()[3].island_index != solver.chunks()[4].island_index);
+    CHECK(solver.chunk_state(3) == ChunkSimState::FALLING);
+    CHECK(solver.chunk_state(4) == ChunkSimState::FALLING);
+
+    // The same sabre swing barely scratches stone (SLASH multiplier 0.10): bond damaged, not broken
+    StructuralDestructionSolver stone;
+    build_post(stone, DestructionMaterialType::STONE, 5);
+    CHECK(stone.apply_cut({-0.5f, 1.2f, -0.5f}, {-0.5f, 1.2f, 0.5f}, {1.0f, 0.0f, 0.0f}) == 0u);
+    CHECK(stone.is_intact());
+    float min_health = 1.0f;
+    for (const auto& b : stone.bonds()) min_health = std::min(min_health, b.health);
+    CHECK(min_health < 0.95f && min_health > 0.5f);
+
+    std::printf("[PASS] test_blade_cut_severs_only_crossed_bonds (static_cut=%u, midair_cut=%u, stone_health=%.2f)\n", cut, cut2, min_health);
+}
+
+static void test_rotated_and_convex_chunks_contact_bonds_and_rolling() {
+    // Slanted 45 degree rafter resting on a wall plate. Its axis-aligned bounds also swallow a block
+    // that sits under the rafter without touching it: contact-based bonding must skip that one.
+    StructuralDestructionSolver solver;
+    uint32_t plate = solver.add_chunk({0.0f, 0.1f, 0.0f}, Quat{}, {0.3f, 0.1f, 0.3f}, DestructionMaterialType::TIMBER_LOG,
+                                      ChunkRole::STRUCTURAL, CHUNK_GROUNDED);
+    Quat tilt = Quat::from_axis_angle({0, 0, 1}, 0.78539816f);
+    // Rafter is 2.0 m long, 0.1 m thick; its lower end rests on the plate top (y = 0.2)
+    Vec3 rafter_axis = tilt.rotate({1, 0, 0});
+    Vec3 rafter_center = Vec3{0.0f, 0.24f, 0.0f} + rafter_axis * 0.95f;
+    uint32_t rafter = solver.add_chunk(rafter_center, tilt, {1.0f, 0.05f, 0.1f}, DestructionMaterialType::TIMBER_LOG);
+    // Loose block under the high end of the rafter: inside the rafter's AABB, 0.5 m below its surface
+    uint32_t block = solver.add_chunk({1.2f, 0.25f, 0.0f}, Quat{}, {0.15f, 0.25f, 0.15f}, DestructionMaterialType::TIMBER_LOG,
+                                      ChunkRole::STRUCTURAL, CHUNK_GROUNDED);
+    solver.auto_generate_bonds(0.06f, 1.0f);
+
+    bool plate_rafter = false, rafter_block = false;
+    for (const auto& b : solver.bonds()) {
+        uint32_t lo = std::min(b.chunk_a, b.chunk_b), hi = std::max(b.chunk_a, b.chunk_b);
+        if (lo == std::min(plate, rafter) && hi == std::max(plate, rafter)) plate_rafter = true;
+        if (lo == std::min(rafter, block) && hi == std::max(rafter, block)) rafter_block = true;
+    }
+    CHECK(plate_rafter);
+    CHECK(!rafter_block);
+
+    // Convex chunk from points: a slanted plank given only as corner points gets a tight oriented frame
+    std::vector<Vec3> plank_pts;
+    for (int sx = -1; sx <= 1; sx += 2)
+        for (int sy = -1; sy <= 1; sy += 2)
+            for (int sz = -1; sz <= 1; sz += 2)
+                plank_pts.push_back(Vec3{3.0f, 2.0f, 0.0f} + tilt.rotate({sx * 1.0f, sy * 0.05f, sz * 0.15f}));
+    uint32_t plank = solver.add_convex_chunk(plank_pts, DestructionMaterialType::WOOD);
+    CHECK(plank != UINT32_MAX);
+    const auto& pc = solver.chunks()[plank];
+    CHECK(std::abs(pc.geometry.volume - 2.0f * 0.1f * 0.3f) < 0.002f);
+    CHECK((pc.rest_pos - Vec3{3.0f, 2.0f, 0.0f}).length() < 0.01f);
+    float he_min = std::min({pc.half_extents.x, pc.half_extents.y, pc.half_extents.z});
+    float he_max = std::max({pc.half_extents.x, pc.half_extents.y, pc.half_extents.z});
+    CHECK(std::abs(he_min - 0.05f) < 0.005f); // tight box, not the 0.74 m fat AABB of a slanted plank
+    CHECK(std::abs(he_max - 1.0f) < 0.01f);
+    CHECK(solver.add_convex_chunk({{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}}, DestructionMaterialType::WOOD) == UINT32_MAX);
+
+    // A wheel built from its rim points rolls; the same push on a box of equal size just skids to a stop
+    auto run_push = [](bool wheel) {
+        StructuralDestructionSolver s;
+        s.config().resting_roll_damping = 0.0f;
+        uint32_t id;
+        if (wheel) {
+            std::vector<Vec3> rim;
+            for (int k = 0; k < 24; ++k) {
+                float a = 6.2831853f * static_cast<float>(k) / 24.0f;
+                rim.push_back({0.4f * std::cos(a), 0.4f + 0.4f * std::sin(a), -0.08f});
+                rim.push_back({0.4f * std::cos(a), 0.4f + 0.4f * std::sin(a), 0.08f});
+            }
+            id = s.add_convex_chunk(rim, DestructionMaterialType::WOOD);
+        } else {
+            id = s.add_chunk({0.0f, 0.4f, 0.0f}, Quat{}, {0.4f, 0.4f, 0.08f}, DestructionMaterialType::WOOD);
+        }
+        CHECK(id != UINT32_MAX);
+        s.analyze_structure();
+        s.release_chunk(id, {3.0f, 0.0f, 0.0f});
+        float max_spin = 0.0f;
+        for (int f = 0; f < 180; ++f) {
+            s.step(1.0f / 60.0f);
+            int32_t ii = s.chunks()[id].island_index;
+            if (ii >= 0) max_spin = std::max(max_spin, std::abs(s.islands()[static_cast<uint32_t>(ii)].ang_vel.z));
+        }
+        return std::make_pair(s.chunks()[id].pos.x, max_spin);
+    };
+    auto [wheel_x, wheel_spin] = run_push(true);
+    auto [box_x, box_spin] = run_push(false);
+    CHECK(wheel_x > box_x + 0.5f);
+    CHECK(wheel_spin > 2.0f);
+
+    std::printf("[PASS] test_rotated_and_convex_chunks_contact_bonds_and_rolling (bonds=%zu, wheel_x=%.2f spin=%.1f, box_x=%.2f spin=%.1f)\n",
+                solver.bonds().size(), wheel_x, wheel_spin, box_x, box_spin);
+}
+
+static void test_wake_threshold_and_fire_rate_parameters() {
+    // A slow passer-by wakes settled rubble by default, but not once the wake threshold is raised
+    auto passer_by_wakes = [](float wake_threshold) {
+        StructuralDestructionSolver s;
+        s.config().wake_speed_threshold = wake_threshold;
+        uint32_t id = s.add_chunk({0.0f, 0.15f, 0.0f}, Quat{}, {0.15f, 0.15f, 0.15f}, DestructionMaterialType::WOOD);
+        s.analyze_structure();
+        s.release_chunk(id);
+        for (int f = 0; f < 240; ++f) s.step(1.0f / 60.0f);
+        CHECK(s.chunk_state(id) == ChunkSimState::SLEEPING);
+        Collider walker;
+        walker.type = ColliderType::SPHERE;
+        walker.radius = 0.4f;
+        walker.pos_a = {0.6f, 0.4f, 0.0f}; // inside the wake radius, but not overlapping the crate
+        walker.velocity = {0.0f, 0.0f, 1.0f};
+        s.set_colliders({walker});
+        s.step(1.0f / 60.0f);
+        return s.chunk_state(id) == ChunkSimState::FALLING;
+    };
+    CHECK(passer_by_wakes(0.2f));
+    CHECK(!passer_by_wakes(2.0f));
+
+    // Fire pacing is a material parameter: zero bond burn rate keeps a burning post standing
+    auto burned_bonds = [](float bond_burn_rate) {
+        StructuralDestructionSolver s;
+        DestructionMaterial wood = DestructionMaterial::preset(DestructionMaterialType::WOOD);
+        wood.fire_bond_burn_rate = bond_burn_rate;
+        s.set_material(DestructionMaterialType::WOOD, wood);
+        build_post(s, DestructionMaterialType::WOOD, 5);
+        s.ignite_at({0.0f, 1.0f, 0.0f}, 2.0f, 1.0f);
+        for (int f = 0; f < 240; ++f) s.step(1.0f / 60.0f);
+        return s.stats().broken_bonds;
+    };
+    uint32_t default_burn = burned_bonds(0.58f);
+    uint32_t no_burn = burned_bonds(0.0f);
+    CHECK(default_burn > 0u);
+    CHECK(no_burn == 0u);
+
+    std::printf("[PASS] test_wake_threshold_and_fire_rate_parameters (burned_default=%u, burned_zero_rate=%u)\n", default_burn, no_burn);
+}
+
 int main() {
     test_3d_voronoi_volume_conservation_and_dual_faces();
     test_wooden_barrel_voronoi_and_visual_riders();
@@ -944,6 +1173,10 @@ int main() {
     test_sloped_mountain_terrain_rubble_rolling();
     test_multi_structure_parallel_batch_stepping_24_buildings();
     test_foundation_vs_floating_overhang_grounding_diagnostics();
+    test_cpu_chunk_state_release_destroy_and_island_events();
+    test_blade_cut_severs_only_crossed_bonds();
+    test_rotated_and_convex_chunks_contact_bonds_and_rolling();
+    test_wake_threshold_and_fire_rate_parameters();
     std::printf("ALL SOTA STRUCTURAL DESTRUCTION TESTS PASSED!\n");
     return 0;
 }

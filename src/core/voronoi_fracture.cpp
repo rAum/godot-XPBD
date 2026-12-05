@@ -287,6 +287,147 @@ bool clip_polyhedron_halfspace(
     return true;
 }
 
+ConvexPolyhedron make_convex_hull(const std::vector<Vec3>& points) {
+    ConvexPolyhedron p;
+    if (points.size() < 4u) return p;
+
+    Vec3 bmin{1e30f, 1e30f, 1e30f}, bmax{-1e30f, -1e30f, -1e30f};
+    for (const auto& v : points) {
+        if (!v.is_finite()) return p;
+        bmin.x = std::min(bmin.x, v.x); bmax.x = std::max(bmax.x, v.x);
+        bmin.y = std::min(bmin.y, v.y); bmax.y = std::max(bmax.y, v.y);
+        bmin.z = std::min(bmin.z, v.z); bmax.z = std::max(bmax.z, v.z);
+    }
+    const float diag = (bmax - bmin).length();
+    if (diag < 1e-4f) return p;
+    const float eps = diag * 2e-4f;
+
+    // 1. Reduce big clouds (render meshes) to their extreme points along a fixed direction fan
+    std::vector<Vec3> cand;
+    constexpr size_t kMaxHullPoints = 64u;
+    if (points.size() > kMaxHullPoints) {
+        constexpr uint32_t kDirs = 128u;
+        std::vector<uint32_t> picked;
+        picked.reserve(kDirs + 6u);
+        auto pick_support = [&](const Vec3& dir) {
+            uint32_t best = 0;
+            float best_d = -1e30f;
+            for (uint32_t i = 0; i < points.size(); ++i) {
+                float d = points[i].dot(dir);
+                if (d > best_d) { best_d = d; best = i; }
+            }
+            picked.push_back(best);
+        };
+        const Vec3 axes[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+        for (const auto& a : axes) pick_support(a);
+        const float golden = kPi * (3.0f - std::sqrt(5.0f));
+        for (uint32_t k = 0; k < kDirs; ++k) {
+            float y = 1.0f - 2.0f * (static_cast<float>(k) + 0.5f) / static_cast<float>(kDirs);
+            float r = std::sqrt(std::max(0.0f, 1.0f - y * y));
+            float a = golden * static_cast<float>(k);
+            pick_support({std::cos(a) * r, y, std::sin(a) * r});
+        }
+        std::sort(picked.begin(), picked.end());
+        picked.erase(std::unique(picked.begin(), picked.end()), picked.end());
+        for (uint32_t i : picked) cand.push_back(points[i]);
+    } else {
+        cand = points;
+    }
+
+    // 2. Deduplicate
+    std::vector<Vec3> pts;
+    pts.reserve(cand.size());
+    const float merge2 = (eps * 2.0f) * (eps * 2.0f);
+    for (const auto& v : cand) {
+        bool dup = false;
+        for (const auto& u : pts) {
+            if ((v - u).length_sq() < merge2) { dup = true; break; }
+        }
+        if (!dup) pts.push_back(v);
+        if (pts.size() >= kMaxHullPoints) break;
+    }
+    const size_t n = pts.size();
+    if (n < 4u) return p;
+
+    // 3. Brute-force supporting planes (n <= 64): a triple spans a hull face when every point is on one side
+    struct HullPlane { Vec3 n; float d; };
+    std::vector<HullPlane> planes;
+    const float min_cross = diag * diag * 1e-6f;
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = i + 1; j < n; ++j) {
+            for (size_t k = j + 1; k < n; ++k) {
+                Vec3 nrm = (pts[j] - pts[i]).cross(pts[k] - pts[i]);
+                float len = nrm.length();
+                if (len < min_cross) continue;
+                nrm = nrm / len;
+                float d = nrm.dot(pts[i]);
+                bool pos = false, neg = false;
+                for (size_t m = 0; m < n && !(pos && neg); ++m) {
+                    float sd = nrm.dot(pts[m]) - d;
+                    if (sd > eps) pos = true;
+                    else if (sd < -eps) neg = true;
+                }
+                if (pos && neg) continue;
+                if (!pos && !neg) return p; // Every point coplanar: no volume
+                if (pos) { nrm = -nrm; d = -d; }
+                bool known = false;
+                for (const auto& q : planes) {
+                    if (q.n.dot(nrm) > 0.9995f && std::abs(q.d - d) < eps * 4.0f) { known = true; break; }
+                }
+                if (!known) planes.push_back({nrm, d});
+            }
+        }
+    }
+    if (planes.size() < 4u) return p;
+
+    // 4. One polygon per plane: 2D convex hull of the coplanar points, CCW seen from outside
+    for (const auto& pl : planes) {
+        Vec3 t1 = (std::abs(pl.n.x) < 0.8f) ? Vec3{1, 0, 0}.cross(pl.n) : Vec3{0, 1, 0}.cross(pl.n);
+        t1 = t1.normalized();
+        Vec3 t2 = pl.n.cross(t1);
+
+        struct P2 { float u, v; uint32_t idx; };
+        std::vector<P2> flat;
+        for (uint32_t m = 0; m < n; ++m) {
+            if (std::abs(pl.n.dot(pts[m]) - pl.d) <= eps * 4.0f) {
+                flat.push_back({pts[m].dot(t1), pts[m].dot(t2), m});
+            }
+        }
+        if (flat.size() < 3u) continue;
+        std::sort(flat.begin(), flat.end(), [](const P2& a, const P2& b) {
+            return (a.u < b.u) || (a.u == b.u && a.v < b.v);
+        });
+        auto turn = [](const P2& o, const P2& a, const P2& b) {
+            return (a.u - o.u) * (b.v - o.v) - (a.v - o.v) * (b.u - o.u);
+        };
+        const float area_eps = eps * diag * 0.05f;
+        std::vector<P2> ring(flat.size() * 2u);
+        size_t h = 0;
+        for (size_t m = 0; m < flat.size(); ++m) {
+            while (h >= 2 && turn(ring[h - 2], ring[h - 1], flat[m]) <= area_eps) --h;
+            ring[h++] = flat[m];
+        }
+        for (size_t m = flat.size() - 1, lower = h + 1; m-- > 0;) {
+            while (h >= lower && turn(ring[h - 2], ring[h - 1], flat[m]) <= area_eps) --h;
+            ring[h++] = flat[m];
+        }
+        if (h < 4u) continue; // closed ring repeats the first point
+        ring.resize(h - 1u);
+
+        PolyFace f;
+        f.normal = pl.n;
+        f.is_interior = false;
+        f.neighbor_cell = -1;
+        for (const auto& q : ring) {
+            f.verts.push_back(pts[q.idx]);
+            f.vert_normals.push_back(pl.n);
+        }
+        p.faces.push_back(std::move(f));
+    }
+    if (p.faces.size() < 4u) p.faces.clear();
+    return p;
+}
+
 void finalize_convex_polyhedron(ConvexPolyhedron& poly) {
     poly.unique_verts.clear();
     poly.volume = 0.0f;

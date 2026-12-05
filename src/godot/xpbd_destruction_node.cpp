@@ -1431,6 +1431,8 @@ void XPBDDestructibleStructure3D::set_material_properties(int material_type, con
     if (props.has("restitution")) m.restitution = std::clamp(static_cast<float>(double(props["restitution"])), 0.0f, 0.95f);
     if (props.has("friction")) m.friction = std::clamp(static_cast<float>(double(props["friction"])), 0.01f, 1.5f);
     if (props.has("debris_burst_count")) m.debris_burst_count = static_cast<uint8_t>(std::clamp(static_cast<int>(props["debris_burst_count"]), 1, 24));
+    if (props.has("fire_spread_rate")) m.fire_spread_rate = std::clamp(static_cast<float>(double(props["fire_spread_rate"])), 0.0f, 20.0f);
+    if (props.has("fire_bond_burn_rate")) m.fire_bond_burn_rate = std::clamp(static_cast<float>(double(props["fire_bond_burn_rate"])), 0.0f, 20.0f);
     if (props.has("color")) {
         Color c = props["color"];
         m.color[0] = c.r; m.color[1] = c.g; m.color[2] = c.b; m.color[3] = c.a;
@@ -1460,6 +1462,8 @@ Dictionary XPBDDestructibleStructure3D::get_material_properties(int material_typ
     d["restitution"] = m.restitution;
     d["friction"] = m.friction;
     d["debris_burst_count"] = static_cast<int>(m.debris_burst_count);
+    d["fire_spread_rate"] = m.fire_spread_rate;
+    d["fire_bond_burn_rate"] = m.fire_bond_burn_rate;
     d["color"] = Color(m.color[0], m.color[1], m.color[2], m.color[3]);
     return d;
 }
@@ -1494,6 +1498,8 @@ void XPBDDestructibleStructure3D::apply_quality_to_solver() {
     solver_->config().stress_cascade_rate = stress_cascade_rate_;
     solver_->config().impact_fracture_speed = impact_fracture_speed_;
     solver_->config().sleep_delay = sleep_delay_;
+    solver_->config().wake_speed_threshold = wake_trigger_speed_;
+    solver_->config().resting_roll_damping = rolling_resistance_;
     if (solver_substeps_ > 0) solver_->config().substeps = static_cast<uint32_t>(solver_substeps_);
     if (solver_equilibrium_iterations_ > 0) solver_->config().equilibrium_iterations = static_cast<uint32_t>(solver_equilibrium_iterations_);
     if (solver_max_active_islands_ > 0) solver_->config().max_active_physical_islands = static_cast<uint32_t>(solver_max_active_islands_);
@@ -1593,22 +1599,81 @@ int XPBDDestructibleStructure3D::add_chunk(
     int material_type,
     int chunk_role,
     bool grounded,
-    int parent_chunk
+    int parent_chunk,
+    const Quaternion& local_rotation
 ) {
     if (!solver_) {
         XPBDWorld3D* world = XPBDWorld3D::find_world(this);
         solver_ = std::make_unique<StructuralDestructionSolver>(world ? world->job_system() : nullptr);
+        apply_quality_to_solver();
     }
     auto mat = static_cast<DestructionMaterialType>(std::clamp(material_type, 0, static_cast<int>(DestructionMaterialType::COUNT) - 1));
     auto role = static_cast<ChunkRole>(std::clamp(chunk_role, 0, 2));
     uint16_t flags = grounded ? CHUNK_GROUNDED : CHUNK_NONE;
+    Quaternion q = local_rotation.normalized();
     uint32_t id = solver_->add_chunk(
         {local_pos.x, local_pos.y, local_pos.z},
-        Quat{},
+        Quat{static_cast<float>(q.x), static_cast<float>(q.y), static_cast<float>(q.z), static_cast<float>(q.w)},
         {half_extents.x, half_extents.y, half_extents.z},
         mat, role, flags, parent_chunk
     );
     return static_cast<int>(id);
+}
+
+int XPBDDestructibleStructure3D::add_convex_chunk(
+    const PackedVector3Array& local_points,
+    int material_type,
+    int chunk_role,
+    bool grounded,
+    int parent_chunk
+) {
+    if (local_points.size() < 4) return -1;
+    if (!solver_) {
+        XPBDWorld3D* world = XPBDWorld3D::find_world(this);
+        solver_ = std::make_unique<StructuralDestructionSolver>(world ? world->job_system() : nullptr);
+        apply_quality_to_solver();
+    }
+    auto mat = static_cast<DestructionMaterialType>(std::clamp(material_type, 0, static_cast<int>(DestructionMaterialType::COUNT) - 1));
+    auto role = static_cast<ChunkRole>(std::clamp(chunk_role, 0, 2));
+    std::vector<Vec3> pts;
+    pts.reserve(static_cast<size_t>(local_points.size()));
+    for (int64_t i = 0; i < local_points.size(); ++i) {
+        const Vector3& v = local_points[i];
+        pts.push_back({static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z)});
+    }
+    uint32_t id = solver_->add_convex_chunk(pts, mat, role, grounded ? CHUNK_GROUNDED : CHUNK_NONE, parent_chunk);
+    return (id == UINT32_MAX) ? -1 : static_cast<int>(id);
+}
+
+int XPBDDestructibleStructure3D::add_bond(
+    int chunk_a,
+    int chunk_b,
+    const Vector3& local_contact_point,
+    float contact_area,
+    float strength_scale
+) {
+    if (!solver_ || chunk_a < 0 || chunk_b < 0) return -1;
+    const auto& chunks = solver_->chunks();
+    if (chunk_a >= static_cast<int>(chunks.size()) || chunk_b >= static_cast<int>(chunks.size()) || chunk_a == chunk_b) return -1;
+    Vec3 normal = (chunks[static_cast<size_t>(chunk_b)].rest_pos - chunks[static_cast<size_t>(chunk_a)].rest_pos).normalized();
+    if (normal.length_sq() < 0.5f) normal = {0, 1, 0};
+    uint32_t id = solver_->add_bond(
+        static_cast<uint32_t>(chunk_a), static_cast<uint32_t>(chunk_b),
+        {local_contact_point.x, local_contact_point.y, local_contact_point.z},
+        normal, contact_area, strength_scale
+    );
+    return (id == UINT32_MAX) ? -1 : static_cast<int>(id);
+}
+
+void XPBDDestructibleStructure3D::commit_chunks() {
+    if (!solver_) return;
+    solver_->analyze_structure();
+    if (!solver_->chunks().empty()) {
+        free_rendering_resources();
+        setup_voronoi_mesh_and_palette();
+        setup_static_physics_body();
+    }
+    update_intact_visibility();
 }
 
 int XPBDDestructibleStructure3D::build_bonds_auto(float gap_tolerance, float strength_scale) {
@@ -1661,6 +1726,9 @@ int XPBDDestructibleStructure3D::import_chunks_from_node(
         Transform3D rel = inv_self * mi->get_global_transform();
         Vector3 sc = rel.basis.get_scale();
         Vector3 center = rel.xform(local_aabb.get_center());
+        // Keep the element's own orientation: a slanted rafter becomes a tight oriented box, not a fat AABB
+        Quaternion elem_q = rel.basis.orthonormalized().get_rotation_quaternion();
+        if (rel.basis.determinant() < 0.0f) elem_q = Quaternion(); // mirrored parts: fall back to axis-aligned
         Vector3 he(
             std::max(0.015f, local_aabb.size.x * std::abs(sc.x) * 0.5f),
             std::max(0.015f, local_aabb.size.y * std::abs(sc.y) * 0.5f),
@@ -1720,7 +1788,8 @@ int XPBDDestructibleStructure3D::import_chunks_from_node(
         ConvexPolyhedron box = make_convex_box({he.x, he.y, he.z});
         auto ids = solver_->add_voronoi_element(
             box, {center.x, center.y, center.z}, scaled_cells, pat, mat, role,
-            ground_epsilon, strength_scale, seed_ctr++
+            ground_epsilon, strength_scale, seed_ctr++, 0u, 1.0f,
+            Quat{static_cast<float>(elem_q.x), static_cast<float>(elem_q.y), static_cast<float>(elem_q.z), static_cast<float>(elem_q.w)}
         );
         imported += static_cast<int>(ids.size());
     }
@@ -3098,6 +3167,94 @@ int XPBDDestructibleStructure3D::apply_impact(
     return static_cast<int>(broken);
 }
 
+int XPBDDestructibleStructure3D::apply_cut(
+    const Vector3& world_from,
+    const Vector3& world_to,
+    const Vector3& world_depth,
+    float damage,
+    int damage_type,
+    float push_speed
+) {
+    if (!solver_ || (sdf_carvable_mode_ && live_sdf_.valid())) return 0;
+    auto dt_enum = static_cast<DamageType>(std::clamp(damage_type, 0, 7));
+    Transform3D inv = get_global_transform().affine_inverse();
+    Vector3 lf = inv.xform(world_from);
+    Vector3 lt = inv.xform(world_to);
+    Vector3 ld = inv.basis.xform(world_depth);
+    uint32_t broken = solver_->apply_cut(
+        {lf.x, lf.y, lf.z}, {lt.x, lt.y, lt.z}, {ld.x, ld.y, ld.z}, damage, dt_enum, push_speed
+    );
+    palette_dirty_ = true;
+    sync_visuals_and_debris();
+    return static_cast<int>(broken);
+}
+
+bool XPBDDestructibleStructure3D::release_chunk(int chunk_id, const Vector3& world_velocity) {
+    if (!solver_ || chunk_id < 0) return false;
+    Vector3 lv = get_global_transform().affine_inverse().basis.xform(world_velocity);
+    bool ok = solver_->release_chunk(static_cast<uint32_t>(chunk_id), {lv.x, lv.y, lv.z});
+    if (ok) {
+        palette_dirty_ = true;
+        sync_visuals_and_debris();
+    }
+    return ok;
+}
+
+bool XPBDDestructibleStructure3D::destroy_chunk(int chunk_id, bool spawn_debris) {
+    if (!solver_ || chunk_id < 0) return false;
+    bool ok = solver_->destroy_chunk(static_cast<uint32_t>(chunk_id), spawn_debris);
+    if (ok) {
+        palette_dirty_ = true;
+        sync_visuals_and_debris();
+    }
+    return ok;
+}
+
+static Transform3D chunk_local_transform(const DestructibleChunk& ch) {
+    Quaternion q(ch.rot.x, ch.rot.y, ch.rot.z, ch.rot.w);
+    float sag = (ch.flags & CHUNK_DYNAMIC) ? 0.0f : ch.plastic_sag;
+    return Transform3D(Basis(q.normalized()), Vector3(ch.pos.x, ch.pos.y - sag, ch.pos.z));
+}
+
+TypedArray<Transform3D> XPBDDestructibleStructure3D::get_chunk_transforms(bool world_space) const {
+    TypedArray<Transform3D> out;
+    if (!solver_) return out;
+    const auto& chunks = solver_->chunks();
+    out.resize(static_cast<int64_t>(chunks.size()));
+    const Transform3D gx = world_space ? get_global_transform() : Transform3D();
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        Transform3D t = chunk_local_transform(chunks[i]);
+        out[static_cast<int64_t>(i)] = world_space ? (gx * t) : t;
+    }
+    return out;
+}
+
+PackedInt32Array XPBDDestructibleStructure3D::get_chunk_states() const {
+    PackedInt32Array out;
+    if (!solver_) return out;
+    const uint32_t n = static_cast<uint32_t>(solver_->chunks().size());
+    out.resize(n);
+    int32_t* w = out.ptrw();
+    for (uint32_t i = 0; i < n; ++i) w[i] = static_cast<int32_t>(solver_->chunk_state(i));
+    return out;
+}
+
+Transform3D XPBDDestructibleStructure3D::get_chunk_transform(int chunk_id, bool world_space) const {
+    if (!solver_ || chunk_id < 0 || chunk_id >= static_cast<int>(solver_->chunks().size())) return Transform3D();
+    Transform3D t = chunk_local_transform(solver_->chunks()[static_cast<size_t>(chunk_id)]);
+    return world_space ? (get_global_transform() * t) : t;
+}
+
+int XPBDDestructibleStructure3D::get_chunk_state(int chunk_id) const {
+    if (!solver_ || chunk_id < 0) return CHUNK_STATE_DESTROYED;
+    return static_cast<int>(solver_->chunk_state(static_cast<uint32_t>(chunk_id)));
+}
+
+int XPBDDestructibleStructure3D::get_chunk_island(int chunk_id) const {
+    if (!solver_ || chunk_id < 0 || chunk_id >= static_cast<int>(solver_->chunks().size())) return -1;
+    return solver_->chunks()[static_cast<size_t>(chunk_id)].island_index;
+}
+
 int XPBDDestructibleStructure3D::ignite_at(const Vector3& world_center, float radius, float intensity) {
     if (!solver_) return 0;
     Vector3 local_c = get_global_transform().affine_inverse().xform(world_center);
@@ -3217,8 +3374,24 @@ void XPBDDestructibleStructure3D::sync_visuals_and_debris() {
             case DestructionEvent::ISLAND_DETACHED:
             case DestructionEvent::IMPACT_SHATTER:
                 emit_signal("island_detached", wp, ev.intensity);
+                if (ev.type == DestructionEvent::ISLAND_DETACHED && !ev.chunks.empty()) {
+                    PackedInt32Array ids;
+                    ids.resize(static_cast<int64_t>(ev.chunks.size()));
+                    for (size_t k = 0; k < ev.chunks.size(); ++k) ids[static_cast<int64_t>(k)] = static_cast<int32_t>(ev.chunks[k]);
+                    emit_signal("chunks_released", ids, ev.island_index);
+                }
                 kind = 2;
                 break;
+            case DestructionEvent::ISLAND_SLEPT: {
+                PackedInt32Array ids;
+                ids.resize(static_cast<int64_t>(ev.chunks.size()));
+                for (size_t k = 0; k < ev.chunks.size(); ++k) ids[static_cast<int64_t>(k)] = static_cast<int32_t>(ev.chunks[k]);
+                emit_signal("island_slept", ev.island_index, ids);
+                continue; // Bookkeeping only: no audio cue
+            }
+            case DestructionEvent::CHUNK_REMOVED:
+                if (!ev.chunks.empty()) emit_signal("chunk_removed", static_cast<int>(ev.chunks[0]));
+                continue;
         }
         size_t mi = std::min<size_t>(static_cast<size_t>(ev.material), buckets.size() - 1u);
         if (ev.intensity > buckets[mi].max_energy) {
@@ -3504,8 +3677,32 @@ void XPBDDestructibleStructure3D::_bind_methods() {
     BIND_ENUM_CONSTANT(FEATURE_ENABLED);
 
     ClassDB::bind_method(D_METHOD("rebuild_structure"), &XPBDDestructibleStructure3D::rebuild_structure);
-    ClassDB::bind_method(D_METHOD("add_chunk", "local_pos", "half_extents", "material_type", "chunk_role", "grounded", "parent_chunk"),
-                         &XPBDDestructibleStructure3D::add_chunk, DEFVAL(2), DEFVAL(0), DEFVAL(false), DEFVAL(-1));
+    BIND_ENUM_CONSTANT(CHUNK_STATE_STATIC);
+    BIND_ENUM_CONSTANT(CHUNK_STATE_FALLING);
+    BIND_ENUM_CONSTANT(CHUNK_STATE_SLEEPING);
+    BIND_ENUM_CONSTANT(CHUNK_STATE_DESTROYED);
+
+    ClassDB::bind_method(D_METHOD("add_chunk", "local_pos", "half_extents", "material_type", "chunk_role", "grounded", "parent_chunk", "local_rotation"),
+                         &XPBDDestructibleStructure3D::add_chunk, DEFVAL(2), DEFVAL(0), DEFVAL(false), DEFVAL(-1), DEFVAL(Quaternion()));
+    ClassDB::bind_method(D_METHOD("add_convex_chunk", "local_points", "material_type", "chunk_role", "grounded", "parent_chunk"),
+                         &XPBDDestructibleStructure3D::add_convex_chunk, DEFVAL(2), DEFVAL(0), DEFVAL(false), DEFVAL(-1));
+    ClassDB::bind_method(D_METHOD("add_bond", "chunk_a", "chunk_b", "local_contact_point", "contact_area", "strength_scale"),
+                         &XPBDDestructibleStructure3D::add_bond, DEFVAL(0.25f), DEFVAL(1.0f));
+    ClassDB::bind_method(D_METHOD("commit_chunks"), &XPBDDestructibleStructure3D::commit_chunks);
+    ClassDB::bind_method(D_METHOD("apply_cut", "world_from", "world_to", "world_depth", "damage", "damage_type", "push_speed"),
+                         &XPBDDestructibleStructure3D::apply_cut, DEFVAL(Vector3()), DEFVAL(1.25f), DEFVAL(static_cast<int>(DMG_SLASH)), DEFVAL(0.0f));
+    ClassDB::bind_method(D_METHOD("release_chunk", "chunk_id", "world_velocity"),
+                         &XPBDDestructibleStructure3D::release_chunk, DEFVAL(Vector3()));
+    ClassDB::bind_method(D_METHOD("destroy_chunk", "chunk_id", "spawn_debris"),
+                         &XPBDDestructibleStructure3D::destroy_chunk, DEFVAL(true));
+    ClassDB::bind_method(D_METHOD("get_chunk_count"), &XPBDDestructibleStructure3D::get_chunk_count);
+    ClassDB::bind_method(D_METHOD("get_chunk_transforms", "world_space"),
+                         &XPBDDestructibleStructure3D::get_chunk_transforms, DEFVAL(false));
+    ClassDB::bind_method(D_METHOD("get_chunk_states"), &XPBDDestructibleStructure3D::get_chunk_states);
+    ClassDB::bind_method(D_METHOD("get_chunk_transform", "chunk_id", "world_space"),
+                         &XPBDDestructibleStructure3D::get_chunk_transform, DEFVAL(false));
+    ClassDB::bind_method(D_METHOD("get_chunk_state", "chunk_id"), &XPBDDestructibleStructure3D::get_chunk_state);
+    ClassDB::bind_method(D_METHOD("get_chunk_island", "chunk_id"), &XPBDDestructibleStructure3D::get_chunk_island);
     ClassDB::bind_method(D_METHOD("build_bonds_auto", "gap_tolerance", "strength_scale"),
                          &XPBDDestructibleStructure3D::build_bonds_auto, DEFVAL(0.06f), DEFVAL(1.0f));
     ClassDB::bind_method(D_METHOD("import_chunks_from_node", "source_root", "default_material", "ground_epsilon", "gap_tolerance", "strength_scale"),
@@ -3675,6 +3872,16 @@ void XPBDDestructibleStructure3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_impact_trigger_speed"), &XPBDDestructibleStructure3D::get_impact_trigger_speed);
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "impact_trigger_speed", PROPERTY_HINT_RANGE, "1.0,25.0,0.25"),
                  "set_impact_trigger_speed", "get_impact_trigger_speed");
+
+    ClassDB::bind_method(D_METHOD("set_wake_trigger_speed", "s"), &XPBDDestructibleStructure3D::set_wake_trigger_speed);
+    ClassDB::bind_method(D_METHOD("get_wake_trigger_speed"), &XPBDDestructibleStructure3D::get_wake_trigger_speed);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "wake_trigger_speed", PROPERTY_HINT_RANGE, "0.0,25.0,0.05"),
+                 "set_wake_trigger_speed", "get_wake_trigger_speed");
+
+    ClassDB::bind_method(D_METHOD("set_rolling_resistance", "r"), &XPBDDestructibleStructure3D::set_rolling_resistance);
+    ClassDB::bind_method(D_METHOD("get_rolling_resistance"), &XPBDDestructibleStructure3D::get_rolling_resistance);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "rolling_resistance", PROPERTY_HINT_RANGE, "0.0,1.0,0.005"),
+                 "set_rolling_resistance", "get_rolling_resistance");
 
     ClassDB::bind_method(D_METHOD("set_intact_node_path", "path"), &XPBDDestructibleStructure3D::set_intact_node_path);
     ClassDB::bind_method(D_METHOD("get_intact_node_path"), &XPBDDestructibleStructure3D::get_intact_node_path);
@@ -3937,6 +4144,14 @@ void XPBDDestructibleStructure3D::_bind_methods() {
     ADD_SIGNAL(MethodInfo("island_detached",
                           PropertyInfo(Variant::VECTOR3, "world_pos"),
                           PropertyInfo(Variant::FLOAT, "intensity")));
+    ADD_SIGNAL(MethodInfo("chunks_released",
+                          PropertyInfo(Variant::PACKED_INT32_ARRAY, "chunk_ids"),
+                          PropertyInfo(Variant::INT, "island_id")));
+    ADD_SIGNAL(MethodInfo("island_slept",
+                          PropertyInfo(Variant::INT, "island_id"),
+                          PropertyInfo(Variant::PACKED_INT32_ARRAY, "chunk_ids")));
+    ADD_SIGNAL(MethodInfo("chunk_removed",
+                          PropertyInfo(Variant::INT, "chunk_id")));
     ADD_SIGNAL(MethodInfo("audio_cue",
                           PropertyInfo(Variant::VECTOR3, "world_pos"),
                           PropertyInfo(Variant::INT, "material"),

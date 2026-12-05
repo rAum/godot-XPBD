@@ -92,6 +92,9 @@ struct DestructionMaterial {
     float friction = 0.65f;
     float color[4] = {0.62f, 0.60f, 0.56f, 1.0f};
     uint8_t debris_burst_count = 6;
+    // Fire pacing (only meaningful on flammable materials):
+    float fire_spread_rate = 0.42f;     // burn_intensity/s gained from a burning neighbour across an intact bond
+    float fire_bond_burn_rate = 0.58f;  // bond health/s lost at full burn intensity
 
     static DestructionMaterial preset(DestructionMaterialType t) {
         DestructionMaterial m;
@@ -235,6 +238,14 @@ enum ChunkFlags : uint16_t {
     CHUNK_DYNAMIC        = 1 << 2,
     CHUNK_DEMOTED        = 1 << 3,
     CHUNK_DESTROYED      = 1 << 4
+};
+
+// Coarse per-chunk simulation state for gameplay code (CPU readback, no GPU palette polling needed)
+enum class ChunkSimState : uint8_t {
+    STATIC    = 0, // Still part of the standing structure
+    FALLING   = 1, // Member of an awake rigid island
+    SLEEPING  = 2, // Member of a settled (sleeping) rigid island
+    DESTROYED = 3  // Demoted to visual debris or destroyed outright (no longer rendered/simulated)
 };
 
 // Classification used by the Editor 3D Gizmo and placement diagnostics:
@@ -382,14 +393,18 @@ struct DestructionEvent {
     enum Type : uint8_t {
         BOND_BROKEN = 0,
         STRESS_CREAK = 1,
-        ISLAND_DETACHED = 2,
-        IMPACT_SHATTER = 3
+        ISLAND_DETACHED = 2, // `chunks` = members of the new rigid island `island_index`
+        IMPACT_SHATTER = 3,
+        ISLAND_SLEPT = 4,    // `chunks` = members of island `island_index` that just came to rest
+        CHUNK_REMOVED = 5    // `chunks` = single chunk demoted to visual debris / destroyed
     };
     Type type = BOND_BROKEN;
     Vec3 pos{0, 0, 0};
     Vec3 normal{0, 1, 0};
     float intensity = 1.0f;
     DestructionMaterialType material = DestructionMaterialType::CONCRETE;
+    int32_t island_index = -1;
+    std::vector<uint32_t> chunks;
 };
 
 struct RaycastChunkHit {
@@ -429,6 +444,8 @@ struct StructuralDestructionConfig {
     float sleep_linear_threshold = 0.08f;
     float sleep_angular_threshold = 0.12f;
     float sleep_delay = 0.45f;
+    float wake_speed_threshold = 0.2f;         // Colliders slower than this never wake / kick resting rubble
+    float resting_roll_damping = 0.06f;        // Angular velocity lost per resting contact point (0 = round hulls roll freely)
     bool displace_interior_faces = true;       // Rough jagged rocky/splintered interior Voronoi surfaces
     bool enable_hinge_joints = true;           // Compliant breakable XPBD hinges for sagging/tipping overhangs
     bool enable_dynamic_static_crushing = true;// Falling islands collide with & crush intact static chunks below!
@@ -518,6 +535,19 @@ public:
         uint32_t cluster_id = 0
     );
 
+    // Chunk from an arbitrary point cloud (structure space). The convex hull drives rendering, raycasts,
+    // ground contact and inertia; the chunk frame is fitted to the hull's principal axes so slanted
+    // rafters / roof panels get a tight oriented box instead of a fat axis-aligned one.
+    // Returns UINT32_MAX when the points do not span a volume.
+    uint32_t add_convex_chunk(
+        const std::vector<Vec3>& points,
+        DestructionMaterialType material,
+        ChunkRole role = ChunkRole::STRUCTURAL,
+        uint16_t flags = CHUNK_NONE,
+        int32_t parent_chunk = -1,
+        uint32_t cluster_id = 0
+    );
+
     // Spawn a detached falling dynamic chunk immediately (used by live SDF cut-in-half splitting!)
     uint32_t spawn_detached_dynamic_chunk(
         const Vec3& local_pos,
@@ -541,7 +571,8 @@ public:
         float bond_strength_scale = 1.0f,
         uint32_t rng_seed = 1337u,
         uint32_t cluster_id = 0,
-        float bond_health = 1.0f
+        float bond_health = 1.0f,
+        const Quat& rot = Quat{} // Orientation of base_shape (cells, bonds and wood grain follow it)
     );
 
     uint32_t add_bond(
@@ -591,6 +622,27 @@ public:
         DamageType damage_type = DamageType::BLUNT
     );
     uint32_t ignite_at(const Vec3& local_center, float radius, float intensity = 0.85f);
+
+    // Blade cut: damages every bond whose contact patch is crossed by the blade.
+    // The blade is the quad (from, to, to + depth_vec, from + depth_vec); with a zero depth_vec it is
+    // just the segment from->to. Works on the standing structure and on already-falling islands.
+    // Each crossed bond loses `damage * damage_multiplier(material, damage_type)` health.
+    // `push_speed` (m/s) nudges freshly severed pieces along depth_vec. Returns newly broken bonds.
+    uint32_t apply_cut(
+        const Vec3& from,
+        const Vec3& to,
+        const Vec3& depth_vec,
+        float damage = 1.25f,
+        DamageType damage_type = DamageType::SLASH,
+        float push_speed = 0.0f
+    );
+
+    // Detach one chunk from everything it is bonded to and let it fall as its own rigid body.
+    bool release_chunk(uint32_t chunk_idx, const Vec3& initial_vel = {0, 0, 0});
+    // Remove one chunk outright (optionally bursting into Layer-2 visual debris); neighbours re-analyze.
+    bool destroy_chunk(uint32_t chunk_idx, bool spawn_debris = true);
+
+    ChunkSimState chunk_state(uint32_t chunk_idx) const;
 
     // Nearest non-destroyed chunk for gameplay attachment sockets (torches, chests, banners)
     int32_t find_nearest_chunk(const Vec3& local_pos, float max_dist = 2.0f) const;
@@ -715,6 +767,8 @@ private:
     void resolve_island_static_collisions_sat(float h);
     void resolve_island_pair_collisions_sat();
     void split_island_on_impact(uint32_t island_idx, const Vec3& hit_point, float impact_impulse);
+    // Re-derive rigid bodies for an island after bonds inside it broke or members were removed.
+    void resplit_island(uint32_t island_idx);
     uint32_t active_physical_island_count() const;
     float next_rand_signed();
 

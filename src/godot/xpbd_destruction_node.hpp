@@ -19,11 +19,17 @@
 #include <godot_cpp/variant/node_path.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
+#include <godot_cpp/variant/packed_int32_array.hpp>
+#include <godot_cpp/variant/packed_vector3_array.hpp>
+#include <godot_cpp/variant/quaternion.hpp>
+#include <godot_cpp/variant/transform3d.hpp>
+#include <godot_cpp/variant/typed_array.hpp>
 #include <godot_cpp/variant/rid.hpp>
 #include <godot_cpp/variant/vector2.hpp>
 #include <godot_cpp/variant/vector3.hpp>
 #include <godot_cpp/variant/vector4.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -215,6 +221,14 @@ public:
         FEATURE_ENABLED = 2
     };
 
+    // Per-chunk simulation state returned by get_chunk_state() / get_chunk_states()
+    enum ChunkState {
+        CHUNK_STATE_STATIC = 0,    // Standing with the structure
+        CHUNK_STATE_FALLING = 1,   // In an awake rigid body
+        CHUNK_STATE_SLEEPING = 2,  // In a rigid body that came to rest
+        CHUNK_STATE_DESTROYED = 3  // Demoted to visual debris / destroyed
+    };
+
     XPBDDestructibleStructure3D() = default;
     ~XPBDDestructibleStructure3D() override;
 
@@ -240,8 +254,28 @@ public:
         int material_type = 2,
         int chunk_role = 0,
         bool grounded = false,
+        int parent_chunk = -1,
+        const godot::Quaternion& local_rotation = godot::Quaternion()
+    );
+    // Chunk from a structure-local point cloud: its convex hull is used for rendering, raycasts,
+    // ground contact and inertia. Returns -1 when the points do not span a volume.
+    int add_convex_chunk(
+        const godot::PackedVector3Array& local_points,
+        int material_type = 2,
+        int chunk_role = 0,
+        bool grounded = false,
         int parent_chunk = -1
     );
+    // Manual bond between two chunks (call commit_chunks() or build_bonds_auto() afterwards). Returns -1 on failure.
+    int add_bond(
+        int chunk_a,
+        int chunk_b,
+        const godot::Vector3& local_contact_point,
+        float contact_area = 0.25f,
+        float strength_scale = 1.0f
+    );
+    // Finish manual authoring without generating automatic bonds: analyse + build render/physics resources.
+    void commit_chunks();
     int build_bonds_auto(float gap_tolerance = 0.06f, float strength_scale = 1.0f);
     int import_chunks_from_node(
         godot::Node3D* source_root,
@@ -347,6 +381,25 @@ public:
         int damage_type = DMG_BLUNT
     );
     int ignite_at(const godot::Vector3& world_center, float radius = 1.1f, float intensity = 0.85f);
+    // Blade cut along the quad (from, to, to + depth, from + depth): only bonds the blade crosses are hit.
+    int apply_cut(
+        const godot::Vector3& world_from,
+        const godot::Vector3& world_to,
+        const godot::Vector3& world_depth = godot::Vector3(),
+        float damage = 1.25f,
+        int damage_type = DMG_SLASH,
+        float push_speed = 0.0f
+    );
+    bool release_chunk(int chunk_id, const godot::Vector3& world_velocity = godot::Vector3());
+    bool destroy_chunk(int chunk_id, bool spawn_debris = true);
+
+    // CPU chunk state readback (no GPU palette polling needed)
+    int get_chunk_count() const { return solver_ ? static_cast<int>(solver_->chunks().size()) : 0; }
+    godot::TypedArray<godot::Transform3D> get_chunk_transforms(bool world_space = false) const;
+    godot::PackedInt32Array get_chunk_states() const;
+    godot::Transform3D get_chunk_transform(int chunk_id, bool world_space = false) const;
+    int get_chunk_state(int chunk_id) const;
+    int get_chunk_island(int chunk_id) const;
 
     // Gameplay attachment sockets (torches, chests, banners, traps ride intact/falling chunks & emit attachment_detached!)
     int attach_node_to_chunk(godot::Node3D* node, const godot::Vector3& world_anchor_pos);
@@ -581,6 +634,20 @@ public:
     void set_impact_trigger_speed(float s) { impact_trigger_speed_ = std::max(1.0f, s); }
     float get_impact_trigger_speed() const { return impact_trigger_speed_; }
 
+    // Colliders slower than this never wake / kick resting rubble (independent of impact_trigger_speed)
+    void set_wake_trigger_speed(float s) {
+        wake_trigger_speed_ = std::max(0.0f, s);
+        if (solver_) solver_->config().wake_speed_threshold = wake_trigger_speed_;
+    }
+    float get_wake_trigger_speed() const { return wake_trigger_speed_; }
+
+    // Spin lost per resting contact (0 lets wheels / round hulls roll freely)
+    void set_rolling_resistance(float r) {
+        rolling_resistance_ = std::clamp(r, 0.0f, 1.0f);
+        if (solver_) solver_->config().resting_roll_damping = rolling_resistance_;
+    }
+    float get_rolling_resistance() const { return rolling_resistance_; }
+
     void set_intact_node_path(const godot::NodePath& p) { intact_node_path_ = p; }
     godot::NodePath get_intact_node_path() const { return intact_node_path_; }
 
@@ -651,6 +718,8 @@ private:
     bool export_colliders_to_world_ = true;
     bool auto_collider_impacts_ = true;
     float impact_trigger_speed_ = 4.5f;
+    float wake_trigger_speed_ = 0.2f;
+    float rolling_resistance_ = 0.06f;
     float load_scale_ = 1.0f;
     bool was_intact_ = true;
 
@@ -829,3 +898,4 @@ VARIANT_ENUM_CAST(xpbd::XPBDDestructibleStructure3D::MaterialType);
 VARIANT_ENUM_CAST(xpbd::XPBDDestructibleStructure3D::DamageKind);
 VARIANT_ENUM_CAST(xpbd::XPBDDestructibleStructure3D::QualityOverride);
 VARIANT_ENUM_CAST(xpbd::XPBDDestructibleStructure3D::FeatureToggle);
+VARIANT_ENUM_CAST(xpbd::XPBDDestructibleStructure3D::ChunkState);

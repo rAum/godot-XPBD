@@ -79,6 +79,53 @@ if hit.hit and hit.damage_hint > 15.0:
 - **AI Navigation:** Connect `navigation_dirty(world_bounds: AABB)` to trigger `NavigationRegion3D.bake_navigation_mesh()`.
 - **Save/Load & Multiplayer Delta (~53 bytes):** `var bytes := structure.serialize_destruction_state()` / `structure.apply_destruction_state(bytes)`.
 
+### Reading Chunk State on the CPU (No GPU Palette Readback)
+Chunk transforms live in the solver; read them directly instead of pulling the palette texture off the GPU:
+
+```gdscript
+var xforms: Array[Transform3D] = structure.get_chunk_transforms()      # structure-local; pass true for world space
+var states: PackedInt32Array = structure.get_chunk_states()            # CHUNK_STATE_STATIC / FALLING / SLEEPING / DESTROYED
+var one := structure.get_chunk_transform(chunk_id, true)               # single chunk, world space
+var body := structure.get_chunk_island(chunk_id)                       # rigid-body id, -1 while standing
+
+structure.chunks_released.connect(func(chunk_ids: PackedInt32Array, island_id: int): ...)  # chunks let go as one rigid body
+structure.island_slept.connect(func(island_id: int, chunk_ids: PackedInt32Array): ...)     # that body came to rest
+structure.chunk_removed.connect(func(chunk_id: int): ...)                                  # demoted to visual debris / destroyed
+```
+
+`chunks_released` fires every time a new rigid body forms, so it also fires when a falling body breaks apart again (the chunks get a new `island_id`). `island_detached(world_pos, intensity)` is unchanged.
+
+### Blade Cuts, Releasing & Destroying Single Chunks
+```gdscript
+# Sabre swing: the blade is the quad (from, to, to + depth, from + depth). Only bonds whose contact
+# patch the blade actually crosses are hit, on standing structures and on pieces already in the air.
+structure.apply_cut(hilt_pos, tip_pos, swing_dir * 0.4, 1.25, XPBDDestructibleStructure3D.DMG_SLASH, 1.5)
+
+structure.release_chunk(chunk_id, Vector3(0, 1, 0))  # break its bonds, let it fall as its own body
+structure.destroy_chunk(chunk_id)                    # remove it (pass false to skip the debris burst)
+```
+
+Each crossed bond loses `damage x material multiplier` health, so one default `DMG_SLASH` swing cuts wood but stone needs about eight. `apply_cut` breaks joints between chunks; it does not split a chunk in two. Pass a zero `world_depth` to cut along the bare segment.
+
+### Hand-Authored Structures: Rotated & Convex Chunks, Manual Bonds
+```gdscript
+var plate := structure.add_chunk(Vector3(0, 0.1, 0), Vector3(0.3, 0.1, 0.3), MAT_TIMBER_LOG, 0, true)
+# Slanted rafter: an oriented box instead of a fat axis-aligned one
+var rafter := structure.add_chunk(center, Vector3(1.0, 0.05, 0.1), MAT_TIMBER_LOG, 0, false, -1, Quaternion(Vector3.BACK, PI / 4))
+# Any convex piece from its points (wheel, wedge, roof panel): hull drives rendering, ground contact and inertia
+var wheel := structure.add_convex_chunk(rim_points, MAT_WOOD)
+
+structure.add_bond(plate, rafter, contact_point)   # optional manual joints
+structure.build_bonds_auto(0.06)                   # or commit_chunks() to keep only your manual bonds
+```
+
+- `build_bonds_auto` bonds rotated / convex / Voronoi chunks only where their hulls share a real contact patch (within `gap_tolerance`); overlapping bounding boxes are no longer enough. Pairs of plain axis-aligned boxes behave as before. **Re-bake `.xpbd_dest` assets** to pick this up: baked files store their bonds.
+- `import_chunks_from_node` now keeps each `MeshInstance3D`'s rotation, so slanted kitbash parts (rafters, braces) become tight oriented pieces.
+- Falling bodies use the exact hull inertia and a principal-axis frame, so slanted pieces tumble and land on their real shape.
+- Set `rolling_resistance = 0.0` to let wheels and other round hulls roll (default `0.06` settles rubble quickly). Body-vs-body and body-vs-structure contacts still use each chunk's oriented box.
+- `wake_trigger_speed` (default `0.2 m/s`) is the collider speed below which resting rubble is never woken or kicked; it is independent of `impact_trigger_speed`. Raise it so a character walking past does not disturb settled pieces.
+- Fire pacing is per material: `set_material_properties(MAT_WOOD, {"fire_spread_rate": 0.42, "fire_bond_burn_rate": 0.58})`.
+
 ---
 
 ## 4. Full Look Configurability, `.tres` Presets & Custom Shaders
