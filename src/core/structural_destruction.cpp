@@ -401,6 +401,114 @@ bool sat_obb_obb(
     return true;
 }
 
+// Narrow the OBB contact down to the chunks' real convex hulls (wheels, wedges, Voronoi cells).
+// Tests every face plane of both hulls: a separating face rejects the contact outright, otherwise the
+// shallowest face replaces the OBB axis when it is shallower. Plain boxes keep the OBB result as is.
+// `n` points from A to B. Returns false when the hulls do not actually touch.
+bool refine_contact_with_hulls(
+    const DestructibleChunk& a, const Vec3& pa, const Quat& qa,
+    const DestructibleChunk& b, const Vec3& pb, const Quat& qb,
+    Vec3& n, float& pen, Vec3& contact_pt
+) {
+    const auto& ga = a.geometry;
+    const auto& gb = b.geometry;
+    if (ga.faces.empty() || gb.faces.empty() || ga.unique_verts.size() < 4u || gb.unique_verts.size() < 4u) return true;
+    const bool box_a = ga.faces.size() == 6u && ga.unique_verts.size() == 8u;
+    const bool box_b = gb.faces.size() == 6u && gb.unique_verts.size() == 8u;
+    if (box_a && box_b) return true;
+
+    float best_pen = 1e30f;
+    Vec3 best_n = n;
+    Vec3 best_pt = contact_pt;
+    // Faces of `ref` against the vertices of `inc`; sign = +1 when ref is A (normal already points A->B)
+    auto scan = [&](const ConvexPolyhedron& ref, const Vec3& pr, const Quat& qr,
+                    const ConvexPolyhedron& inc, const Vec3& pi, const Quat& qi, float sign) -> bool {
+        for (const auto& f : ref.faces) {
+            if (f.verts.empty()) continue;
+            Vec3 nw = qr.rotate(f.normal);
+            float dw = nw.dot(pr + qr.rotate(f.verts[0]));
+            Vec3 nl = qi.inv_rotate(nw);
+            float dl = dw - nw.dot(pi);
+            float min_sd = 1e30f;
+            Vec3 deep{0, 0, 0};
+            for (const auto& v : inc.unique_verts) {
+                float sd = nl.dot(v) - dl;
+                if (sd < min_sd) { min_sd = sd; deep = v; }
+            }
+            if (min_sd > 0.0f) return false; // this face separates the hulls
+            if (-min_sd < best_pen) {
+                best_pen = -min_sd;
+                best_n = nw * sign;
+                best_pt = pi + qi.rotate(deep) + nw * (0.5f * best_pen);
+            }
+        }
+        return true;
+    };
+    if (!scan(ga, pa, qa, gb, pb, qb, 1.0f)) return false;
+    if (!scan(gb, pb, qb, ga, pa, qa, -1.0f)) return false;
+
+    // Edge x edge axes: without them two hulls that pass corner to corner (a diamond beside a pillar)
+    // still report a face contact. Edge directions are deduplicated; very faceted pairs skip this stage.
+    constexpr int MAX_DIRS = 12;
+    Vec3 dirs_a[MAX_DIRS], dirs_b[MAX_DIRS];
+    auto collect_dirs = [](const ConvexPolyhedron& g, const Quat& q, Vec3* out) -> int {
+        int count = 0;
+        for (const auto& f : g.faces) {
+            const size_t nv = f.verts.size();
+            for (size_t i = 0; i < nv; ++i) {
+                Vec3 e = f.verts[(i + 1) % nv] - f.verts[i];
+                float len = e.length();
+                if (len < 1e-5f) continue;
+                e = e * (1.0f / len);
+                bool dup = false;
+                for (int k = 0; k < count && !dup; ++k) dup = std::abs(out[k].dot(e)) > 0.999f;
+                if (dup) continue;
+                if (count == MAX_DIRS) return -1;
+                out[count++] = e;
+            }
+        }
+        for (int k = 0; k < count; ++k) out[k] = q.rotate(out[k]);
+        return count;
+    };
+    const int na = collect_dirs(ga, qa, dirs_a);
+    const int nb = na > 0 ? collect_dirs(gb, qb, dirs_b) : -1;
+    if (na > 0 && nb > 0 && na * nb <= 36) {
+        const Vec3 delta = pb - pa;
+        for (int i = 0; i < na; ++i) {
+            for (int j = 0; j < nb; ++j) {
+                Vec3 axis = dirs_a[i].cross(dirs_b[j]);
+                float len = axis.length();
+                if (len < 1e-4f) continue;
+                axis = axis * (1.0f / len);
+                if (axis.dot(delta) < 0.0f) axis = axis * -1.0f;
+                Vec3 la = qa.inv_rotate(axis);
+                Vec3 lb = qb.inv_rotate(axis);
+                float max_a = -1e30f, min_b = 1e30f;
+                Vec3 deep{0, 0, 0};
+                for (const auto& v : ga.unique_verts) max_a = std::max(max_a, la.dot(v));
+                for (const auto& v : gb.unique_verts) {
+                    float d = lb.dot(v);
+                    if (d < min_b) { min_b = d; deep = v; }
+                }
+                float overlap = (max_a + axis.dot(pa)) - (min_b + axis.dot(pb));
+                if (overlap < 0.0f) return false;
+                // Slight bias toward face contacts: they give steadier resting normals
+                if (overlap < best_pen * 0.95f) {
+                    best_pen = overlap;
+                    best_n = axis;
+                    best_pt = pb + qb.rotate(deep) + axis * (0.5f * overlap);
+                }
+            }
+        }
+    }
+    if (best_pen < pen) {
+        pen = best_pen;
+        n = best_n;
+        contact_pt = best_pt;
+    }
+    return true;
+}
+
 } // namespace
 
 void StructuralDestructionSolver::clear() {
@@ -3269,6 +3377,9 @@ void StructuralDestructionSolver::resolve_island_static_collisions_sat(float /*h
                 if (!sat_obb_obb(dp, dr, dc.half_extents, sc.pos, sc.rot, sc.half_extents, n, pen, contact_pt)) {
                     continue;
                 }
+                if (!refine_contact_with_hulls(dc, dp, dr, sc, sc.pos, sc.rot, n, pen, contact_pt)) {
+                    continue;
+                }
 
                 // Push dynamic island away from static chunk along -n (clamped to prevent ejection!)
                 Vec3 push_n = -n;
@@ -3354,6 +3465,9 @@ void StructuralDestructionSolver::resolve_island_pair_collisions_sat() {
                     float pen = 0.0f;
                     Vec3 contact_pt{0, 0, 0};
                     if (!sat_obb_obb(pa, ra_q, ca.half_extents, pb, rb_q, cb.half_extents, n, pen, contact_pt)) {
+                        continue;
+                    }
+                    if (!refine_contact_with_hulls(ca, pa, ra_q, cb, pb, rb_q, n, pen, contact_pt)) {
                         continue;
                     }
 

@@ -1115,6 +1115,48 @@ static void test_rotated_and_convex_chunks_contact_bonds_and_rolling() {
                 solver.bonds().size(), wheel_x, wheel_spin, box_x, box_spin);
 }
 
+static void test_body_contact_uses_convex_hull_not_bounding_box() {
+    // A diamond (octahedron, r = 0.5) falls past a fixed block that sits in the corner of the diamond's
+    // bounding box but outside its hull (|x| + |z| = 0.6 at the nearest block edge): it must not be deflected
+    StructuralDestructionSolver solver;
+    uint32_t diamond = solver.add_convex_chunk(
+        {{0.5f, 3.0f, 0.0f}, {-0.5f, 3.0f, 0.0f}, {0.0f, 3.5f, 0.0f}, {0.0f, 2.5f, 0.0f}, {0.0f, 3.0f, 0.5f}, {0.0f, 3.0f, -0.5f}},
+        DestructionMaterialType::STONE);
+    CHECK(diamond != UINT32_MAX);
+    solver.add_chunk({0.55f, 1.5f, 0.55f}, Quat{}, {0.25f, 0.25f, 0.25f}, DestructionMaterialType::STONE,
+                     ChunkRole::STRUCTURAL, CHUNK_GROUNDED);
+    solver.analyze_structure();
+    solver.release_chunk(diamond, {0.0f, 0.0f, 0.0f});
+    float drift = -1.0f;
+    for (int f = 0; f < 240; ++f) {
+        solver.step(1.0f / 60.0f);
+        const Vec3& p = solver.chunks()[diamond].pos;
+        if (p.y < 0.9f) { drift = std::sqrt(p.x * p.x + p.z * p.z); break; }
+    }
+    CHECK(drift >= 0.0f);
+    CHECK(drift < 0.02f);
+
+    // Moved under the block's edge line the hulls do meet, and the diamond is stopped or pushed aside
+    StructuralDestructionSolver hit;
+    uint32_t d2 = hit.add_convex_chunk(
+        {{0.5f, 3.0f, 0.0f}, {-0.5f, 3.0f, 0.0f}, {0.0f, 3.5f, 0.0f}, {0.0f, 2.5f, 0.0f}, {0.0f, 3.0f, 0.5f}, {0.0f, 3.0f, -0.5f}},
+        DestructionMaterialType::STONE);
+    hit.add_chunk({0.45f, 1.5f, 0.0f}, Quat{}, {0.25f, 0.25f, 0.25f}, DestructionMaterialType::STONE,
+                  ChunkRole::STRUCTURAL, CHUNK_GROUNDED);
+    hit.analyze_structure();
+    hit.release_chunk(d2, {0.0f, 0.0f, 0.0f});
+    float hit_drift = 0.0f;
+    for (int f = 0; f < 240; ++f) {
+        hit.step(1.0f / 60.0f);
+        const Vec3& p = hit.chunks()[d2].pos;
+        hit_drift = std::max(hit_drift, std::sqrt(p.x * p.x + p.z * p.z));
+        if (p.y < 0.9f) break;
+    }
+    CHECK(hit_drift > 0.05f);
+
+    std::printf("[PASS] test_body_contact_uses_convex_hull_not_bounding_box (miss_drift=%.4f, hit_drift=%.2f)\n", drift, hit_drift);
+}
+
 static void test_resting_pieces_settle_and_sleep() {
     // Severed post segments (one may end up balanced on the other) and a tipped-over wheel with zero
     // rolling resistance must all come to rest and report it, instead of creeping / wobbling forever
@@ -1259,6 +1301,7 @@ int main() {
     test_wake_threshold_and_fire_rate_parameters();
     test_resting_pieces_settle_and_sleep();
     test_state_roundtrip_restores_removed_chunks_and_rubble_poses();
+    test_body_contact_uses_convex_hull_not_bounding_box();
     std::printf("ALL SOTA STRUCTURAL DESTRUCTION TESTS PASSED!\n");
     return 0;
 }
