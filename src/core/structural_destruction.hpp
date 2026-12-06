@@ -343,6 +343,13 @@ struct DynamicIsland {
     float age = 0.0f;
     bool alive = true;
 
+    // "Going nowhere" window: a body that wobbles in place (stacked on other rubble, rocking on an edge)
+    // never drops below the velocity thresholds, so it is also put to sleep when its net displacement
+    // over a whole window stays negligible.
+    Vec3 settle_ref_pos{0, 0, 0};
+    Quat settle_ref_rot{0, 0, 0, 1};
+    float settle_timer = -1.0f; // < 0: reference pose not captured yet
+
     std::vector<uint32_t> chunks;
 };
 
@@ -444,6 +451,7 @@ struct StructuralDestructionConfig {
     float sleep_linear_threshold = 0.08f;
     float sleep_angular_threshold = 0.12f;
     float sleep_delay = 0.45f;
+    float settle_window = 1.5f;                // Seconds of negligible net movement after which a wobbling body sleeps
     float wake_speed_threshold = 0.2f;         // Colliders slower than this never wake / kick resting rubble
     float resting_roll_damping = 0.06f;        // Angular velocity lost per resting contact point (0 = round hulls roll freely)
     bool displace_interior_faces = true;       // Rough jagged rocky/splintered interior Voronoi surfaces
@@ -647,7 +655,9 @@ public:
     // Nearest non-destroyed chunk for gameplay attachment sockets (torches, chests, banners)
     int32_t find_nearest_chunk(const Vec3& local_pos, float max_dist = 2.0f) const;
 
-    // Compact binary delta serialization for Save/Load & Multiplayer replication!
+    // Compact binary delta serialization for Save/Load & Multiplayer replication.
+    // Stores broken bonds, burn, removed chunks, grounded flags and one pose per rigid body (so settled
+    // rubble comes back where it lay). Velocities are not stored. Apply onto a freshly built structure.
     std::vector<uint8_t> serialize_state() const;
     bool deserialize_state(const uint8_t* data, size_t len);
 

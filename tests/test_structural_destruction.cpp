@@ -1115,6 +1115,86 @@ static void test_rotated_and_convex_chunks_contact_bonds_and_rolling() {
                 solver.bonds().size(), wheel_x, wheel_spin, box_x, box_spin);
 }
 
+static void test_resting_pieces_settle_and_sleep() {
+    // Severed post segments (one may end up balanced on the other) and a tipped-over wheel with zero
+    // rolling resistance must all come to rest and report it, instead of creeping / wobbling forever
+    StructuralDestructionSolver solver;
+    build_post(solver, DestructionMaterialType::WOOD, 5);
+    CHECK(solver.apply_cut({-0.5f, 1.2f, -0.5f}, {-0.5f, 1.2f, 0.5f}, {1.0f, 0.0f, 0.0f}, 1.25f, DamageType::SLASH, 1.0f) == 1u);
+    int post_frames = -1;
+    for (int f = 0; f < 900; ++f) {
+        solver.step(1.0f / 60.0f);
+        if (solver.chunk_state(3) == ChunkSimState::SLEEPING && solver.chunk_state(4) == ChunkSimState::SLEEPING) { post_frames = f; break; }
+    }
+    CHECK(post_frames >= 0);
+    CHECK(solver.stats().active_physical_islands == 0u);
+
+    StructuralDestructionSolver ws;
+    ws.config().resting_roll_damping = 0.0f;
+    std::vector<Vec3> rim;
+    for (int k = 0; k < 24; ++k) {
+        float a = 6.2831853f * static_cast<float>(k) / 24.0f;
+        rim.push_back({0.4f * std::cos(a), 0.4f + 0.4f * std::sin(a), -0.08f});
+        rim.push_back({0.4f * std::cos(a), 0.4f + 0.4f * std::sin(a), 0.08f});
+    }
+    uint32_t wheel = ws.add_convex_chunk(rim, DestructionMaterialType::WOOD);
+    ws.analyze_structure();
+    ws.release_chunk(wheel, {3.0f, 0.0f, 0.0f});
+    int wheel_frames = -1;
+    for (int f = 0; f < 900; ++f) {
+        ws.step(1.0f / 60.0f);
+        if (ws.chunk_state(wheel) == ChunkSimState::SLEEPING) { wheel_frames = f; break; }
+    }
+    CHECK(wheel_frames >= 0);
+
+    std::printf("[PASS] test_resting_pieces_settle_and_sleep (post_frames=%d, wheel_frames=%d)\n", post_frames, wheel_frames);
+}
+
+static void test_state_roundtrip_restores_removed_chunks_and_rubble_poses() {
+    StructuralDestructionSolver src;
+    build_post(src, DestructionMaterialType::WOOD, 5);
+    src.apply_cut({-0.5f, 1.2f, -0.5f}, {-0.5f, 1.2f, 0.5f}, {1.0f, 0.0f, 0.0f}, 1.25f, DamageType::SLASH, 1.0f);
+    for (int f = 0; f < 900; ++f) src.step(1.0f / 60.0f);
+    CHECK(src.destroy_chunk(1, false)); // chunk 2 above it starts falling
+    for (int f = 0; f < 20; ++f) src.step(1.0f / 60.0f);
+    CHECK(src.chunk_state(3) == ChunkSimState::SLEEPING);
+    CHECK(src.chunk_state(2) == ChunkSimState::FALLING);
+
+    std::vector<uint8_t> blob = src.serialize_state();
+    StructuralDestructionSolver dst;
+    build_post(dst, DestructionMaterialType::WOOD, 5);
+    CHECK(dst.deserialize_state(blob.data(), blob.size()));
+
+    float max_pos_err = 0.0f;
+    for (uint32_t i = 0; i < 5; ++i) {
+        CHECK(dst.chunk_state(i) == src.chunk_state(i));
+        if (src.chunk_state(i) == ChunkSimState::DESTROYED) continue;
+        max_pos_err = std::max(max_pos_err, (dst.chunks()[i].pos - src.chunks()[i].pos).length());
+        Vec3 up_src = src.chunks()[i].rot.rotate({0, 1, 0});
+        Vec3 up_dst = dst.chunks()[i].rot.rotate({0, 1, 0});
+        CHECK(up_src.dot(up_dst) > 0.999f);
+    }
+    CHECK(max_pos_err < 0.01f);
+    CHECK(dst.stats().broken_bonds == src.stats().broken_bonds);
+    std::vector<DebrisSpawnRequest> debris;
+    dst.drain_debris_requests(debris);
+    CHECK(debris.empty()); // loading must not replay debris bursts
+
+    // Truncated and foreign blobs are rejected; the old bonds-only format still loads
+    CHECK(!dst.deserialize_state(blob.data(), blob.size() - 1));
+    std::vector<uint8_t> bad = blob;
+    bad[3] = '9';
+    CHECK(!dst.deserialize_state(bad.data(), bad.size()));
+    StructuralDestructionSolver legacy;
+    build_post(legacy, DestructionMaterialType::WOOD, 5);
+    std::vector<uint8_t> v1 = {'X', 'D', 'S', '1', 5, 0, 0, 0, 4, 0, 0, 0, 0x04, 0, 0, 0, 0, 0};
+    CHECK(legacy.deserialize_state(v1.data(), v1.size()));
+    CHECK(legacy.stats().broken_bonds == 1u);
+    CHECK(legacy.chunk_state(3) == ChunkSimState::FALLING);
+
+    std::printf("[PASS] test_state_roundtrip_restores_removed_chunks_and_rubble_poses (bytes=%zu, max_pos_err=%.4f)\n", blob.size(), max_pos_err);
+}
+
 static void test_wake_threshold_and_fire_rate_parameters() {
     // A slow passer-by wakes settled rubble by default, but not once the wake threshold is raised
     auto passer_by_wakes = [](float wake_threshold) {
@@ -1177,6 +1257,8 @@ int main() {
     test_blade_cut_severs_only_crossed_bonds();
     test_rotated_and_convex_chunks_contact_bonds_and_rolling();
     test_wake_threshold_and_fire_rate_parameters();
+    test_resting_pieces_settle_and_sleep();
+    test_state_roundtrip_restores_removed_chunks_and_rubble_poses();
     std::printf("ALL SOTA STRUCTURAL DESTRUCTION TESTS PASSED!\n");
     return 0;
 }

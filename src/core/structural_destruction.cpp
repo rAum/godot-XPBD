@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <queue>
 #include <set>
 #include <tuple>
+#include <utility>
 
 namespace xpbd {
 
@@ -2042,12 +2044,26 @@ int32_t StructuralDestructionSolver::find_nearest_chunk(const Vec3& local_pos, f
     return best;
 }
 
+// State blob layout ("XDS2"):
+//   [0..3] magic, [4..7] chunk count, [8..11] bond count
+//   broken-bond bitset, one burn byte per chunk, one state byte per chunk,
+//   then one 20-byte pose (float pos[3] + int16 quat[4]) per rigid body, stored at its lowest chunk index.
+// "XDS1" blobs (bonds + burn only) are still accepted.
+namespace {
+constexpr uint8_t kStateRemoved  = 0x01;
+constexpr uint8_t kStateDynamic  = 0x02;
+constexpr uint8_t kStateSleeping = 0x04;
+constexpr uint8_t kStateGrounded = 0x08;
+constexpr uint8_t kStateHasPose  = 0x10;
+constexpr size_t kPoseBytes = 20u;
+} // namespace
+
 std::vector<uint8_t> StructuralDestructionSolver::serialize_state() const {
     const uint32_t nc = static_cast<uint32_t>(chunks_.size());
     const uint32_t nb = static_cast<uint32_t>(bonds_.size());
     const size_t bitset_bytes = (nb + 7u) / 8u;
-    std::vector<uint8_t> out(12u + bitset_bytes + nc, 0u);
-    out[0] = 'X'; out[1] = 'D'; out[2] = 'S'; out[3] = '1';
+    std::vector<uint8_t> out(12u + bitset_bytes + 2u * nc, 0u);
+    out[0] = 'X'; out[1] = 'D'; out[2] = 'S'; out[3] = '2';
     std::memcpy(out.data() + 4, &nc, 4);
     std::memcpy(out.data() + 8, &nb, 4);
 
@@ -2058,23 +2074,69 @@ std::vector<uint8_t> StructuralDestructionSolver::serialize_state() const {
         }
     }
     uint8_t* burns = bits + bitset_bytes;
+    uint8_t* states = burns + nc;
+    std::vector<uint8_t> island_written(islands_.size(), 0);
+    std::vector<uint32_t> pose_chunks;
     for (uint32_t i = 0; i < nc; ++i) {
-        burns[i] = static_cast<uint8_t>(std::clamp(chunks_[i].burn_intensity * 255.0f, 0.0f, 255.0f));
+        const auto& ch = chunks_[i];
+        burns[i] = static_cast<uint8_t>(std::clamp(ch.burn_intensity * 255.0f, 0.0f, 255.0f));
+        uint8_t st = 0;
+        if (ch.flags & (CHUNK_DEMOTED | CHUNK_DESTROYED)) st |= kStateRemoved;
+        if (ch.flags & CHUNK_GROUNDED) st |= kStateGrounded;
+        if ((ch.flags & CHUNK_DYNAMIC) && ch.island_index >= 0 && ch.island_index < static_cast<int32_t>(islands_.size())) {
+            const auto& isl = islands_[static_cast<size_t>(ch.island_index)];
+            st |= kStateDynamic;
+            if (isl.sleeping) st |= kStateSleeping;
+            if (!island_written[static_cast<size_t>(ch.island_index)]) {
+                island_written[static_cast<size_t>(ch.island_index)] = 1;
+                st |= kStateHasPose;
+                pose_chunks.push_back(i);
+            }
+        }
+        states[i] = st;
+    }
+
+    const size_t pose_base = out.size();
+    out.resize(pose_base + pose_chunks.size() * kPoseBytes);
+    for (size_t k = 0; k < pose_chunks.size(); ++k) {
+        const auto& ch = chunks_[pose_chunks[k]];
+        uint8_t* dst = out.data() + pose_base + k * kPoseBytes;
+        const float p[3] = {ch.pos.x, ch.pos.y, ch.pos.z};
+        std::memcpy(dst, p, 12);
+        Quat q = ch.rot.normalized();
+        const int16_t qi[4] = {
+            static_cast<int16_t>(std::lround(std::clamp(q.x, -1.0f, 1.0f) * 32767.0f)),
+            static_cast<int16_t>(std::lround(std::clamp(q.y, -1.0f, 1.0f) * 32767.0f)),
+            static_cast<int16_t>(std::lround(std::clamp(q.z, -1.0f, 1.0f) * 32767.0f)),
+            static_cast<int16_t>(std::lround(std::clamp(q.w, -1.0f, 1.0f) * 32767.0f))
+        };
+        std::memcpy(dst + 12, qi, 8);
     }
     return out;
 }
 
 bool StructuralDestructionSolver::deserialize_state(const uint8_t* data, size_t len) {
     if (!data || len < 12u) return false;
-    if (data[0] != 'X' || data[1] != 'D' || data[2] != 'S' || data[3] != '1') return false;
+    if (data[0] != 'X' || data[1] != 'D' || data[2] != 'S' || (data[3] != '1' && data[3] != '2')) return false;
+    const bool v2 = (data[3] == '2');
     uint32_t nc = 0, nb = 0;
     std::memcpy(&nc, data + 4, 4);
     std::memcpy(&nb, data + 8, 4);
     if (nc != chunks_.size() || nb != bonds_.size()) return false;
     const size_t bitset_bytes = (nb + 7u) / 8u;
-    if (len < 12u + bitset_bytes + nc) return false;
+    const size_t fixed_len = 12u + bitset_bytes + (v2 ? 2u : 1u) * static_cast<size_t>(nc);
+    if (len < fixed_len) return false;
 
     const uint8_t* bits = data + 12;
+    const uint8_t* burns = bits + bitset_bytes;
+    const uint8_t* states = v2 ? (burns + nc) : nullptr;
+    const uint8_t* poses = data + fixed_len;
+    if (v2) {
+        size_t pose_count = 0;
+        for (uint32_t i = 0; i < nc; ++i) if (states[i] & kStateHasPose) ++pose_count;
+        if (len < fixed_len + pose_count * kPoseBytes) return false;
+    }
+
     uint32_t broken_any = 0;
     for (uint32_t i = 0; i < nb; ++i) {
         bool br = (bits[i >> 3] & static_cast<uint8_t>(1u << (i & 7u))) != 0;
@@ -2084,15 +2146,73 @@ bool StructuralDestructionSolver::deserialize_state(const uint8_t* data, size_t 
             ++broken_any;
         }
     }
-    const uint8_t* burns = bits + bitset_bytes;
+    bool changed = broken_any > 0;
     for (uint32_t i = 0; i < nc; ++i) {
-        chunks_[i].burn_intensity = static_cast<float>(burns[i]) / 255.0f;
+        auto& ch = chunks_[i];
+        ch.burn_intensity = static_cast<float>(burns[i]) / 255.0f;
+        if (!v2) continue;
+        const uint8_t st = states[i];
+        if ((st & kStateRemoved) && !(ch.flags & (CHUNK_DEMOTED | CHUNK_DESTROYED))) {
+            ch.flags |= CHUNK_DEMOTED | CHUNK_DESTROYED;
+            ch.flags &= ~CHUNK_DYNAMIC;
+            ch.island_index = -1;
+            changed = true;
+        }
+        const bool grounded = (st & kStateGrounded) != 0;
+        if (grounded != ((ch.flags & CHUNK_GROUNDED) != 0)) {
+            ch.flags = grounded ? (ch.flags | CHUNK_GROUNDED) : (ch.flags & ~CHUNK_GROUNDED);
+            changed = true;
+        }
     }
-    if (broken_any > 0) {
-        intact_ = false;
-        graph_dirty_ = true;
-        analyze_structure();
-    } else {
+    if (!changed) {
+        refresh_stats_counts();
+        return true;
+    }
+
+    intact_ = false;
+    graph_dirty_ = true;
+    // Every saved rigid body must come back as a body: lift the active-island budget while rebuilding,
+    // and drop the debris bursts the rebuild would otherwise replay.
+    const uint32_t saved_cap = config_.max_active_physical_islands;
+    const size_t debris_before = pending_debris_.size();
+    config_.max_active_physical_islands = UINT32_MAX;
+    analyze_structure();
+    config_.max_active_physical_islands = saved_cap;
+    pending_debris_.resize(std::min(pending_debris_.size(), debris_before));
+
+    if (v2) {
+        size_t pose_k = 0;
+        for (uint32_t i = 0; i < nc; ++i) {
+            if (!(states[i] & kStateHasPose)) continue;
+            const uint8_t* src = poses + (pose_k++) * kPoseBytes;
+            const auto& ch = chunks_[i];
+            if (ch.island_index < 0 || ch.island_index >= static_cast<int32_t>(islands_.size())) continue;
+            float p[3];
+            int16_t qi[4];
+            std::memcpy(p, src, 12);
+            std::memcpy(qi, src + 12, 8);
+            Vec3 saved_pos{p[0], p[1], p[2]};
+            Quat saved_rot = Quat{qi[0] / 32767.0f, qi[1] / 32767.0f, qi[2] / 32767.0f, qi[3] / 32767.0f}.normalized();
+            if (!saved_pos.is_finite()) continue;
+
+            auto& isl = islands_[static_cast<size_t>(ch.island_index)];
+            isl.rot = (saved_rot * ch.island_local_rot.conjugate()).normalized();
+            isl.pos = saved_pos - isl.rot.rotate(ch.island_local_pos);
+            isl.prev_rot = isl.rot;
+            isl.prev_pos = isl.pos;
+            isl.vel = {0, 0, 0};
+            isl.ang_vel = {0, 0, 0};
+            isl.sleeping = (states[i] & kStateSleeping) != 0;
+            isl.sleep_timer = 0.0f;
+            isl.settle_timer = -1.0f;
+            for (uint32_t ci : isl.chunks) {
+                auto& mc = chunks_[ci];
+                mc.pos = isl.pos + isl.rot.rotate(mc.island_local_pos);
+                mc.rot = (isl.rot * mc.island_local_rot).normalized();
+            }
+        }
+        update_visual_riders();
+        update_rebar_stubs();
         refresh_stats_counts();
     }
     return true;
@@ -2924,6 +3044,23 @@ void StructuralDestructionSolver::resolve_island_world_collisions(
     float& out_max_impulse,
     Vec3& out_hit_point
 ) {
+    // Contacts are gathered first and their velocities solved together afterwards (a few symmetric
+    // sweeps with accumulated impulses). Solving each corner once, in order, leaves a body resting on
+    // several points with a residual spin/drift every substep, so it creeps and never settles.
+    struct WorldContact {
+        Vec3 r;
+        Vec3 n;
+        Vec3 col_vel;
+        float fric = 0.5f;
+        float rest = 0.0f;
+        float vn0 = 0.0f;
+        float jn_acc = 0.0f;
+        float jt_acc = 0.0f;
+    };
+    constexpr size_t kMaxContacts = 96;
+    WorldContact contacts[kMaxContacts];
+    size_t contact_count = 0;
+
     auto resolve_point = [&](const Vec3& pt, const Vec3& normal, float pen, float col_fric, float col_rest, const Vec3& col_vel) {
         if (pen <= 0.0f) return;
         Vec3 r = pt - isl.pos;
@@ -2942,37 +3079,74 @@ void StructuralDestructionSolver::resolve_island_world_collisions(
             isl.rot = isl.rot.normalized();
         }
 
-        Vec3 v_pt = (isl.vel + isl.ang_vel.cross(r)) - col_vel;
-        float vn = v_pt.dot(normal);
-        if (vn < 0.0f) {
-            float e = (vn < -1.2f) ? std::max(isl.restitution, col_rest) : 0.0f;
-            float j_n = -(1.0f + e) * vn / w_eff;
-            Vec3 imp_n = normal * j_n;
-            isl.vel += imp_n * isl.inv_mass;
-            isl.ang_vel += world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, r.cross(imp_n));
+        if (contact_count < kMaxContacts) {
+            WorldContact& c = contacts[contact_count++];
+            c.r = r;
+            c.n = normal;
+            c.col_vel = col_vel;
+            c.fric = col_fric;
+            c.rest = col_rest;
+        }
+    };
 
-            // Accumulate total slam impulse across all contacting corners (so heavy falling floors shatter on touchdown!)
-            out_max_impulse += j_n;
-            if (j_n > 0.0f) {
-                out_hit_point = pt;
-            }
+    auto solve_contact_velocities = [&]() {
+        if (contact_count == 0) return;
+        for (size_t k = 0; k < contact_count; ++k) {
+            WorldContact& c = contacts[k];
+            c.vn0 = ((isl.vel + isl.ang_vel.cross(c.r)) - c.col_vel).dot(c.n);
+        }
+        constexpr int kSweeps = 4;
+        for (int sweep = 0; sweep < kSweeps; ++sweep) {
+            for (size_t step_k = 0; step_k < contact_count; ++step_k) {
+                WorldContact& c = contacts[(sweep & 1) ? (contact_count - 1 - step_k) : step_k];
+                Vec3 r_cross_n = c.r.cross(c.n);
+                float w_eff = isl.inv_mass + r_cross_n.dot(world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, r_cross_n));
+                if (w_eff <= 1e-8f) continue;
 
-            Vec3 vt = v_pt - normal * vn;
-            float vt_len = vt.length();
-            if (vt_len > 1e-4f) {
-                Vec3 t_dir = vt / vt_len;
-                Vec3 r_cross_t = r.cross(t_dir);
-                float wt = isl.inv_mass + r_cross_t.dot(world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, r_cross_t));
-                float mu = std::sqrt(isl.friction * std::max(0.05f, col_fric));
-                float j_t = std::min(vt_len / std::max(1e-6f, wt), mu * j_n);
-                Vec3 imp_t = t_dir * (-j_t);
-                isl.vel += imp_t * isl.inv_mass;
-                isl.ang_vel += world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, r.cross(imp_t));
+                Vec3 v_pt = (isl.vel + isl.ang_vel.cross(c.r)) - c.col_vel;
+                float vn = v_pt.dot(c.n);
+                float bounce = (c.vn0 < -1.2f) ? (-std::max(isl.restitution, c.rest) * c.vn0) : 0.0f;
+                float new_acc = std::max(0.0f, c.jn_acc + (bounce - vn) / w_eff);
+                float dj = new_acc - c.jn_acc;
+                c.jn_acc = new_acc;
+                if (dj != 0.0f) {
+                    Vec3 imp_n = c.n * dj;
+                    isl.vel += imp_n * isl.inv_mass;
+                    isl.ang_vel += world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, c.r.cross(imp_n));
+                }
+
+                v_pt = (isl.vel + isl.ang_vel.cross(c.r)) - c.col_vel;
+                Vec3 vt = v_pt - c.n * v_pt.dot(c.n);
+                float vt_len = vt.length();
+                if (vt_len > 1e-4f && c.jn_acc > 0.0f) {
+                    Vec3 t_dir = vt / vt_len;
+                    Vec3 r_cross_t = c.r.cross(t_dir);
+                    float wt = isl.inv_mass + r_cross_t.dot(world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, r_cross_t));
+                    float mu = std::sqrt(isl.friction * std::max(0.05f, c.fric));
+                    float budget = std::max(0.0f, mu * c.jn_acc - c.jt_acc);
+                    float j_t = std::min(vt_len / std::max(1e-6f, wt), budget);
+                    if (j_t > 0.0f) {
+                        c.jt_acc += j_t;
+                        Vec3 imp_t = t_dir * (-j_t);
+                        isl.vel += imp_t * isl.inv_mass;
+                        isl.ang_vel += world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, c.r.cross(imp_t));
+                    }
+                }
             }
-            // Gentle resting-contact rolling resistance so rounded/irregular rocks settle cleanly across all CPUs!
-            if (vn > -0.45f) {
-                isl.ang_vel *= std::clamp(1.0f - config_.resting_roll_damping, 0.0f, 1.0f);
+        }
+
+        float best_j = 0.0f;
+        const float roll_keep = std::clamp(1.0f - config_.resting_roll_damping, 0.0f, 1.0f);
+        for (size_t k = 0; k < contact_count; ++k) {
+            const WorldContact& c = contacts[k];
+            // Total slam impulse across all contacting corners (so heavy falling floors shatter on touchdown!)
+            out_max_impulse += c.jn_acc;
+            if (c.jn_acc > best_j) {
+                best_j = c.jn_acc;
+                out_hit_point = isl.pos + c.r;
             }
+            // Gentle resting-contact rolling resistance so rounded/irregular rocks settle cleanly
+            if (c.vn0 < 0.0f && c.vn0 > -0.45f) isl.ang_vel *= roll_keep;
         }
     };
 
@@ -3054,6 +3228,7 @@ void StructuralDestructionSolver::resolve_island_world_collisions(
                         test_vertex(c_pos + c_rot.rotate({sx * he.x, sy * he.y, sz * he.z}));
         }
     }
+    solve_contact_velocities();
 }
 
 void StructuralDestructionSolver::resolve_island_static_collisions_sat(float /*h*/) {
@@ -3429,28 +3604,50 @@ void StructuralDestructionSolver::step_island_physics(float dt) {
                 lin_spd = std::min(lin_spd, (isl.pos - p0).length() / dt);
                 ang_spd = std::min(ang_spd, 2.0f * std::asin(std::min(1.0f, half_sin)) / dt);
             }
+            auto put_to_sleep = [&]() {
+                isl.sleeping = true;
+                isl.vel = {0, 0, 0};
+                isl.ang_vel = {0, 0, 0};
+
+                DestructionEvent slept;
+                slept.type = DestructionEvent::ISLAND_SLEPT;
+                slept.pos = isl.pos;
+                slept.intensity = 0.0f;
+                slept.island_index = static_cast<int32_t>(isl_i);
+                slept.chunks = isl.chunks;
+                if (!isl.chunks.empty()) slept.material = chunks_[isl.chunks[0]].material;
+                pending_events_.push_back(std::move(slept));
+            };
+
             if (lin_spd < config_.sleep_linear_threshold &&
                 ang_spd < config_.sleep_angular_threshold) {
                 isl.sleep_timer += dt;
-                if (isl.sleep_timer >= config_.sleep_delay) {
-                    isl.sleeping = true;
-                    isl.vel = {0, 0, 0};
-                    isl.ang_vel = {0, 0, 0};
-
-                    DestructionEvent slept;
-                    slept.type = DestructionEvent::ISLAND_SLEPT;
-                    slept.pos = isl.pos;
-                    slept.intensity = 0.0f;
-                    slept.island_index = static_cast<int32_t>(&isl - islands_.data());
-                    slept.chunks = isl.chunks;
-                    if (!isl.chunks.empty()) slept.material = chunks_[isl.chunks[0]].material;
-                    pending_events_.push_back(std::move(slept));
-                }
+                if (isl.sleep_timer >= config_.sleep_delay) put_to_sleep();
             } else if (lin_spd < config_.sleep_linear_threshold * 2.5f &&
                        ang_spd < config_.sleep_angular_threshold * 2.5f) {
                 isl.sleep_timer = std::max(0.0f, isl.sleep_timer - dt * 1.5f);
             } else {
                 isl.sleep_timer = 0.0f;
+            }
+
+            if (!isl.sleeping) {
+                if (isl.settle_timer < 0.0f) {
+                    isl.settle_ref_pos = isl.pos;
+                    isl.settle_ref_rot = isl.rot;
+                    isl.settle_timer = 0.0f;
+                }
+                isl.settle_timer += dt;
+                if (isl.settle_timer >= config_.settle_window) {
+                    Quat net = isl.rot * isl.settle_ref_rot.conjugate();
+                    float net_half_sin = std::sqrt(net.x * net.x + net.y * net.y + net.z * net.z);
+                    float net_angle = 2.0f * std::asin(std::min(1.0f, net_half_sin));
+                    float net_move = (isl.pos - isl.settle_ref_pos).length();
+                    if (net_move < 0.5f * config_.sleep_linear_threshold * config_.settle_window &&
+                        net_angle < 0.5f * config_.sleep_angular_threshold * config_.settle_window) {
+                        put_to_sleep();
+                    }
+                    isl.settle_timer = -1.0f;
+                }
             }
         }
 

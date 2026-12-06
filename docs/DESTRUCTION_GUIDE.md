@@ -77,7 +77,7 @@ if hit.hit and hit.damage_hint > 15.0:
 - **Mount torches / banners / doors:** `structure.attach_node_to_chunk($WallTorch, $WallTorch.global_position)` — emits `attachment_detached(node, chunk_idx)` when broken loose.
 - **Spatial Audio:** Connect `audio_cue(world_pos, material, energy, event_kind)` (automatically throttled/coalesced per material).
 - **AI Navigation:** Connect `navigation_dirty(world_bounds: AABB)` to trigger `NavigationRegion3D.bake_navigation_mesh()`.
-- **Save/Load & Multiplayer Delta (~53 bytes):** `var bytes := structure.serialize_destruction_state()` / `structure.apply_destruction_state(bytes)`.
+- **Save/Load & Multiplayer Delta:** `var bytes := structure.serialize_destruction_state()` / `structure.apply_destruction_state(bytes)`. Stores broken bonds, burn, removed chunks and one pose per rigid body, so settled rubble reloads where it lay (2 bytes per chunk + 1 bit per bond + 20 bytes per rigid body; velocities are not stored). Apply it onto a freshly built structure; blobs written by older versions still load.
 
 ### Reading Chunk State on the CPU (No GPU Palette Readback)
 Chunk transforms live in the solver; read them directly instead of pulling the palette texture off the GPU:
@@ -122,7 +122,7 @@ structure.build_bonds_auto(0.06)                   # or commit_chunks() to keep 
 - `build_bonds_auto` bonds rotated / convex / Voronoi chunks only where their hulls share a real contact patch (within `gap_tolerance`); overlapping bounding boxes are no longer enough. Pairs of plain axis-aligned boxes behave as before. **Re-bake `.xpbd_dest` assets** to pick this up: baked files store their bonds.
 - `import_chunks_from_node` now keeps each `MeshInstance3D`'s rotation, so slanted kitbash parts (rafters, braces) become tight oriented pieces.
 - Falling bodies use the exact hull inertia and a principal-axis frame, so slanted pieces tumble and land on their real shape.
-- Set `rolling_resistance = 0.0` to let wheels and other round hulls roll (default `0.06` settles rubble quickly). Body-vs-body and body-vs-structure contacts still use each chunk's oriented box.
+- Set `rolling_resistance = 0.0` to let wheels and other round hulls roll (default `0.06` settles rubble quickly). Bodies that only wobble in place are put to sleep after about 1.5 s of no net movement, so `island_slept` still fires for them. Body-vs-body and body-vs-structure contacts still use each chunk's oriented box.
 - `wake_trigger_speed` (default `0.2 m/s`) is the collider speed below which resting rubble is never woken or kicked; it is independent of `impact_trigger_speed`. Raise it so a character walking past does not disturb settled pieces.
 - Fire pacing is per material: `set_material_properties(MAT_WOOD, {"fire_spread_rate": 0.42, "fire_bond_burn_rate": 0.58})`.
 
