@@ -3173,7 +3173,8 @@ int XPBDDestructibleStructure3D::apply_cut(
     const Vector3& world_depth,
     float damage,
     int damage_type,
-    float push_speed
+    float push_speed,
+    bool split_chunks
 ) {
     if (!solver_ || (sdf_carvable_mode_ && live_sdf_.valid())) return 0;
     auto dt_enum = static_cast<DamageType>(std::clamp(damage_type, 0, 7));
@@ -3181,12 +3182,61 @@ int XPBDDestructibleStructure3D::apply_cut(
     Vector3 lf = inv.xform(world_from);
     Vector3 lt = inv.xform(world_to);
     Vector3 ld = inv.basis.xform(world_depth);
+    // Artist-authored chunk meshes cannot be re-cut: only hull-rendered chunks are split
+    const bool can_split = split_chunks && !use_prefractured_artist_mesh_;
     uint32_t broken = solver_->apply_cut(
-        {lf.x, lf.y, lf.z}, {lt.x, lt.y, lt.z}, {ld.x, ld.y, ld.z}, damage, dt_enum, push_speed
+        {lf.x, lf.y, lf.z}, {lt.x, lt.y, lt.z}, {ld.x, ld.y, ld.z}, damage, dt_enum, push_speed, can_split
     );
+    if (solver_->last_cut_split_count() > 0) rebuild_after_chunk_split();
     palette_dirty_ = true;
     sync_visuals_and_debris();
     return static_cast<int>(broken);
+}
+
+int XPBDDestructibleStructure3D::split_chunk(int chunk_id, const Vector3& world_plane_point, const Vector3& world_plane_normal) {
+    if (!solver_ || chunk_id < 0 || use_prefractured_artist_mesh_ || (sdf_carvable_mode_ && live_sdf_.valid())) return -1;
+    Transform3D inv = get_global_transform().affine_inverse();
+    Vector3 lp = inv.xform(world_plane_point);
+    Vector3 ln = inv.basis.xform(world_plane_normal);
+    uint32_t created = solver_->split_chunk(static_cast<uint32_t>(chunk_id), {lp.x, lp.y, lp.z}, {ln.x, ln.y, ln.z});
+    if (created == UINT32_MAX) return -1;
+    rebuild_after_chunk_split();
+    palette_dirty_ = true;
+    sync_visuals_and_debris();
+    return static_cast<int>(created);
+}
+
+void XPBDDestructibleStructure3D::rebuild_after_chunk_split() {
+    if (!solver_ || solver_->chunks().empty()) return;
+    // Only what is sized by the chunk count: the unified mesh + palette, the rebar instance that
+    // setup_voronoi_mesh_and_palette recreates, and the static collision body. Kinematic bodies and
+    // baked rubble stay as they are.
+    RenderingServer* rs = RenderingServer::get_singleton();
+    if (rs) {
+        if (instance_rid_.is_valid()) { rs->free_rid(instance_rid_); instance_rid_ = RID(); }
+        if (rebar_inst_rid_.is_valid()) { rs->free_rid(rebar_inst_rid_); rebar_inst_rid_ = RID(); }
+        if (rebar_mm_rid_.is_valid()) { rs->free_rid(rebar_mm_rid_); rebar_mm_rid_ = RID(); }
+    }
+    PhysicsServer3D* ps = PhysicsServer3D::get_singleton();
+    if (ps) {
+        if (static_body_rid_.is_valid()) { ps->free_rid(static_body_rid_); static_body_rid_ = RID(); }
+        for (const RID& sh : static_shape_rids_) {
+            if (sh.is_valid()) ps->free_rid(sh);
+        }
+    }
+    static_shape_rids_.clear();
+    static_chunk_shape_idx_.clear();
+    static_chunk_disabled_.clear();
+    active_static_shapes_ = 0;
+
+    Vector4 saved_scorch[4];
+    for (int i = 0; i < 4; ++i) saved_scorch[i] = scorch_spots_[i];
+    const uint32_t saved_cursor = scorch_cursor_;
+    setup_voronoi_mesh_and_palette();
+    for (int i = 0; i < 4; ++i) scorch_spots_[i] = saved_scorch[i];
+    scorch_cursor_ = saved_cursor;
+    upload_scorch_uniforms();
+    setup_static_physics_body();
 }
 
 bool XPBDDestructibleStructure3D::release_chunk(int chunk_id, const Vector3& world_velocity) {
@@ -3391,6 +3441,9 @@ void XPBDDestructibleStructure3D::sync_visuals_and_debris() {
             }
             case DestructionEvent::CHUNK_REMOVED:
                 if (!ev.chunks.empty()) emit_signal("chunk_removed", static_cast<int>(ev.chunks[0]));
+                continue;
+            case DestructionEvent::CHUNK_SPLIT:
+                if (ev.chunks.size() >= 2u) emit_signal("chunk_split", static_cast<int>(ev.chunks[0]), static_cast<int>(ev.chunks[1]));
                 continue;
         }
         size_t mi = std::min<size_t>(static_cast<size_t>(ev.material), buckets.size() - 1u);
@@ -3689,8 +3742,10 @@ void XPBDDestructibleStructure3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("add_bond", "chunk_a", "chunk_b", "local_contact_point", "contact_area", "strength_scale"),
                          &XPBDDestructibleStructure3D::add_bond, DEFVAL(0.25f), DEFVAL(1.0f));
     ClassDB::bind_method(D_METHOD("commit_chunks"), &XPBDDestructibleStructure3D::commit_chunks);
-    ClassDB::bind_method(D_METHOD("apply_cut", "world_from", "world_to", "world_depth", "damage", "damage_type", "push_speed"),
-                         &XPBDDestructibleStructure3D::apply_cut, DEFVAL(Vector3()), DEFVAL(1.25f), DEFVAL(static_cast<int>(DMG_SLASH)), DEFVAL(0.0f));
+    ClassDB::bind_method(D_METHOD("apply_cut", "world_from", "world_to", "world_depth", "damage", "damage_type", "push_speed", "split_chunks"),
+                         &XPBDDestructibleStructure3D::apply_cut, DEFVAL(Vector3()), DEFVAL(1.25f), DEFVAL(static_cast<int>(DMG_SLASH)), DEFVAL(0.0f), DEFVAL(false));
+    ClassDB::bind_method(D_METHOD("split_chunk", "chunk_id", "world_plane_point", "world_plane_normal"),
+                         &XPBDDestructibleStructure3D::split_chunk);
     ClassDB::bind_method(D_METHOD("release_chunk", "chunk_id", "world_velocity"),
                          &XPBDDestructibleStructure3D::release_chunk, DEFVAL(Vector3()));
     ClassDB::bind_method(D_METHOD("destroy_chunk", "chunk_id", "spawn_debris"),
@@ -4152,6 +4207,8 @@ void XPBDDestructibleStructure3D::_bind_methods() {
                           PropertyInfo(Variant::PACKED_INT32_ARRAY, "chunk_ids")));
     ADD_SIGNAL(MethodInfo("chunk_removed",
                           PropertyInfo(Variant::INT, "chunk_id")));
+    ADD_SIGNAL(MethodInfo("chunk_split",
+        PropertyInfo(Variant::INT, "chunk_id"), PropertyInfo(Variant::INT, "new_chunk_id")));
     ADD_SIGNAL(MethodInfo("audio_cue",
                           PropertyInfo(Variant::VECTOR3, "world_pos"),
                           PropertyInfo(Variant::INT, "material"),

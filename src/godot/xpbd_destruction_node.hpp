@@ -388,8 +388,12 @@ public:
         const godot::Vector3& world_depth = godot::Vector3(),
         float damage = 1.25f,
         int damage_type = DMG_SLASH,
-        float push_speed = 0.0f
+        float push_speed = 0.0f,
+        bool split_chunks = false
     );
+    // Cut one chunk in two along a world-space plane. Returns the id of the new chunk (the half on the
+    // positive side of the normal), or -1 if nothing was split.
+    int split_chunk(int chunk_id, const godot::Vector3& world_plane_point, const godot::Vector3& world_plane_normal);
     bool release_chunk(int chunk_id, const godot::Vector3& world_velocity = godot::Vector3());
     bool destroy_chunk(int chunk_id, bool spawn_debris = true);
 
@@ -692,6 +696,8 @@ private:
     void sync_visuals_and_debris();
     void update_intact_visibility();
     void free_rendering_resources();
+    // The chunk count grew (a chunk was split): rebuild the unified mesh, palette and static body
+    void rebuild_after_chunk_split();
     XPBDDebrisPool3D* resolve_debris_pool();
 
     StructurePreset preset_ = PRESET_TWO_STORY_BUILDING;

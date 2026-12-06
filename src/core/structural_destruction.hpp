@@ -353,6 +353,20 @@ struct DynamicIsland {
     std::vector<uint32_t> chunks;
 };
 
+// One contact point between a falling body and another body or the standing structure (solver internal)
+struct DestructionBodyContact {
+    int32_t ia = -1;            // dynamic island A
+    int32_t ib = -1;            // dynamic island B, or -1 when B is the standing structure
+    uint32_t manifold = 0;      // contacts of one chunk pair share a manifold id
+    Vec3 ra, rb, n, t1, t2;     // n points from A to B
+    Vec3 la, lb;                // anchors in each body's frame (lb: solver-space point for the structure)
+    Vec3 ang_an, ang_bn, ang_at1, ang_bt1, ang_at2, ang_bt2;
+    float inv_ma = 0.0f, inv_mb = 0.0f;
+    float wn = 0.0f, wt1 = 0.0f, wt2 = 0.0f;
+    float vn0 = 0.0f, rest = 0.0f, mu = 0.6f;
+    float jn = 0.0f, jt1 = 0.0f, jt2 = 0.0f;
+};
+
 // Compliant Breakable XPBD Structural Hinge Joint:
 // Tethers a partially-supported overhanging DynamicIsland to a surviving static anchor chunk
 // so roofs/floors visibly sag, tilt, and bend rebar around the hinge before snapping mid-swing!
@@ -403,7 +417,8 @@ struct DestructionEvent {
         ISLAND_DETACHED = 2, // `chunks` = members of the new rigid island `island_index`
         IMPACT_SHATTER = 3,
         ISLAND_SLEPT = 4,    // `chunks` = members of island `island_index` that just came to rest
-        CHUNK_REMOVED = 5    // `chunks` = single chunk demoted to visual debris / destroyed
+        CHUNK_REMOVED = 5,    // `chunks` = single chunk demoted to visual debris / destroyed
+        CHUNK_SPLIT = 6      // chunks = {original chunk (kept half), new chunk (other half)}
     };
     Type type = BOND_BROKEN;
     Vec3 pos{0, 0, 0};
@@ -642,8 +657,22 @@ public:
         const Vec3& depth_vec,
         float damage = 1.25f,
         DamageType damage_type = DamageType::SLASH,
-        float push_speed = 0.0f
+        float push_speed = 0.0f,
+        bool split_chunks = false
     );
+    // With `split_chunks`, apply_cut also cuts chunks in two: every chunk the blade quad passes
+    // completely through (its whole cross-section lies inside the quad) is split along the blade
+    // plane, provided `damage * damage_multiplier` reaches 1 (one swing splits wood, not stone).
+    // Number of chunks the most recent apply_cut split.
+    uint32_t last_cut_split_count() const { return last_cut_split_count_; }
+
+    // Split one chunk in two along a plane (solver-local space). The chunk keeps the half on the
+    // negative side of `plane_normal`; the other half becomes a new chunk whose index is returned
+    // (UINT32_MAX if the plane misses the chunk or a half would be smaller than `min_fraction` of it).
+    // Bonds go to the half they touch, the halves are not bonded to each other, and whatever is left
+    // unsupported starts to fall. Emits CHUNK_SPLIT. The chunk count grows, so a unified chunk mesh
+    // and its transform palette must be rebuilt afterwards.
+    uint32_t split_chunk(uint32_t chunk_idx, const Vec3& plane_point, const Vec3& plane_normal, float min_fraction = 0.08f);
 
     // Detach one chunk from everything it is bonded to and let it fall as its own rigid body.
     bool release_chunk(uint32_t chunk_idx, const Vec3& initial_vel = {0, 0, 0});
@@ -774,8 +803,21 @@ private:
     void wake_islands_touched_by_colliders();
     void step_island_physics(float dt);
     void resolve_island_world_collisions(DynamicIsland& isl, float h, float& out_max_impulse, Vec3& out_hit_point);
-    void resolve_island_static_collisions_sat(float h);
-    void resolve_island_pair_collisions_sat();
+    // `rebuild_candidates` (first substep of a frame) refreshes the list of chunk pairs close enough
+    // to touch within `frame_dt`; the remaining substeps only retest those.
+    // `reuse_contacts` (every other substep) skips the narrowphase and solves the contacts of the
+    // previous substep again, carried along with their bodies.
+    void resolve_island_static_collisions_sat(bool rebuild_candidates, bool reuse_contacts, float frame_dt);
+    void resolve_island_pair_collisions_sat(bool rebuild_candidates, bool reuse_contacts, float frame_dt);
+    std::vector<DestructionBodyContact> pair_contacts_;
+    std::vector<DestructionBodyContact> static_contacts_;
+    std::vector<uint32_t> static_manifold_chunk_; // standing chunk each static manifold touches
+    // Geometry + bookkeeping half of split_chunk (no re-analysis). Returns the new chunk or UINT32_MAX.
+    uint32_t split_chunk_geometry(uint32_t chunk_idx, const Vec3& plane_point, const Vec3& plane_normal, float min_fraction);
+    uint32_t last_cut_split_count_ = 0;
+    struct ChunkPairCandidate { uint32_t ia, ib, ca, cb; };
+    std::vector<ChunkPairCandidate> pair_candidates_;
+    std::vector<ChunkPairCandidate> static_candidates_;
     void split_island_on_impact(uint32_t island_idx, const Vec3& hit_point, float impact_impulse);
     // Re-derive rigid bodies for an island after bonds inside it broke or members were removed.
     void resplit_island(uint32_t island_idx);

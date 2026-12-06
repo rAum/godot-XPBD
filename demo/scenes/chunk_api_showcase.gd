@@ -2,7 +2,7 @@ extends Node3D
 
 ## Chunk API showcase: a hand-authored structure (rotated braces, a convex wheel and diamond),
 ## blade cuts, release / destroy of single chunks, and the CPU readback (state dots + signal log).
-## Plays by itself; keys: [C] cut left post  [L] cut lintel  [W] roll wheel  [D] drop diamond  [X] destroy post base  [R] reset
+## Plays by itself; keys: [C] cut left post  [L] cut lintel  [W] roll wheel  [D] drop diamond  [X] destroy post base  [S] slice plank  [R] reset
 
 const STATE_COLORS := [Color(0.45, 0.62, 0.95), Color(1.0, 0.55, 0.1), Color(0.3, 0.9, 0.4), Color(0, 0, 0, 0)]
 const STATE_NAMES := ["static", "falling", "sleeping", "destroyed"]
@@ -122,12 +122,16 @@ func _build_structure() -> void:
 	for i in 3:
 		structure.add_chunk(Vector3(3.6 + 0.67, 0.3 + 0.6 * i, 0.67), Vector3(0.3, 0.3, 0.3), XPBDDestructibleStructure3D.MAT_STONE, 0, i == 0)
 
+	# A single tall plank: one chunk, so only a splitting cut can take its top off
+	structure.add_chunk(Vector3(2.0, 1.2, 3.0), Vector3(0.22, 1.2, 0.06), XPBDDestructibleStructure3D.MAT_WOOD, 0, true)
+
 	var bonds: int = structure.build_bonds_auto(0.02)
 	_log("built %d chunks, %d contact bonds + 4 manual brace bonds" % [structure.get_chunk_count(), bonds])
 
 	structure.chunks_released.connect(func(ids, island): _log("chunks_released  island %d  chunks %s" % [island, str(Array(ids))]))
 	structure.island_slept.connect(func(island, ids): _log("island_slept  island %d  chunks %s" % [island, str(Array(ids))]))
 	structure.chunk_removed.connect(func(id): _log("chunk_removed  chunk %d" % id))
+	structure.chunk_split.connect(func(id, new_id): _log("chunk_split  chunk %d -> %d + %d" % [id, id, new_id]))
 	dots.multimesh.instance_count = structure.get_chunk_count()
 
 
@@ -167,6 +171,18 @@ func cut_lintel() -> void:
 	_log("apply_cut -> severed %d bond(s)" % cut)
 
 
+func slice_plank() -> void:
+	# Diagonal sabre stroke through the standing plank: with split_chunks the plank itself is cut in two
+	var from := Vector3(1.2, 2.3, 3.0 - 0.5)
+	var to := Vector3(1.2, 2.3, 3.0 + 0.5)
+	var depth := Vector3(1.6, -1.1, 0)
+	var before := structure.get_chunk_count()
+	structure.apply_cut(from, to, depth, 1.25, XPBDDestructibleStructure3D.DMG_SLASH, 0.6, true)
+	_show_blade(from, to, depth)
+	dots.multimesh.instance_count = structure.get_chunk_count()
+	_log("apply_cut(split_chunks=true) -> %d chunk(s) cut in two" % (structure.get_chunk_count() - before))
+
+
 func roll_wheel() -> void:
 	structure.release_chunk(wheel, Vector3(-3.2, 0, 0))
 	_log("release_chunk(wheel) with a push")
@@ -192,6 +208,7 @@ func _unhandled_key_input(event: InputEvent) -> void:
 		KEY_W: roll_wheel()
 		KEY_D: drop_diamond()
 		KEY_X: destroy_post_base()
+		KEY_S: slice_plank()
 		KEY_R:
 			_build_structure()
 			autoplay = true
@@ -206,6 +223,7 @@ func _physics_process(delta: float) -> void:
 			270: drop_diamond()
 			400: roll_wheel()
 			560: destroy_post_base()
+			700: slice_plank()
 	if blade_timer > 0.0:
 		blade_timer -= delta
 		blade.visible = blade_timer > 0.0
@@ -218,6 +236,8 @@ func _process(_delta: float) -> void:
 	var xforms := structure.get_chunk_transforms(true)
 	var counts := [0, 0, 0, 0]
 	var mm := dots.multimesh
+	if mm.instance_count != states.size():
+		mm.instance_count = states.size()
 	for i in states.size():
 		counts[states[i]] += 1
 		var t := Transform3D(Basis(), xforms[i].origin)
@@ -226,7 +246,7 @@ func _process(_delta: float) -> void:
 		mm.set_instance_transform(i, t)
 		mm.set_instance_color(i, STATE_COLORS[states[i]])
 	var stats: Dictionary = structure.get_stats()
-	var text := "Chunk API showcase   [C] cut post  [L] cut lintel  [D] drop diamond  [W] roll wheel  [X] destroy base  [R] reset\n"
+	var text := "Chunk API showcase   [C] cut post  [L] cut lintel  [D] drop diamond  [W] roll wheel  [X] destroy base  [S] slice plank  [R] reset\n"
 	text += "dots = get_chunk_transforms() + get_chunk_states():  blue static %d   orange falling %d   green sleeping %d   destroyed %d\n" % counts
 	text += "solver %.3f ms/frame\n\n" % float(stats.get("total_ms", 0.0))
 	for line in log_lines:

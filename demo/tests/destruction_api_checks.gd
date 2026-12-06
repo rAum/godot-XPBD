@@ -44,6 +44,7 @@ func _ready() -> void:
 	await test_release_destroy(world)
 	await test_rotated_convex_manual_bonds(world)
 	await test_properties_and_save_state(world)
+	await test_split_chunks(world)
 	await test_building_perf(world)
 	print("%d checks, %d failed" % [_checks, _fails])
 	print("DESTRUCTION API SMOKE: ", "PASSED" if _fails == 0 else "FAILED")
@@ -206,6 +207,57 @@ func test_properties_and_save_state(world: Node) -> void:
 	print("[PASS] properties/save state (blob=%d bytes, pose err=%.4f)" % [blob.size(), max_err])
 	a.queue_free(); b.queue_free()
 	await frames(2)
+
+func test_split_chunks(world: Node) -> void:
+	# Structure moved and turned so the plane / blade are really converted from world space
+	var xf := Transform3D(Basis(Vector3.UP, PI / 2), Vector3(-9, 0, 4))
+	var s := make_structure(world, xf)
+	var post: int = s.add_chunk(Vector3(0, 1.0, 0), Vector3(0.15, 1.0, 0.15), XPBDDestructibleStructure3D.MAT_WOOD, 0, true)
+	# Beam along local +X: anchored block, middle block, free end
+	for i in 3:
+		s.add_chunk(Vector3(2.5 + i, 2.0, 0), Vector3(0.5, 0.1, 0.1), XPBDDestructibleStructure3D.MAT_WOOD, 0, i == 0)
+	s.build_bonds_auto(0.06)
+	var splits: Array = []
+	s.chunk_split.connect(func(a, b): splits.append([a, b]))
+	hook(s)
+	await frames(2)
+
+	check(s.split_chunk(post, xf * Vector3(0, 9, 0), Vector3.UP) == -1, "plane that misses splits nothing")
+	var top: int = s.split_chunk(post, xf * Vector3(0, 1.2, 0), Vector3.UP)
+	check(top == 4, "split_chunk returns the new chunk id, got %d" % top)
+	check(s.get_chunk_count() == 5, "chunk count grew to 5, got %d" % s.get_chunk_count())
+	check(s.get_chunk_transform(post, false).origin.distance_to(Vector3(0, 0.6, 0)) < 0.02, "stub recentred: %s" % s.get_chunk_transform(post, false).origin)
+	check(s.get_chunk_state(post) == XPBDDestructibleStructure3D.CHUNK_STATE_STATIC, "stub stays static")
+	check(s.get_chunk_state(top) != XPBDDestructibleStructure3D.CHUNK_STATE_STATIC, "cut-off top is released")
+	check(s.get_chunk_transforms(true).size() == 5 and s.get_chunk_states().size() == 5, "readback arrays follow the new count")
+
+	# World-space sabre chop straight down through the middle beam block (local x = 3.5)
+	var from := xf * Vector3(3.5, 2.4, -0.4)
+	var to := xf * Vector3(3.5, 2.4, 0.4)
+	var cut: int = s.apply_cut(from, to, Vector3(0, -0.8, 0), 1.25, XPBDDestructibleStructure3D.DMG_SLASH, 0.5, true)
+	check(cut == 0, "no joint crossed by the chop, got %d" % cut)
+	check(s.get_chunk_count() == 6, "the beam block was cut in two, count %d" % s.get_chunk_count())
+	await frames(3)
+	check(splits.size() == 2, "two chunk_split signals, got %d" % splits.size())
+	if splits.size() == 2:
+		check(splits[0] == [post, top], "first chunk_split carries (post, top): %s" % str(splits[0]))
+		check(splits[1] == [2, 5], "second chunk_split carries (2, 5): %s" % str(splits[1]))
+	var near: int = 2 if s.get_chunk_transform(2, false).origin.x < s.get_chunk_transform(5, false).origin.x else 5
+	var far: int = 5 if near == 2 else 2
+	check(s.get_chunk_state(near) == XPBDDestructibleStructure3D.CHUNK_STATE_STATIC, "half on the anchored side holds")
+	check(s.get_chunk_state(far) != XPBDDestructibleStructure3D.CHUNK_STATE_STATIC, "other half falls")
+	check(s.get_chunk_island(far) == s.get_chunk_island(3), "it falls together with the free end")
+	await frames(240)
+	var all_finite := true
+	for t in s.get_chunk_transforms(true):
+		if not t.origin.is_finite():
+			all_finite = false
+	check(all_finite, "all transforms finite after the splits")
+	check(s.get_chunk_transform(far, false).origin.y < 1.0, "cut-off beam half is on the ground")
+	print("[PASS] chunk splitting (chunks=%d)" % s.get_chunk_count())
+	s.queue_free()
+	await frames(2)
+
 
 func test_building_perf(world: Node) -> void:
 	var s := XPBDDestructibleStructure3D.new()

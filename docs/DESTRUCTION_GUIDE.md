@@ -77,7 +77,7 @@ if hit.hit and hit.damage_hint > 15.0:
 - **Mount torches / banners / doors:** `structure.attach_node_to_chunk($WallTorch, $WallTorch.global_position)` — emits `attachment_detached(node, chunk_idx)` when broken loose.
 - **Spatial Audio:** Connect `audio_cue(world_pos, material, energy, event_kind)` (automatically throttled/coalesced per material).
 - **AI Navigation:** Connect `navigation_dirty(world_bounds: AABB)` to trigger `NavigationRegion3D.bake_navigation_mesh()`.
-- **Save/Load & Multiplayer Delta:** `var bytes := structure.serialize_destruction_state()` / `structure.apply_destruction_state(bytes)`. Stores broken bonds, burn, removed chunks and one pose per rigid body, so settled rubble reloads where it lay (2 bytes per chunk + 1 bit per bond + 20 bytes per rigid body; velocities are not stored). Apply it onto a freshly built structure; blobs written by older versions still load.
+- **Save/Load & Multiplayer Delta:** `var bytes := structure.serialize_destruction_state()` / `structure.apply_destruction_state(bytes)`. Stores broken bonds, burn, removed chunks and one pose per rigid body, so settled rubble reloads where it lay (2 bytes per chunk + 1 bit per bond + 20 bytes per rigid body, plus 12 bytes of linear and angular velocity for each body that is still moving, so a save taken mid-collapse resumes mid-collapse). Apply it onto a freshly built structure with the same chunk count; blobs written by older versions still load. If you split chunks at runtime (see below), replay the same splits before applying a blob, because a split adds a chunk.
 
 ### Reading Chunk State on the CPU (No GPU Palette Readback)
 Chunk transforms live in the solver; read them directly instead of pulling the palette texture off the GPU:
@@ -105,7 +105,22 @@ structure.release_chunk(chunk_id, Vector3(0, 1, 0))  # break its bonds, let it f
 structure.destroy_chunk(chunk_id)                    # remove it (pass false to skip the debris burst)
 ```
 
-Each crossed bond loses `damage x material multiplier` health, so one default `DMG_SLASH` swing cuts wood but stone needs about eight. `apply_cut` breaks joints between chunks; it does not split a chunk in two. Pass a zero `world_depth` to cut along the bare segment.
+Each crossed bond loses `damage x material multiplier` health, so one default `DMG_SLASH` swing cuts wood but stone needs about eight. Pass a zero `world_depth` to cut along the bare segment.
+
+By default `apply_cut` only breaks joints between chunks. Pass `true` as the last argument to also slice chunks in two:
+```gdscript
+# The plank is one chunk; the blade goes all the way through it, so it becomes two chunks.
+structure.apply_cut(from, to, depth, 1.25, XPBDDestructibleStructure3D.DMG_SLASH, 4.0, true)
+# Or slice one chunk directly along a plane (returns the new chunk id, or -1 if nothing was cut):
+var new_id := structure.split_chunk(chunk_id, plane_point, plane_normal)
+structure.chunk_split.connect(func(chunk_id, new_chunk_id): print("split ", chunk_id, " -> ", new_chunk_id))
+```
+Rules for splitting:
+- A chunk is split only when its whole cross-section lies inside the blade quad (a complete through-cut) and `damage x material multiplier` is at least 1. A blade that stops halfway leaves the chunk whole.
+- The original id keeps one half and the other half is appended as a new chunk, so `get_chunk_count()` grows. Bonds follow the half they touch, and only a half that still reaches the original footing stays grounded.
+- A half smaller than 8% of the chunk is rejected (no slivers), and one cut splits at most 32 chunks.
+- Splitting works for chunks rendered from their hulls (boxes, rotated boxes, convex chunks, Voronoi cells). On imported artist meshes `split_chunks` is ignored.
+- A split rebuilds the structure's mesh and static collider, so treat it as a per-swing event, not a per-frame one.
 
 ### Hand-Authored Structures: Rotated & Convex Chunks, Manual Bonds
 ```gdscript
@@ -122,7 +137,7 @@ structure.build_bonds_auto(0.06)                   # or commit_chunks() to keep 
 - `build_bonds_auto` bonds rotated / convex / Voronoi chunks only where their hulls share a real contact patch (within `gap_tolerance`); overlapping bounding boxes are no longer enough. Pairs of plain axis-aligned boxes behave as before. **Re-bake `.xpbd_dest` assets** to pick this up: baked files store their bonds.
 - `import_chunks_from_node` now keeps each `MeshInstance3D`'s rotation, so slanted kitbash parts (rafters, braces) become tight oriented pieces.
 - Falling bodies use the exact hull inertia and a principal-axis frame, so slanted pieces tumble and land on their real shape.
-- Set `rolling_resistance = 0.0` to let wheels and other round hulls roll (default `0.06` settles rubble quickly). Bodies that only wobble in place are put to sleep after about 1.5 s of no net movement, so `island_slept` still fires for them. Body-vs-body and body-vs-structure contacts use the chunks' convex hulls (face axes always; edge-edge axes for simple shapes such as boxes, wedges and diamonds), so a wedge or diamond no longer collides with the empty corners of its bounding box.
+- Set `rolling_resistance = 0.0` to let wheels and other round hulls roll (default `0.06` settles rubble quickly). Bodies that only wobble in place are put to sleep after about 1.5 s of no net movement, so `island_slept` still fires for them. Body-vs-body and body-vs-structure contacts use the chunks' convex hulls (face axes always; edge-edge axes for simple shapes such as boxes, wedges and diamonds), so a wedge or diamond no longer collides with the empty corners of its bounding box. Each contact is a patch of up to four points solved together with friction, so a piece landing on another piece or on the standing structure comes to rest flat and sleeps in about two seconds instead of rocking; pieces also grip the structure they rest on instead of sliding off it.
 - `wake_trigger_speed` (default `0.2 m/s`) is the collider speed below which resting rubble is never woken or kicked; it is independent of `impact_trigger_speed`. Raise it so a character walking past does not disturb settled pieces.
 - Fire pacing is per material: `set_material_properties(MAT_WOOD, {"fire_spread_rate": 0.42, "fire_bond_burn_rate": 0.58})`.
 
