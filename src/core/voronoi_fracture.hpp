@@ -46,6 +46,11 @@ struct ConvexPolyhedron {
     Vec3 centroid{0, 0, 0};         // Center of mass in source space
     Vec3 half_extents{0.1f, 0.1f, 0.1f};
     float volume = 0.0f;
+    // Unique (undirected) edge directions for edge-edge contact tests; left empty for very faceted
+    // hulls. Filled by the destruction solver when the hull becomes a chunk.
+    std::vector<Vec3> edge_dirs;
+    bool edge_dirs_cached = false;
+    float bound_radius = 0.0f;      // Farthest hull vertex from the centre; 0 = not computed
 
     bool empty() const { return faces.empty(); }
 };
@@ -77,6 +82,11 @@ struct PackedChunkVertex {
 // Base convex primitive builders (centered at origin)
 ConvexPolyhedron make_convex_box(const Vec3& half_extents);
 ConvexPolyhedron make_convex_cylinder(float radius, float height, uint32_t sides = 16);
+
+// Convex hull of an arbitrary point cloud (source space, NOT recentered: call finalize_convex_polyhedron).
+// Coplanar hull triangles are merged into proper polygon faces. Large clouds are reduced to their
+// extreme points first. Returns an empty polyhedron for flat / degenerate input.
+ConvexPolyhedron make_convex_hull(const std::vector<Vec3>& points);
 
 // Clip a convex polyhedron against half-space: dot(p - plane_pt, plane_n) <= 0
 // (keeps the negative side of plane_n; caps the cut with a new interior face tagged neighbor_id)
