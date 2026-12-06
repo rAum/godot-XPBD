@@ -46,6 +46,11 @@ struct ConvexPolyhedron {
     Vec3 centroid{0, 0, 0};         // Center of mass in source space
     Vec3 half_extents{0.1f, 0.1f, 0.1f};
     float volume = 0.0f;
+    // Unique (undirected) edge directions for edge-edge contact tests; left empty for very faceted
+    // hulls. Filled by the destruction solver when the hull becomes a chunk.
+    std::vector<Vec3> edge_dirs;
+    bool edge_dirs_cached = false;
+    float bound_radius = 0.0f;      // Farthest hull vertex from the centre; 0 = not computed
 
     bool empty() const { return faces.empty(); }
 };

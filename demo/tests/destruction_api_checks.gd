@@ -1,0 +1,243 @@
+extends Node
+
+var _fails := 0
+var _checks := 0
+var _released: Array = []   # [chunk_ids, island_id]
+var _slept: Array = []      # [island_id, chunk_ids]
+var _removed: Array = []    # chunk ids
+
+func check(cond: bool, what: String) -> void:
+	_checks += 1
+	if not cond:
+		_fails += 1
+		printerr("[FAIL] ", what)
+
+func frames(n: int) -> void:
+	for i in n:
+		await get_tree().physics_frame
+
+func make_structure(world: Node, xf: Transform3D) -> XPBDDestructibleStructure3D:
+	var s := XPBDDestructibleStructure3D.new()
+	s.preset = XPBDDestructibleStructure3D.PRESET_CUSTOM
+	s.auto_detect_ground_y = false
+	s.ground_y = 0.0
+	s.transform = xf
+	world.add_child(s)
+	return s
+
+func build_post(s: XPBDDestructibleStructure3D, n: int) -> void:
+	for i in n:
+		s.add_chunk(Vector3(0, 0.25 + 0.5 * i, 0), Vector3(0.15, 0.25, 0.15), XPBDDestructibleStructure3D.MAT_WOOD, 0, i == 0)
+	s.build_bonds_auto(0.06)
+
+func hook(s: XPBDDestructibleStructure3D) -> void:
+	_released.clear(); _slept.clear(); _removed.clear()
+	s.chunks_released.connect(func(ids, island): _released.append([Array(ids), island]))
+	s.island_slept.connect(func(island, ids): _slept.append([island, Array(ids)]))
+	s.chunk_removed.connect(func(id): _removed.append(id))
+
+func _ready() -> void:
+	var world := XPBDWorld3D.new()
+	add_child(world)
+	await frames(2)
+	await test_state_cut_signals(world)
+	await test_release_destroy(world)
+	await test_rotated_convex_manual_bonds(world)
+	await test_properties_and_save_state(world)
+	await test_building_perf(world)
+	print("%d checks, %d failed" % [_checks, _fails])
+	print("DESTRUCTION API SMOKE: ", "PASSED" if _fails == 0 else "FAILED")
+	get_tree().quit(1 if _fails > 0 else 0)
+
+func test_state_cut_signals(world: Node) -> void:
+	# Structure moved and turned 90 degrees so local/world conversion mistakes show up
+	var xf := Transform3D(Basis(Vector3.UP, PI / 2), Vector3(5, 0, 3))
+	var s := make_structure(world, xf)
+	build_post(s, 5)
+	hook(s)
+	await frames(2)
+	check(s.get_chunk_count() == 5, "chunk count 5, got %d" % s.get_chunk_count())
+	var states := s.get_chunk_states()
+	check(states.size() == 5, "states size")
+	for i in 5:
+		check(s.get_chunk_state(i) == XPBDDestructibleStructure3D.CHUNK_STATE_STATIC, "chunk %d static before cut" % i)
+		check(s.get_chunk_island(i) == -1, "chunk %d no island before cut" % i)
+	var local := s.get_chunk_transforms(false)
+	var worldt := s.get_chunk_transforms(true)
+	check(local.size() == 5 and worldt.size() == 5, "transform array sizes")
+	check(local[2].origin.distance_to(Vector3(0, 1.25, 0)) < 0.01, "local transform of chunk 2: %s" % local[2].origin)
+	check(worldt[2].origin.distance_to(xf * Vector3(0, 1.25, 0)) < 0.01, "world transform of chunk 2: %s" % worldt[2].origin)
+	check(s.get_chunk_transform(2, true).origin.distance_to(worldt[2].origin) < 0.001, "single transform matches array")
+
+	# World-space blade through the joint between chunks 2 and 3 (y = 1.5), pushing along world +X
+	var c := xf * Vector3(0, 1.5, 0)
+	var miss: int = s.apply_cut(c + Vector3(-0.5, 2.0, -0.5), c + Vector3(-0.5, 2.0, 0.5), Vector3(1, 0, 0))
+	check(miss == 0, "cut above the post hits nothing, got %d" % miss)
+	var cut: int = s.apply_cut(c + Vector3(-0.5, 0, -0.5), c + Vector3(-0.5, 0, 0.5), Vector3(1, 0, 0), 1.25, XPBDDestructibleStructure3D.DMG_SLASH, 1.0)
+	check(cut == 1, "cut severs exactly one bond, got %d" % cut)
+	await frames(3)
+	check(_released.size() == 1, "one chunks_released, got %d" % _released.size())
+	if _released.size() > 0:
+		var ids: Array = _released[0][0]
+		ids.sort()
+		check(ids == [3, 4], "released ids [3,4], got %s" % str(ids))
+		check(_released[0][1] == s.get_chunk_island(3), "signal island id matches get_chunk_island")
+	check(s.get_chunk_state(3) == XPBDDestructibleStructure3D.CHUNK_STATE_FALLING, "chunk 3 falling")
+	check(s.get_chunk_state(2) == XPBDDestructibleStructure3D.CHUNK_STATE_STATIC, "chunk 2 still static")
+	var slept_frame := -1
+	for f in 900:
+		await get_tree().physics_frame
+		if s.get_chunk_state(3) == XPBDDestructibleStructure3D.CHUNK_STATE_SLEEPING and s.get_chunk_state(4) == XPBDDestructibleStructure3D.CHUNK_STATE_SLEEPING:
+			slept_frame = f
+			break
+	check(slept_frame >= 0, "cut-off top settles and sleeps")
+	await frames(2)
+	var slept_ids: Array = []
+	for e in _slept:
+		slept_ids.append_array(e[1])
+	check(slept_ids.has(3) and slept_ids.has(4), "island_slept carried chunks 3 and 4, got %s" % str(slept_ids))
+	var top := s.get_chunk_transform(4, true).origin
+	check(top.y < 1.0, "top chunk came down, y=%.2f" % top.y)
+	check(top.x > c.x - 0.2, "top chunk pushed toward world +X, x=%.2f (post at %.2f)" % [top.x, c.x])
+	print("[PASS] state/cut/signals (sleep after %d frames)" % slept_frame)
+	s.queue_free()
+	await frames(2)
+
+func test_release_destroy(world: Node) -> void:
+	var xf := Transform3D(Basis(Vector3.UP, PI / 2), Vector3(-4, 0, 2))
+	var s := make_structure(world, xf)
+	build_post(s, 5)
+	hook(s)
+	await frames(2)
+	# Top chunk thrown along world +X: must travel in world +X although the node is rotated
+	var before := s.get_chunk_transform(4, true).origin
+	check(s.release_chunk(4, Vector3(3, 1, 0)), "release_chunk returns true")
+	check(not s.release_chunk(99, Vector3.ZERO), "release_chunk rejects a bad id")
+	await frames(20)
+	var after := s.get_chunk_transform(4, true).origin
+	check(after.x - before.x > 0.5 and abs(after.z - before.z) < 0.2, "released chunk flies along world +X: %s -> %s" % [before, after])
+	check(_released.size() == 1 and Array(_released[0][0]) == [4], "chunks_released for chunk 4")
+
+	check(s.destroy_chunk(1, false), "destroy_chunk returns true")
+	check(not s.destroy_chunk(1, false), "destroying twice returns false")
+	await frames(3)
+	check(_removed == [1], "chunk_removed(1), got %s" % str(_removed))
+	check(s.get_chunk_state(1) == XPBDDestructibleStructure3D.CHUNK_STATE_DESTROYED, "chunk 1 destroyed")
+	check(s.get_chunk_state(0) == XPBDDestructibleStructure3D.CHUNK_STATE_STATIC, "base still static")
+	check(s.get_chunk_state(2) != XPBDDestructibleStructure3D.CHUNK_STATE_STATIC, "chunks above the gap fall")
+	print("[PASS] release/destroy")
+	s.queue_free()
+	await frames(2)
+
+func test_rotated_convex_manual_bonds(world: Node) -> void:
+	var s := make_structure(world, Transform3D(Basis(), Vector3(0, 0, -6)))
+	var tilt := Quaternion(Vector3.BACK, PI / 4)
+	var base: int = s.add_chunk(Vector3(0, 0.25, 0), Vector3(0.25, 0.25, 0.25), XPBDDestructibleStructure3D.MAT_STONE, 0, true)
+	var rafter: int = s.add_chunk(Vector3(3, 2, 0), Vector3(1.0, 0.05, 0.1), XPBDDestructibleStructure3D.MAT_TIMBER_LOG, 0, false, -1, tilt)
+	# Hanging block 1 m to the side of the base: only a manual bond can hold it
+	var hung: int = s.add_chunk(Vector3(1.5, 0.75, 0), Vector3(0.2, 0.2, 0.2), XPBDDestructibleStructure3D.MAT_STONE)
+	var loose: int = s.add_chunk(Vector3(-1.5, 0.75, 0), Vector3(0.2, 0.2, 0.2), XPBDDestructibleStructure3D.MAT_STONE)
+	var rim := PackedVector3Array()
+	for k in 24:
+		var a := TAU * k / 24.0
+		rim.append(Vector3(6 + 0.4 * cos(a), 0.4 + 0.4 * sin(a), -0.08))
+		rim.append(Vector3(6 + 0.4 * cos(a), 0.4 + 0.4 * sin(a), 0.08))
+	var wheel: int = s.add_convex_chunk(rim, XPBDDestructibleStructure3D.MAT_WOOD)
+	var flat: int = s.add_convex_chunk(PackedVector3Array([Vector3(0, 5, 0), Vector3(1, 5, 0), Vector3(0, 6, 0), Vector3(1, 6, 0)]), XPBDDestructibleStructure3D.MAT_WOOD)
+	check(base == 0 and rafter == 1 and hung == 2 and loose == 3, "sequential chunk ids")
+	check(wheel == 4, "convex chunk id, got %d" % wheel)
+	check(flat == -1, "flat point set rejected, got %d" % flat)
+	check(s.add_bond(base, hung, Vector3(0.75, 0.5, 0), 0.25, 1.0) >= 0, "manual bond returns its index")
+	check(s.add_bond(base, 77, Vector3.ZERO) == -1, "manual bond to a bad id rejected")
+	s.commit_chunks()
+	hook(s)
+	var rt := s.get_chunk_transform(rafter, false)
+	check(rt.basis.get_rotation_quaternion().angle_to(tilt) < 0.01, "rafter keeps its rotation")
+	check(rt.origin.distance_to(Vector3(3, 2, 0)) < 0.01, "rafter position")
+	check(s.get_chunk_transform(wheel, false).origin.distance_to(Vector3(6, 0.4, 0)) < 0.02, "wheel centred on its hull: %s" % s.get_chunk_transform(wheel, false).origin)
+	await frames(30)
+	check(s.get_chunk_state(hung) == XPBDDestructibleStructure3D.CHUNK_STATE_STATIC, "manually bonded block hangs")
+	check(s.get_chunk_state(loose) != XPBDDestructibleStructure3D.CHUNK_STATE_STATIC, "unbonded block falls")
+	check(s.get_chunk_state(rafter) != XPBDDestructibleStructure3D.CHUNK_STATE_STATIC, "unsupported rafter falls")
+	# The wheel rolls when pushed with no rolling resistance
+	s.rolling_resistance = 0.0
+	s.release_chunk(wheel, Vector3(3, 0, 0))
+	await frames(120)
+	var wx := s.get_chunk_transform(wheel, false).origin.x
+	check(wx > 6.0 + 1.0, "wheel rolled away, x=%.2f" % wx)
+	print("[PASS] rotated/convex/manual bonds (wheel x=%.2f)" % wx)
+	s.queue_free()
+	await frames(2)
+
+func test_properties_and_save_state(world: Node) -> void:
+	var xf := Transform3D(Basis(), Vector3(8, 0, -6))
+	var a := make_structure(world, xf)
+	a.wake_trigger_speed = 0.7
+	a.rolling_resistance = 0.03
+	check(is_equal_approx(a.wake_trigger_speed, 0.7) and is_equal_approx(a.rolling_resistance, 0.03), "property round trip")
+	a.set_material_properties(XPBDDestructibleStructure3D.MAT_WOOD, {"fire_spread_rate": 0.1, "fire_bond_burn_rate": 0.2})
+	var props: Dictionary = a.get_material_properties(XPBDDestructibleStructure3D.MAT_WOOD)
+	check(is_equal_approx(props.get("fire_spread_rate", -1.0), 0.1) and is_equal_approx(props.get("fire_bond_burn_rate", -1.0), 0.2), "fire rate material props: %s" % str(props))
+	a.reset_material_overrides()
+	build_post(a, 5)
+	await frames(2)
+	var c := xf * Vector3(0, 1.5, 0)
+	a.apply_cut(c + Vector3(-0.5, 0, -0.5), c + Vector3(-0.5, 0, 0.5), Vector3(1, 0, 0), 1.25, XPBDDestructibleStructure3D.DMG_SLASH, 1.0)
+	for f in 900:
+		await get_tree().physics_frame
+		if a.get_chunk_state(4) == XPBDDestructibleStructure3D.CHUNK_STATE_SLEEPING and a.get_chunk_state(3) == XPBDDestructibleStructure3D.CHUNK_STATE_SLEEPING:
+			break
+	a.destroy_chunk(1, false)
+	await frames(240)
+	var blob: PackedByteArray = a.serialize_destruction_state()
+	check(blob.size() > 0 and blob.size() < 256, "state blob size %d" % blob.size())
+
+	var b := make_structure(world, Transform3D(Basis(), Vector3(8, 0, -12)))
+	build_post(b, 5)
+	await frames(2)
+	check(b.apply_destruction_state(blob), "apply_destruction_state")
+	await frames(2)
+	var max_err := 0.0
+	for i in 5:
+		check(a.get_chunk_state(i) == b.get_chunk_state(i), "state of chunk %d restored (%d vs %d)" % [i, a.get_chunk_state(i), b.get_chunk_state(i)])
+		if a.get_chunk_state(i) != XPBDDestructibleStructure3D.CHUNK_STATE_DESTROYED:
+			max_err = max(max_err, a.get_chunk_transform(i, false).origin.distance_to(b.get_chunk_transform(i, false).origin))
+	check(max_err < 0.02, "restored poses match, max error %.4f" % max_err)
+	print("[PASS] properties/save state (blob=%d bytes, pose err=%.4f)" % [blob.size(), max_err])
+	a.queue_free(); b.queue_free()
+	await frames(2)
+
+func test_building_perf(world: Node) -> void:
+	var s := XPBDDestructibleStructure3D.new()
+	s.preset = XPBDDestructibleStructure3D.PRESET_TWO_STORY_BUILDING
+	s.quality_override = XPBDDestructibleStructure3D.QUALITY_HIGH_ULTRA
+	s.position = Vector3(-12, 0, -12)
+	world.add_child(s)
+	hook(s)
+	await frames(2)
+	var p := s.global_position
+	for o in [Vector3(-2.36, 1.1, -1.96), Vector3(2.36, 1.1, -1.96), Vector3(-2.36, 1.1, 1.96)]:
+		s.apply_blast(p + o, 1.75, 7.2, 2.8, XPBDDestructibleStructure3D.DMG_EXPLOSIVE)
+	var worst := 0.0
+	var total := 0.0
+	var n := 300
+	for f in n:
+		await get_tree().physics_frame
+		var ms: float = s.get_stats().get("total_ms", 0.0)
+		worst = max(worst, ms)
+		total += ms
+		var st := s.get_chunk_states()
+		var tr := s.get_chunk_transforms(true)
+		check(st.size() == tr.size(), "readback sizes agree during collapse") if f == 100 else null
+	var stats: Dictionary = s.get_stats()
+	check(_released.size() > 0, "collapse emitted chunks_released")
+	check(int(stats.get("broken_bonds", 0)) > 20, "collapse broke bonds")
+	check(total / n < 3.0, "solver average %.3f ms/frame under 3 ms" % (total / n))
+	var finite := true
+	for t in s.get_chunk_transforms(true):
+		if not t.origin.is_finite():
+			finite = false
+	check(finite, "all chunk transforms finite after collapse")
+	print("[PASS] building collapse perf: chunks=%d avg=%.3f ms worst=%.3f ms released_events=%d slept_events=%d" % [s.get_chunk_count(), total / n, worst, _released.size(), _slept.size()])
+	s.queue_free()
+	await frames(2)

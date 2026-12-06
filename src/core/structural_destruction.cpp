@@ -401,10 +401,51 @@ bool sat_obb_obb(
     return true;
 }
 
+constexpr int HULL_MAX_EDGE_DIRS = 12;
+constexpr size_t HULL_MAX_VERTS = 48;
+
+// Unique undirected edge directions of a hull in its local frame. Returns -1 when there are more
+// than HULL_MAX_EDGE_DIRS (the hull is then too faceted for the edge-edge stage).
+int collect_hull_edge_dirs(const ConvexPolyhedron& g, Vec3* out) {
+    int count = 0;
+    for (const auto& f : g.faces) {
+        const size_t nv = f.verts.size();
+        for (size_t i = 0; i < nv; ++i) {
+            Vec3 e = f.verts[(i + 1) % nv] - f.verts[i];
+            float len = e.length();
+            if (len < 1e-5f) continue;
+            e = e * (1.0f / len);
+            bool dup = false;
+            for (int k = 0; k < count && !dup; ++k) dup = std::abs(out[k].dot(e)) > 0.999f;
+            if (dup) continue;
+            if (count == HULL_MAX_EDGE_DIRS) return -1;
+            out[count++] = e;
+        }
+    }
+    return count;
+}
+
+void cache_hull_edge_dirs(ConvexPolyhedron& g) {
+    Vec3 dirs[HULL_MAX_EDGE_DIRS];
+    const int n = collect_hull_edge_dirs(g, dirs);
+    g.edge_dirs.assign(dirs, dirs + std::max(0, n));
+    g.edge_dirs_cached = true;
+    float r2 = 0.0f;
+    for (const auto& v : g.unique_verts) r2 = std::max(r2, v.length_sq());
+    g.bound_radius = std::sqrt(r2);
+}
+
+// Radius of the sphere around the chunk centre that contains both its box and its hull contact shape
+inline float chunk_contact_radius(const DestructibleChunk& c) {
+    const float box_r = c.half_extents.length();
+    return (c.geometry.bound_radius > 0.0f) ? std::min(box_r, c.geometry.bound_radius * 1.02f) : box_r;
+}
+
 // Narrow the OBB contact down to the chunks' real convex hulls (wheels, wedges, Voronoi cells).
-// Tests every face plane of both hulls: a separating face rejects the contact outright, otherwise the
-// shallowest face replaces the OBB axis when it is shallower. Plain boxes keep the OBB result as is.
-// `n` points from A to B. Returns false when the hulls do not actually touch.
+// Tests the face planes of both hulls, plus edge x edge axes for simple shape pairs: a separating
+// axis rejects the contact outright, otherwise the shallowest axis replaces the OBB one when it is
+// shallower. Plain boxes keep the OBB result as is. `n` points from A to B.
+// Returns false when the hulls do not actually touch.
 bool refine_contact_with_hulls(
     const DestructibleChunk& a, const Vec3& pa, const Quat& qa,
     const DestructibleChunk& b, const Vec3& pb, const Quat& qb,
@@ -412,99 +453,100 @@ bool refine_contact_with_hulls(
 ) {
     const auto& ga = a.geometry;
     const auto& gb = b.geometry;
-    if (ga.faces.empty() || gb.faces.empty() || ga.unique_verts.size() < 4u || gb.unique_verts.size() < 4u) return true;
-    const bool box_a = ga.faces.size() == 6u && ga.unique_verts.size() == 8u;
-    const bool box_b = gb.faces.size() == 6u && gb.unique_verts.size() == 8u;
+    const size_t va_n = ga.unique_verts.size();
+    const size_t vb_n = gb.unique_verts.size();
+    if (ga.faces.empty() || gb.faces.empty() || va_n < 4u || vb_n < 4u) return true;
+    if (va_n > HULL_MAX_VERTS || vb_n > HULL_MAX_VERTS) return true;
+    const bool box_a = ga.faces.size() == 6u && va_n == 8u;
+    const bool box_b = gb.faces.size() == 6u && vb_n == 8u;
     if (box_a && box_b) return true;
+
+    // Both hulls in world space, relative to A's centre (keeps the dot products small and exact)
+    Vec3 wa[HULL_MAX_VERTS], wb[HULL_MAX_VERTS];
+    const Vec3 delta = pb - pa;
+    for (size_t i = 0; i < vb_n; ++i) wb[i] = delta + qb.rotate(gb.unique_verts[i]);
 
     float best_pen = 1e30f;
     Vec3 best_n = n;
     Vec3 best_pt = contact_pt;
-    // Faces of `ref` against the vertices of `inc`; sign = +1 when ref is A (normal already points A->B)
-    auto scan = [&](const ConvexPolyhedron& ref, const Vec3& pr, const Quat& qr,
-                    const ConvexPolyhedron& inc, const Vec3& pi, const Quat& qi, float sign) -> bool {
+
+    // Face planes of `ref` against the vertices of the other hull. `toward` points from ref to the
+    // other hull: a face looking away from it can neither separate the pair nor be the contact face.
+    auto scan = [&](const ConvexPolyhedron& ref, const Quat& qr, const Vec3& ref_origin,
+                    const Vec3* inc, size_t inc_n, const Vec3& toward, float sign) -> bool {
         for (const auto& f : ref.faces) {
             if (f.verts.empty()) continue;
-            Vec3 nw = qr.rotate(f.normal);
-            float dw = nw.dot(pr + qr.rotate(f.verts[0]));
-            Vec3 nl = qi.inv_rotate(nw);
-            float dl = dw - nw.dot(pi);
+            const Vec3 nw = qr.rotate(f.normal);
+            if (nw.dot(toward) <= 0.0f) continue;
+            const float dw = nw.dot(ref_origin + qr.rotate(f.verts[0]));
             float min_sd = 1e30f;
-            Vec3 deep{0, 0, 0};
-            for (const auto& v : inc.unique_verts) {
-                float sd = nl.dot(v) - dl;
-                if (sd < min_sd) { min_sd = sd; deep = v; }
+            size_t deep = 0;
+            for (size_t i = 0; i < inc_n; ++i) {
+                const float sd = nw.dot(inc[i]);
+                if (sd < min_sd) { min_sd = sd; deep = i; }
             }
+            min_sd -= dw;
             if (min_sd > 0.0f) return false; // this face separates the hulls
             if (-min_sd < best_pen) {
                 best_pen = -min_sd;
                 best_n = nw * sign;
-                best_pt = pi + qi.rotate(deep) + nw * (0.5f * best_pen);
+                best_pt = inc[deep] + nw * (0.5f * best_pen);
             }
         }
         return true;
     };
-    if (!scan(ga, pa, qa, gb, pb, qb, 1.0f)) return false;
-    if (!scan(gb, pb, qb, ga, pa, qa, -1.0f)) return false;
+    if (!scan(ga, qa, Vec3{0, 0, 0}, wb, vb_n, delta, 1.0f)) return false;
+    for (size_t i = 0; i < va_n; ++i) wa[i] = qa.rotate(ga.unique_verts[i]); // only needed past this point
+    if (!scan(gb, qb, delta, wa, va_n, delta * -1.0f, -1.0f)) return false;
 
     // Edge x edge axes: without them two hulls that pass corner to corner (a diamond beside a pillar)
-    // still report a face contact. Edge directions are deduplicated; very faceted pairs skip this stage.
-    constexpr int MAX_DIRS = 12;
-    Vec3 dirs_a[MAX_DIRS], dirs_b[MAX_DIRS];
-    auto collect_dirs = [](const ConvexPolyhedron& g, const Quat& q, Vec3* out) -> int {
-        int count = 0;
-        for (const auto& f : g.faces) {
-            const size_t nv = f.verts.size();
-            for (size_t i = 0; i < nv; ++i) {
-                Vec3 e = f.verts[(i + 1) % nv] - f.verts[i];
-                float len = e.length();
-                if (len < 1e-5f) continue;
-                e = e * (1.0f / len);
-                bool dup = false;
-                for (int k = 0; k < count && !dup; ++k) dup = std::abs(out[k].dot(e)) > 0.999f;
-                if (dup) continue;
-                if (count == MAX_DIRS) return -1;
-                out[count++] = e;
-            }
+    // still report a face contact. Only for simple shape pairs; faceted hulls rely on their faces.
+    Vec3 tmp_a[HULL_MAX_EDGE_DIRS], tmp_b[HULL_MAX_EDGE_DIRS];
+    auto local_dirs = [](const ConvexPolyhedron& g, Vec3* tmp, int& count) -> const Vec3* {
+        if (g.edge_dirs_cached) {
+            count = static_cast<int>(g.edge_dirs.size());
+            return g.edge_dirs.data();
         }
-        for (int k = 0; k < count; ++k) out[k] = q.rotate(out[k]);
-        return count;
+        count = collect_hull_edge_dirs(g, tmp);
+        return tmp;
     };
-    const int na = collect_dirs(ga, qa, dirs_a);
-    const int nb = na > 0 ? collect_dirs(gb, qb, dirs_b) : -1;
+    int na = 0, nb = 0;
+    const Vec3* la = local_dirs(ga, tmp_a, na);
+    const Vec3* lb = na > 0 ? local_dirs(gb, tmp_b, nb) : nullptr;
     if (na > 0 && nb > 0 && na * nb <= 36) {
-        const Vec3 delta = pb - pa;
+        Vec3 da[HULL_MAX_EDGE_DIRS], db[HULL_MAX_EDGE_DIRS];
+        for (int i = 0; i < na; ++i) da[i] = qa.rotate(la[i]);
+        for (int j = 0; j < nb; ++j) db[j] = qb.rotate(lb[j]);
         for (int i = 0; i < na; ++i) {
             for (int j = 0; j < nb; ++j) {
-                Vec3 axis = dirs_a[i].cross(dirs_b[j]);
-                float len = axis.length();
+                Vec3 axis = da[i].cross(db[j]);
+                const float len = axis.length();
                 if (len < 1e-4f) continue;
                 axis = axis * (1.0f / len);
                 if (axis.dot(delta) < 0.0f) axis = axis * -1.0f;
-                Vec3 la = qa.inv_rotate(axis);
-                Vec3 lb = qb.inv_rotate(axis);
                 float max_a = -1e30f, min_b = 1e30f;
-                Vec3 deep{0, 0, 0};
-                for (const auto& v : ga.unique_verts) max_a = std::max(max_a, la.dot(v));
-                for (const auto& v : gb.unique_verts) {
-                    float d = lb.dot(v);
-                    if (d < min_b) { min_b = d; deep = v; }
+                size_t deep = 0;
+                for (size_t k = 0; k < va_n; ++k) max_a = std::max(max_a, axis.dot(wa[k]));
+                for (size_t k = 0; k < vb_n; ++k) {
+                    const float d = axis.dot(wb[k]);
+                    if (d < min_b) { min_b = d; deep = k; }
                 }
-                float overlap = (max_a + axis.dot(pa)) - (min_b + axis.dot(pb));
+                const float overlap = max_a - min_b;
                 if (overlap < 0.0f) return false;
                 // Slight bias toward face contacts: they give steadier resting normals
                 if (overlap < best_pen * 0.95f) {
                     best_pen = overlap;
                     best_n = axis;
-                    best_pt = pb + qb.rotate(deep) + axis * (0.5f * overlap);
+                    best_pt = wb[deep] + axis * (0.5f * overlap);
                 }
             }
         }
     }
+
     if (best_pen < pen) {
         pen = best_pen;
         n = best_n;
-        contact_pt = best_pt;
+        contact_pt = pa + best_pt;
     }
     return true;
 }
@@ -547,6 +589,7 @@ uint32_t StructuralDestructionSolver::add_poly_chunk(
 ) {
     DestructibleChunk c;
     c.geometry = finalized_poly;
+    cache_hull_edge_dirs(c.geometry);
     c.rest_pos = world_offset + rot.rotate(finalized_poly.centroid);
     c.rest_rot = rot.normalized();
     c.pos = c.rest_pos;
@@ -3159,14 +3202,16 @@ void StructuralDestructionSolver::resolve_island_world_collisions(
         Vec3 r;
         Vec3 n;
         Vec3 col_vel;
-        float fric = 0.5f;
-        float rest = 0.0f;
-        float vn0 = 0.0f;
-        float jn_acc = 0.0f;
-        float jt_acc = 0.0f;
+        Vec3 ang_n;   // I^-1 (r x n)
+        float fric;
+        float rest;
+        float vn0;
+        float w_eff;
+        float jn_acc;
+        float jt_acc;
     };
     constexpr size_t kMaxContacts = 96;
-    WorldContact contacts[kMaxContacts];
+    WorldContact contacts[kMaxContacts]; // deliberately uninitialised: every used slot is filled below
     size_t contact_count = 0;
 
     auto resolve_point = [&](const Vec3& pt, const Vec3& normal, float pen, float col_fric, float col_rest, const Vec3& col_vel) {
@@ -3179,7 +3224,7 @@ void StructuralDestructionSolver::resolve_island_world_collisions(
 
         float lambda_pos = pen / w_eff;
         isl.pos += normal * (lambda_pos * isl.inv_mass);
-        Vec3 d_theta = world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, r.cross(normal * lambda_pos));
+        Vec3 d_theta = ang_term * lambda_pos;
         if (d_theta.length_sq() > 1e-12f) {
             Quat dq{0.5f * d_theta.x, 0.5f * d_theta.y, 0.5f * d_theta.z, 0.0f};
             Quat delta_q = dq * isl.rot;
@@ -3199,48 +3244,65 @@ void StructuralDestructionSolver::resolve_island_world_collisions(
 
     auto solve_contact_velocities = [&]() {
         if (contact_count == 0) return;
+        // World-space inverse inertia as a matrix: the orientation is fixed for the velocity solve,
+        // so every I^-1 * v below is three dot products instead of two quaternion rotations
+        const Vec3 wi_x = world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, {1, 0, 0});
+        const Vec3 wi_y = world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, {0, 1, 0});
+        const Vec3 wi_z = world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, {0, 0, 1});
+        auto inv_inertia = [&](const Vec3& v) { return wi_x * v.x + wi_y * v.y + wi_z * v.z; };
+
         for (size_t k = 0; k < contact_count; ++k) {
             WorldContact& c = contacts[k];
+            const Vec3 r_cross_n = c.r.cross(c.n);
+            c.ang_n = inv_inertia(r_cross_n);
+            c.w_eff = isl.inv_mass + r_cross_n.dot(c.ang_n);
             c.vn0 = ((isl.vel + isl.ang_vel.cross(c.r)) - c.col_vel).dot(c.n);
+            c.jn_acc = 0.0f;
+            c.jt_acc = 0.0f;
         }
+        const float restitution = isl.restitution;
         constexpr int kSweeps = 4;
         for (int sweep = 0; sweep < kSweeps; ++sweep) {
+            float max_dv = 0.0f; // largest velocity change any impulse of this sweep caused
             for (size_t step_k = 0; step_k < contact_count; ++step_k) {
                 WorldContact& c = contacts[(sweep & 1) ? (contact_count - 1 - step_k) : step_k];
-                Vec3 r_cross_n = c.r.cross(c.n);
-                float w_eff = isl.inv_mass + r_cross_n.dot(world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, r_cross_n));
-                if (w_eff <= 1e-8f) continue;
+                if (c.w_eff <= 1e-8f) continue;
 
                 Vec3 v_pt = (isl.vel + isl.ang_vel.cross(c.r)) - c.col_vel;
                 float vn = v_pt.dot(c.n);
-                float bounce = (c.vn0 < -1.2f) ? (-std::max(isl.restitution, c.rest) * c.vn0) : 0.0f;
-                float new_acc = std::max(0.0f, c.jn_acc + (bounce - vn) / w_eff);
+                float bounce = (c.vn0 < -1.2f) ? (-std::max(restitution, c.rest) * c.vn0) : 0.0f;
+                float new_acc = std::max(0.0f, c.jn_acc + (bounce - vn) / c.w_eff);
                 float dj = new_acc - c.jn_acc;
                 c.jn_acc = new_acc;
                 if (dj != 0.0f) {
-                    Vec3 imp_n = c.n * dj;
-                    isl.vel += imp_n * isl.inv_mass;
-                    isl.ang_vel += world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, c.r.cross(imp_n));
+                    isl.vel += c.n * (dj * isl.inv_mass);
+                    isl.ang_vel += c.ang_n * dj;
+                    max_dv = std::max(max_dv, std::abs(dj) * c.w_eff);
+                    v_pt = (isl.vel + isl.ang_vel.cross(c.r)) - c.col_vel;
                 }
+                if (c.jn_acc <= 0.0f) continue;
 
-                v_pt = (isl.vel + isl.ang_vel.cross(c.r)) - c.col_vel;
                 Vec3 vt = v_pt - c.n * v_pt.dot(c.n);
-                float vt_len = vt.length();
-                if (vt_len > 1e-4f && c.jn_acc > 0.0f) {
-                    Vec3 t_dir = vt / vt_len;
-                    Vec3 r_cross_t = c.r.cross(t_dir);
-                    float wt = isl.inv_mass + r_cross_t.dot(world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, r_cross_t));
+                float vt_len_sq = vt.length_sq();
+                if (vt_len_sq > 1e-8f) {
                     float mu = std::sqrt(isl.friction * std::max(0.05f, c.fric));
-                    float budget = std::max(0.0f, mu * c.jn_acc - c.jt_acc);
-                    float j_t = std::min(vt_len / std::max(1e-6f, wt), budget);
-                    if (j_t > 0.0f) {
+                    float budget = mu * c.jn_acc - c.jt_acc;
+                    if (budget > 0.0f) {
+                        float vt_len = std::sqrt(vt_len_sq);
+                        Vec3 t_dir = vt / vt_len;
+                        Vec3 r_cross_t = c.r.cross(t_dir);
+                        Vec3 ang_t = inv_inertia(r_cross_t);
+                        float wt = isl.inv_mass + r_cross_t.dot(ang_t);
+                        float j_t = std::min(vt_len / std::max(1e-6f, wt), budget);
                         c.jt_acc += j_t;
-                        Vec3 imp_t = t_dir * (-j_t);
-                        isl.vel += imp_t * isl.inv_mass;
-                        isl.ang_vel += world_inv_inertia_mul(isl.rot, isl.inv_inertia_local, c.r.cross(imp_t));
+                        isl.vel -= t_dir * (j_t * isl.inv_mass);
+                        isl.ang_vel -= ang_t * j_t;
+                        max_dv = std::max(max_dv, j_t * wt);
                     }
                 }
             }
+            // Converged: another sweep would change no contact point by more than 0.01 mm/s
+            if (max_dv < 1e-5f) break;
         }
 
         float best_j = 0.0f;
@@ -3362,12 +3424,12 @@ void StructuralDestructionSolver::resolve_island_static_collisions_sat(float /*h
             const auto& dc = chunks_[ci];
             Vec3 dp = isl.pos + isl.rot.rotate(dc.island_local_pos);
             Quat dr = (isl.rot * dc.island_local_rot).normalized();
-            float dr_s = dc.half_extents.length();
+            float dr_s = chunk_contact_radius(dc);
 
             for (uint32_t si : static_chunks) {
                 if (resolved >= 3) break;
                 const auto& sc = chunks_[si];
-                float sr = dr_s + sc.half_extents.length();
+                float sr = dr_s + chunk_contact_radius(sc);
                 if ((sc.pos - dp).length_sq() >= sr * sr) continue;
 
                 Vec3 n{0, 1, 0};
@@ -3450,13 +3512,13 @@ void StructuralDestructionSolver::resolve_island_pair_collisions_sat() {
                 const auto& ca = chunks_[ca_idx];
                 Vec3 pa = a.pos + a.rot.rotate(ca.island_local_pos);
                 Quat ra_q = (a.rot * ca.island_local_rot).normalized();
-                float ra_s = ca.half_extents.length();
+                float ra_s = chunk_contact_radius(ca);
 
                 for (uint32_t cb_idx : b.chunks) {
                     if (contacts_resolved >= 3) break;
                     const auto& cb = chunks_[cb_idx];
                     Vec3 pb = b.pos + b.rot.rotate(cb.island_local_pos);
-                    float rb_s = cb.half_extents.length();
+                    float rb_s = chunk_contact_radius(cb);
                     float sr = ra_s + rb_s;
                     if ((pb - pa).length_sq() >= sr * sr) continue;
 

@@ -126,6 +126,11 @@ structure.build_bonds_auto(0.06)                   # or commit_chunks() to keep 
 - `wake_trigger_speed` (default `0.2 m/s`) is the collider speed below which resting rubble is never woken or kicked; it is independent of `impact_trigger_speed`. Raise it so a character walking past does not disturb settled pieces.
 - Fire pacing is per material: `set_material_properties(MAT_WOOD, {"fire_spread_rate": 0.42, "fire_bond_burn_rate": 0.58})`.
 
+**Try it:** `demo/scenes/chunk_api_showcase.tscn` plays all of the above (cuts, release, destroy, rolling wheel, state dots from the CPU readback, signal log). `demo/tests/destruction_api_smoke.gd` is a headless check of the same API:
+```bash
+godot --headless --path demo -s tests/destruction_api_smoke.gd
+```
+
 ---
 
 ## 4. Full Look Configurability, `.tres` Presets & Custom Shaders
