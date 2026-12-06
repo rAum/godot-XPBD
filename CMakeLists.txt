@@ -5,7 +5,7 @@ if(WIN32 AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded" CACHE STRING "Static MSVC runtime matching godot-cpp")
 endif()
 
-project(godot_xpbd_physics VERSION 0.4.2 LANGUAGES CXX)
+project(godot_xpbd_physics VERSION 0.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
