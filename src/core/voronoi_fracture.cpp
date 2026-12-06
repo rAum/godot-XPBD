@@ -349,34 +349,127 @@ ConvexPolyhedron make_convex_hull(const std::vector<Vec3>& points) {
     const size_t n = pts.size();
     if (n < 4u) return p;
 
-    // 3. Brute-force supporting planes (n <= 64): a triple spans a hull face when every point is on one side
-    struct HullPlane { Vec3 n; float d; };
-    std::vector<HullPlane> planes;
+    // 3. Incremental 3D convex hull (O(N * F), n <= 64): build initial tetrahedron, expand by horizon edges,
+    //    then collect unique supporting planes so coplanar triangles merge cleanly into polygonal faces in step 4.
     const float min_cross = diag * diag * 1e-6f;
-    for (size_t i = 0; i < n; ++i) {
-        for (size_t j = i + 1; j < n; ++j) {
-            for (size_t k = j + 1; k < n; ++k) {
-                Vec3 nrm = (pts[j] - pts[i]).cross(pts[k] - pts[i]);
-                float len = nrm.length();
-                if (len < min_cross) continue;
-                nrm = nrm / len;
-                float d = nrm.dot(pts[i]);
-                bool pos = false, neg = false;
-                for (size_t m = 0; m < n && !(pos && neg); ++m) {
-                    float sd = nrm.dot(pts[m]) - d;
-                    if (sd > eps) pos = true;
-                    else if (sd < -eps) neg = true;
-                }
-                if (pos && neg) continue;
-                if (!pos && !neg) return p; // Every point coplanar: no volume
-                if (pos) { nrm = -nrm; d = -d; }
-                bool known = false;
-                for (const auto& q : planes) {
-                    if (q.n.dot(nrm) > 0.9995f && std::abs(q.d - d) < eps * 4.0f) { known = true; break; }
-                }
-                if (!known) planes.push_back({nrm, d});
+    uint32_t i0 = 0;
+    for (uint32_t i = 1; i < n; ++i) {
+        if (pts[i].x < pts[i0].x) i0 = i;
+    }
+    uint32_t i1 = i0;
+    float best_d2 = -1.0f;
+    for (uint32_t i = 0; i < n; ++i) {
+        float d2 = (pts[i] - pts[i0]).length_sq();
+        if (d2 > best_d2) { best_d2 = d2; i1 = i; }
+    }
+    if (best_d2 < eps * eps * 4.0f) return p;
+
+    const Vec3 line_dir = (pts[i1] - pts[i0]).normalized();
+    uint32_t i2 = i0;
+    best_d2 = -1.0f;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (i == i0 || i == i1) continue;
+        float d2 = (pts[i] - pts[i0]).cross(line_dir).length_sq();
+        if (d2 > best_d2) { best_d2 = d2; i2 = i; }
+    }
+    if (best_d2 < eps * eps * 4.0f) return p;
+
+    const Vec3 base_n = (pts[i1] - pts[i0]).cross(pts[i2] - pts[i0]).normalized();
+    const float base_d = base_n.dot(pts[i0]);
+    uint32_t i3 = i0;
+    float best_pd = -1.0f;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (i == i0 || i == i1 || i == i2) continue;
+        float pd = std::abs(base_n.dot(pts[i]) - base_d);
+        if (pd > best_pd) { best_pd = pd; i3 = i; }
+    }
+    if (best_pd <= eps * 2.0f) return p; // Every point coplanar: no volume
+
+    const Vec3 interior = (pts[i0] + pts[i1] + pts[i2] + pts[i3]) * 0.25f;
+
+    struct HullTri {
+        uint32_t a, b, c;
+        Vec3 n;
+        float d;
+    };
+    std::vector<HullTri> tris;
+    tris.reserve(n * 2u);
+
+    auto make_tri = [&](uint32_t a, uint32_t b, uint32_t c) -> bool {
+        Vec3 nrm = (pts[b] - pts[a]).cross(pts[c] - pts[a]);
+        float len = nrm.length();
+        if (len < min_cross) return false;
+        nrm = nrm / len;
+        float d = nrm.dot(pts[a]);
+        if (nrm.dot(interior) > d) {
+            std::swap(b, c);
+            nrm = -nrm;
+            d = -d;
+        }
+        tris.push_back({a, b, c, nrm, d});
+        return true;
+    };
+
+    make_tri(i0, i1, i2);
+    make_tri(i0, i1, i3);
+    make_tri(i1, i2, i3);
+    make_tri(i2, i0, i3);
+    if (tris.size() < 4u) return p;
+
+    std::vector<uint8_t> vis;
+    std::vector<std::pair<uint32_t, uint32_t>> vis_edges;
+    for (uint32_t m = 0; m < n; ++m) {
+        if (m == i0 || m == i1 || m == i2 || m == i3) continue;
+        vis.assign(tris.size(), 0u);
+        bool any_vis = false;
+        for (size_t t = 0; t < tris.size(); ++t) {
+            if (tris[t].n.dot(pts[m]) - tris[t].d > eps) {
+                vis[t] = 1u;
+                any_vis = true;
             }
         }
+        if (!any_vis) continue;
+
+        vis_edges.clear();
+        for (size_t t = 0; t < tris.size(); ++t) {
+            if (!vis[t]) continue;
+            vis_edges.emplace_back(tris[t].a, tris[t].b);
+            vis_edges.emplace_back(tris[t].b, tris[t].c);
+            vis_edges.emplace_back(tris[t].c, tris[t].a);
+        }
+
+        // Compact non-visible triangles
+        size_t keep = 0;
+        for (size_t t = 0; t < tris.size(); ++t) {
+            if (!vis[t]) tris[keep++] = tris[t];
+        }
+        tris.resize(keep);
+
+        // Horizon edges are directed edges of visible triangles whose reverse is NOT also visible
+        for (size_t e = 0; e < vis_edges.size(); ++e) {
+            const auto [u, v] = vis_edges[e];
+            bool shared = false;
+            for (size_t o = 0; o < vis_edges.size(); ++o) {
+                if (vis_edges[o].first == v && vis_edges[o].second == u) {
+                    shared = true;
+                    break;
+                }
+            }
+            if (!shared) {
+                make_tri(u, v, m);
+            }
+        }
+    }
+
+    struct HullPlane { Vec3 n; float d; };
+    std::vector<HullPlane> planes;
+    planes.reserve(tris.size());
+    for (const auto& t : tris) {
+        bool known = false;
+        for (const auto& q : planes) {
+            if (q.n.dot(t.n) > 0.9995f && std::abs(q.d - t.d) < eps * 4.0f) { known = true; break; }
+        }
+        if (!known) planes.push_back({t.n, t.d});
     }
     if (planes.size() < 4u) return p;
 

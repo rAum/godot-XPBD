@@ -1396,6 +1396,76 @@ static void test_wake_threshold_and_fire_rate_parameters() {
     std::printf("[PASS] test_wake_threshold_and_fire_rate_parameters (burned_default=%u, burned_zero_rate=%u)\n", default_burn, no_burn);
 }
 
+static void test_inplace_quickload_and_incremental_convex_hull() {
+    // 1. In-place quickload: serialize intact -> collapse & destroy -> deserialize intact onto the SAME solver
+    StructuralDestructionSolver s;
+    for (int i = 0; i < 4; ++i) {
+        s.add_chunk({0.0f, 0.25f + 0.5f * i, 0.0f}, Quat{}, {0.25f, 0.25f, 0.25f},
+                    DestructionMaterialType::WOOD, ChunkRole::STRUCTURAL,
+                    i == 0 ? CHUNK_GROUNDED : CHUNK_NONE);
+    }
+    s.auto_generate_bonds(0.06f, 1.0f);
+    s.analyze_structure();
+    CHECK(s.is_intact());
+    const std::vector<uint8_t> intact_blob = s.serialize_state();
+
+    // Damage, release, destroy, and step so chunks fall and an island is live
+    CHECK(s.destroy_chunk(3, false));
+    CHECK(s.release_chunk(2, {2.0f, 0.5f, 0.0f}));
+    for (int f = 0; f < 30; ++f) s.step(1.0f / 60.0f);
+    CHECK(!s.is_intact());
+    CHECK(s.chunk_state(3) == ChunkSimState::DESTROYED);
+    CHECK(s.chunk_state(2) == ChunkSimState::FALLING);
+    const std::vector<uint8_t> mid_blob = s.serialize_state();
+    const Vec3 mid_pos_2 = s.chunks()[2].pos;
+
+    // Quickload back to intact in-place
+    CHECK(s.deserialize_state(intact_blob.data(), intact_blob.size()));
+    CHECK(s.is_intact());
+    CHECK(s.islands().empty());
+    for (uint32_t i = 0; i < 4u; ++i) {
+        CHECK(s.chunk_state(i) == ChunkSimState::STATIC);
+        CHECK((s.chunks()[i].pos - s.chunks()[i].rest_pos).length() < 1e-4f);
+    }
+    for (const auto& b : s.bonds()) {
+        CHECK(!b.broken);
+        CHECK(std::abs(b.health - 1.0f) < 1e-4f);
+    }
+
+    // Quickload forward again to the mid-collapse snapshot in-place
+    CHECK(s.deserialize_state(mid_blob.data(), mid_blob.size()));
+    CHECK(!s.is_intact());
+    CHECK(s.chunk_state(3) == ChunkSimState::DESTROYED);
+    CHECK(s.chunk_state(2) == ChunkSimState::FALLING);
+    CHECK((s.chunks()[2].pos - mid_pos_2).length() < 0.01f);
+
+    // 2. Incremental 3D convex hull on a 64-point Fibonacci sphere (exact volume & outward normals)
+    std::vector<Vec3> sphere_pts;
+    sphere_pts.reserve(64);
+    constexpr float kTestPi = 3.14159265358979323846f;
+    const float golden = kTestPi * (3.0f - std::sqrt(5.0f));
+    for (uint32_t k = 0; k < 64u; ++k) {
+        float y = 1.0f - 2.0f * (static_cast<float>(k) + 0.5f) / 64.0f;
+        float r = std::sqrt(std::max(0.0f, 1.0f - y * y));
+        float a = golden * static_cast<float>(k);
+        sphere_pts.push_back({std::cos(a) * r, y, std::sin(a) * r});
+    }
+    ConvexPolyhedron hull = make_convex_hull(sphere_pts);
+    finalize_convex_polyhedron(hull);
+    CHECK(!hull.empty());
+    CHECK(hull.faces.size() >= 60u);
+    const float exact_unit_sphere_vol = (4.0f / 3.0f) * kTestPi;
+    CHECK(hull.volume > exact_unit_sphere_vol * 0.80f && hull.volume <= exact_unit_sphere_vol * 1.01f);
+    for (const auto& f : hull.faces) {
+        CHECK(f.verts.size() >= 3u);
+        // Every face normal must point outward from the centre
+        CHECK(f.normal.dot(f.verts[0]) > 0.5f);
+    }
+
+    std::printf("[PASS] test_inplace_quickload_and_incremental_convex_hull (sphere_faces=%zu, vol=%.3f)\n",
+                hull.faces.size(), hull.volume);
+}
+
 int main() {
     test_3d_voronoi_volume_conservation_and_dual_faces();
     test_wooden_barrel_voronoi_and_visual_riders();
@@ -1421,6 +1491,7 @@ int main() {
     test_state_roundtrip_restores_removed_chunks_and_rubble_poses();
     test_body_contact_uses_convex_hull_not_bounding_box();
     test_split_chunk_along_cut();
+    test_inplace_quickload_and_incremental_convex_hull();
     std::printf("ALL SOTA STRUCTURAL DESTRUCTION TESTS PASSED!\n");
     return 0;
 }

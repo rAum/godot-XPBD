@@ -2814,11 +2814,18 @@ void XPBDDestructibleStructure3D::sync_godot_physics_colliders() {
         const size_t n = std::min(chunks.size(), static_chunk_shape_idx_.size());
         for (size_t i = 0; i < n; ++i) {
             int32_t sidx = static_chunk_shape_idx_[i];
-            if (sidx < 0 || static_chunk_disabled_[i]) continue;
-            if (chunks[i].flags & (CHUNK_DYNAMIC | CHUNK_DEMOTED | CHUNK_DESTROYED)) {
+            if (sidx < 0) continue;
+            const bool should_disable = (chunks[i].flags & (CHUNK_DYNAMIC | CHUNK_DEMOTED | CHUNK_DESTROYED)) != 0;
+            if (should_disable && !static_chunk_disabled_[i]) {
                 ps->body_set_shape_disabled(static_body_rid_, sidx, true);
                 static_chunk_disabled_[i] = 1;
                 if (active_static_shapes_ > 0) --active_static_shapes_;
+                Vector3 wp = gx.xform(Vector3(chunks[i].rest_pos.x, chunks[i].rest_pos.y, chunks[i].rest_pos.z));
+                mark_navigation_dirty(wp, chunks[i].half_extents.length() + 0.4f);
+            } else if (!should_disable && static_chunk_disabled_[i]) {
+                ps->body_set_shape_disabled(static_body_rid_, sidx, false);
+                static_chunk_disabled_[i] = 0;
+                ++active_static_shapes_;
                 Vector3 wp = gx.xform(Vector3(chunks[i].rest_pos.x, chunks[i].rest_pos.y, chunks[i].rest_pos.z));
                 mark_navigation_dirty(wp, chunks[i].half_extents.length() + 0.4f);
             }
@@ -3195,9 +3202,11 @@ int XPBDDestructibleStructure3D::apply_cut(
 
 int XPBDDestructibleStructure3D::split_chunk(int chunk_id, const Vector3& world_plane_point, const Vector3& world_plane_normal) {
     if (!solver_ || chunk_id < 0 || use_prefractured_artist_mesh_ || (sdf_carvable_mode_ && live_sdf_.valid())) return -1;
-    Transform3D inv = get_global_transform().affine_inverse();
+    Transform3D gx = get_global_transform();
+    Transform3D inv = gx.affine_inverse();
     Vector3 lp = inv.xform(world_plane_point);
-    Vector3 ln = inv.basis.xform(world_plane_normal);
+    // Plane normals are covectors: transform via inverse-transpose (gx.basis^T) so non-uniform scale stays exact
+    Vector3 ln = gx.basis.transposed().xform(world_plane_normal);
     uint32_t created = solver_->split_chunk(static_cast<uint32_t>(chunk_id), {lp.x, lp.y, lp.z}, {ln.x, ln.y, ln.z});
     if (created == UINT32_MAX) return -1;
     rebuild_after_chunk_split();

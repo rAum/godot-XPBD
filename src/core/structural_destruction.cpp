@@ -2676,14 +2676,36 @@ bool StructuralDestructionSolver::deserialize_state(const uint8_t* data, size_t 
         if (len < fixed_len + pose_bytes) return false;
     }
 
+    // Reset dynamic/damaged state first so loading an earlier save in-place (quickload/rewind) works cleanly
+    islands_.clear();
+    hinge_joints_.clear();
+    rebar_stubs_.clear();
+    static_candidates_.clear();
+    static_contacts_.clear();
+    pair_candidates_.clear();
+    pair_contacts_.clear();
+    pending_events_.clear();
+    pending_debris_.clear();
+
+    for (uint32_t i = 0; i < nc; ++i) {
+        auto& ch = chunks_[i];
+        ch.pos = ch.rest_pos;
+        ch.rot = ch.rest_rot;
+        ch.island_index = -1;
+        ch.island_local_pos = {0, 0, 0};
+        ch.island_local_rot = {0, 0, 0, 1};
+        ch.plastic_sag = 0.0f;
+        ch.stress_ratio = 0.0f;
+        ch.flags &= ~(CHUNK_DYNAMIC | CHUNK_DEMOTED | CHUNK_DESTROYED);
+    }
+
     uint32_t broken_any = 0;
     for (uint32_t i = 0; i < nb; ++i) {
         bool br = (bits[i >> 3] & static_cast<uint8_t>(1u << (i & 7u))) != 0;
         bonds_[i].broken = br;
-        if (br) {
-            bonds_[i].health = 0.0f;
-            ++broken_any;
-        }
+        bonds_[i].health = br ? 0.0f : 1.0f;
+        bonds_[i].stress_ratio = 0.0f;
+        if (br) ++broken_any;
     }
     bool changed = broken_any > 0;
     for (uint32_t i = 0; i < nc; ++i) {
@@ -2691,10 +2713,11 @@ bool StructuralDestructionSolver::deserialize_state(const uint8_t* data, size_t 
         ch.burn_intensity = static_cast<float>(burns[i]) / 255.0f;
         if (!v2) continue;
         const uint8_t st = states[i];
-        if ((st & kStateRemoved) && !(ch.flags & (CHUNK_DEMOTED | CHUNK_DESTROYED))) {
+        if (st & kStateRemoved) {
             ch.flags |= CHUNK_DEMOTED | CHUNK_DESTROYED;
-            ch.flags &= ~CHUNK_DYNAMIC;
-            ch.island_index = -1;
+            changed = true;
+        }
+        if (st & kStateDynamic) {
             changed = true;
         }
         const bool grounded = (st & kStateGrounded) != 0;
@@ -2704,6 +2727,11 @@ bool StructuralDestructionSolver::deserialize_state(const uint8_t* data, size_t 
         }
     }
     if (!changed) {
+        intact_ = true;
+        graph_dirty_ = true;
+        analyze_structure();
+        update_visual_riders();
+        update_rebar_stubs();
         refresh_stats_counts();
         return true;
     }

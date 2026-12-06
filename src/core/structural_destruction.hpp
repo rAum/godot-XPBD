@@ -684,9 +684,9 @@ public:
     // Nearest non-destroyed chunk for gameplay attachment sockets (torches, chests, banners)
     int32_t find_nearest_chunk(const Vec3& local_pos, float max_dist = 2.0f) const;
 
-    // Compact binary delta serialization for Save/Load & Multiplayer replication.
-    // Stores broken bonds, burn, removed chunks, grounded flags and one pose per rigid body (so settled
-    // rubble comes back where it lay). Velocities are not stored. Apply onto a freshly built structure.
+    // Compact binary delta serialization for Save/Load & Multiplayer replication (v3 "XDS3").
+    // Stores broken bonds, burn, removed chunks, grounded flags, one pose per rigid body, and
+    // linear/angular velocities of bodies still moving. Safe to apply onto either a fresh or live structure.
     std::vector<uint8_t> serialize_state() const;
     bool deserialize_state(const uint8_t* data, size_t len);
 
