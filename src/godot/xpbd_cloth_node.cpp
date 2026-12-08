@@ -449,6 +449,7 @@ void XPBDCloth3D::rebuild_cloth() {
     gpu_pin_dirty_min_ = UINT32_MAX;
     gpu_pin_dirty_max_ = 0;
     pending_gpu_radial_impulse_ = false;
+    pending_gpu_tears_.clear();
     rest_clearance_captured_ = false;
     pending_gpu_snap_ = false;
     pending_gpu_teleport_ = false;
@@ -1302,8 +1303,29 @@ void XPBDCloth3D::_rt_step_gpu(uint64_t gen) {
         rt_step_snap_.updated_rest_clearance.clear();
         rt_step_snap_.updated_pin_strength_offset = 0;
         rt_step_snap_.updated_pin_strengths.clear();
+        rt_step_snap_.tear_ops.clear();
     }
-    gpu_compute_.step_on_render_thread(snap);
+    Callable tear_cb;
+    if (!snap.tear_ops.empty()) {
+        tear_cb = Callable(this, "_on_gpu_tear_mask_ready").bind(gen);
+    }
+    gpu_compute_.step_on_render_thread(snap, tear_cb);
+}
+
+void XPBDCloth3D::_on_gpu_tear_mask_ready(const PackedByteArray& data, uint64_t gen) {
+    if (gen != gpu_generation_.load(std::memory_order_acquire)) return;
+    RenderingServer* rs = RenderingServer::get_singleton();
+    if (!rs || !mesh_rid_.is_valid() || index_bytes_.is_empty() || render_indices_.empty()) return;
+    const size_t tri_count = render_indices_.size() / 3u;
+    if (static_cast<size_t>(data.size()) < tri_count * sizeof(uint32_t)) return;
+
+    const auto* raw = reinterpret_cast<const uint32_t*>(data.ptr());
+    std::vector<uint8_t> active(tri_count, 1u);
+    for (size_t t = 0; t < tri_count; ++t) {
+        active[t] = (raw[t] != 0u) ? 1u : 0u;
+    }
+    pack_active_index_buffer(render_indices_, active, index_is_16bit_, index_bytes_.ptrw());
+    rs->mesh_surface_update_index_region(mesh_rid_, 0, 0, index_bytes_);
 }
 
 void XPBDCloth3D::_rt_cleanup_gpu() {
@@ -1480,6 +1502,14 @@ void XPBDCloth3D::_physics_process(double delta) {
                     rt_step_snap_.radial_impulse_strength = pending_gpu_impulse_strength_;
                     pending_gpu_radial_impulse_ = false;
                 }
+                if (!pending_gpu_tears_.empty()) {
+                    rt_step_snap_.tear_ops.insert(
+                        rt_step_snap_.tear_ops.end(),
+                        pending_gpu_tears_.begin(),
+                        pending_gpu_tears_.end()
+                    );
+                    pending_gpu_tears_.clear();
+                }
                 if (pending_gpu_clearance_upload_) {
                     rt_step_snap_.updated_rest_clearance = solver_->particle_rest_clearance();
                     pending_gpu_clearance_upload_ = false;
@@ -1584,16 +1614,24 @@ void XPBDCloth3D::sync_cpu_mesh_to_rendering_server() {
 }
 
 int XPBDCloth3D::tear_in_sphere(const Vector3& world_center, float radius) {
-    if (!solver_ || gpu_active_) return 0;
+    if (!solver_ || radius <= 1e-5f) return 0;
     Vector3 p = world_space_sim_ ? world_center : get_global_transform().affine_inverse().xform(world_center);
+    if (gpu_active_) {
+        pending_gpu_tears_.push_back({{p.x, p.y, p.z}, {p.x, p.y, p.z}, radius, false});
+        return 1;
+    }
     return static_cast<int>(solver_->tear_constraints_in_sphere({p.x, p.y, p.z}, radius));
 }
 
 int XPBDCloth3D::tear_along_segment(const Vector3& world_a, const Vector3& world_b, float radius) {
-    if (!solver_ || gpu_active_) return 0;
+    if (!solver_ || radius <= 1e-5f) return 0;
     Transform3D inv = get_global_transform().affine_inverse();
     Vector3 a = world_space_sim_ ? world_a : inv.xform(world_a);
     Vector3 b = world_space_sim_ ? world_b : inv.xform(world_b);
+    if (gpu_active_) {
+        pending_gpu_tears_.push_back({{a.x, a.y, a.z}, {b.x, b.y, b.z}, radius, true});
+        return 1;
+    }
     return static_cast<int>(solver_->tear_constraints_along_segment({a.x, a.y, a.z}, {b.x, b.y, b.z}, radius));
 }
 
@@ -1666,6 +1704,7 @@ void XPBDCloth3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("_rt_init_gpu", "gen"), &XPBDCloth3D::_rt_init_gpu);
     ClassDB::bind_method(D_METHOD("_rt_step_gpu", "gen"), &XPBDCloth3D::_rt_step_gpu);
     ClassDB::bind_method(D_METHOD("_rt_cleanup_gpu"), &XPBDCloth3D::_rt_cleanup_gpu);
+    ClassDB::bind_method(D_METHOD("_on_gpu_tear_mask_ready", "data", "gen"), &XPBDCloth3D::_on_gpu_tear_mask_ready);
 
     ClassDB::bind_method(D_METHOD("rebuild_cloth"), &XPBDCloth3D::rebuild_cloth);
     ClassDB::bind_method(D_METHOD("teleport_reset"), &XPBDCloth3D::teleport_reset);

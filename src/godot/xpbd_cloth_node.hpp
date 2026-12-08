@@ -256,6 +256,7 @@ private:
     void _rt_init_gpu(uint64_t gen);
     void _rt_step_gpu(uint64_t gen);
     void _rt_cleanup_gpu();
+    void _on_gpu_tear_mask_ready(const godot::PackedByteArray& data, uint64_t gen);
 
     BackendMode backend_ = BACKEND_CPU_RENDERING_SERVER;
     bool gpu_active_ = false;
@@ -284,6 +285,7 @@ private:
     Vec3 pending_gpu_impulse_center_{0, 0, 0};
     float pending_gpu_impulse_radius_ = 0.0f;
     float pending_gpu_impulse_strength_ = 0.0f;
+    std::vector<GPUClothTearOp> pending_gpu_tears_;
 
     godot::Ref<godot::Mesh> source_mesh_;
     int surface_index_ = 0;

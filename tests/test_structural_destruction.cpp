@@ -606,9 +606,21 @@ static void test_sdf_arbitrary_mesh_slicing_crater_carving_and_disk_baking() {
 
     CHECK(tower_loaded.chunks().size() == tower_src.chunks().size());
     CHECK(tower_loaded.bonds().size() == tower_src.bonds().size());
+    CHECK(loaded.format_version == 2u);
     CHECK(loaded.opaque_verts.size() == ov.size());
     CHECK(loaded.glass_verts.size() == gv.size());
     CHECK(tower_loaded.stats().overloaded_bonds == 0u);
+
+    // 5b. Verify legacy "XPBDEST1" files still load and auto-upgrade to contact-based bonds!
+    std::vector<uint8_t> legacy_bin = bin;
+    legacy_bin[7] = '1';
+    BakedDestructionAsset legacy_loaded;
+    StructuralDestructionSolver tower_legacy;
+    CHECK(BakedDestructionAsset::deserialize_binary(legacy_bin.data(), legacy_bin.size(), legacy_loaded));
+    CHECK(legacy_loaded.format_version == 1u);
+    CHECK(legacy_loaded.restore_into_solver(tower_legacy));
+    CHECK(tower_legacy.chunks().size() == tower_src.chunks().size());
+    CHECK(!tower_legacy.bonds().empty());
 
     std::printf("[PASS] test_sdf_arbitrary_mesh_slicing_crater_carving_and_disk_baking (torus_vol=%.3f/%.3f, sliced_cells=%zu, crater_vox=%u, sn_tris=%zu, bake_KB=%.1f, load_ms=%.3f)\n",
                 mp.volume, analytic_vol, sliced.cells.size(), carved, sn_i.size() / 3u,

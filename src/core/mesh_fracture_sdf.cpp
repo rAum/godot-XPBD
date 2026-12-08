@@ -1218,19 +1218,36 @@ bool BakedDestructionAsset::restore_into_solver(StructuralDestructionSolver& sol
         ch.mass = std::max(0.4f, bc.mass);
         ch.cluster_id = bc.cluster_id;
         for (int c = 0; c < 4; ++c) ch.color[c] = bc.color[c];
-        if (!bc.hull_verts.empty()) {
+        if (bc.hull_verts.size() >= 4u) {
+            ConvexPolyhedron rebuilt = make_convex_hull(bc.hull_verts);
+            finalize_convex_polyhedron(rebuilt);
+            if (!rebuilt.empty()) {
+                // Re-center vertices around the original chunk origin (bc.hull_verts are already chunk-local)
+                ch.geometry = std::move(rebuilt);
+                ch.geometry.unique_verts = bc.hull_verts;
+            } else {
+                ch.geometry.unique_verts = bc.hull_verts;
+            }
+        } else if (!bc.hull_verts.empty()) {
             ch.geometry.unique_verts = bc.hull_verts;
         }
     }
 
-    for (const auto& bb : bonds) {
-        uint32_t bi = solver.add_bond(bb.chunk_a, bb.chunk_b, bb.contact_point, bb.contact_normal, bb.contact_area, 1.0f);
-        if (bi != UINT32_MAX) {
-            auto& b = const_cast<StructuralBond&>(solver.bonds()[bi]);
-            b.max_compression = bb.max_compression;
-            b.max_tension = bb.max_tension;
-            b.max_shear = bb.max_shear;
-            b.max_bending = bb.max_bending;
+    // Legacy v1 (.xpbd_dest "XPBDEST1") assets stored pre-v0.5 AABB bonds: auto-upgrade to contact-based bonds!
+    bool upgraded_bonds = false;
+    if (format_version < 2u && !bonds.empty()) {
+        upgraded_bonds = solver.auto_generate_bonds(0.08f, 1.0f) > 0u;
+    }
+    if (!upgraded_bonds) {
+        for (const auto& bb : bonds) {
+            uint32_t bi = solver.add_bond(bb.chunk_a, bb.chunk_b, bb.contact_point, bb.contact_normal, bb.contact_area, 1.0f);
+            if (bi != UINT32_MAX) {
+                auto& b = const_cast<StructuralBond&>(solver.bonds()[bi]);
+                b.max_compression = bb.max_compression;
+                b.max_tension = bb.max_tension;
+                b.max_shear = bb.max_shear;
+                b.max_bending = bb.max_bending;
+            }
         }
     }
 
@@ -1242,7 +1259,7 @@ std::vector<uint8_t> BakedDestructionAsset::serialize_binary() const {
     std::vector<uint8_t> buf;
     buf.reserve(chunks.size() * 256u + opaque_verts.size() * sizeof(PackedChunkVertex) + 1024u);
 
-    const char magic[8] = {'X', 'P', 'B', 'D', 'E', 'S', 'T', '1'};
+    const char magic[8] = {'X', 'P', 'B', 'D', 'E', 'S', 'T', '2'};
     buf.insert(buf.end(), magic, magic + 8);
 
     const uint32_t nc = static_cast<uint32_t>(chunks.size());
@@ -1302,7 +1319,13 @@ std::vector<uint8_t> BakedDestructionAsset::serialize_binary() const {
 
 bool BakedDestructionAsset::deserialize_binary(const uint8_t* data, size_t len, BakedDestructionAsset& out) {
     if (!data || len < 32u) return false;
-    if (std::memcmp(data, "XPBDEST1", 8) != 0) return false;
+    if (std::memcmp(data, "XPBDEST2", 8) == 0) {
+        out.format_version = 2;
+    } else if (std::memcmp(data, "XPBDEST1", 8) == 0) {
+        out.format_version = 1;
+    } else {
+        return false;
+    }
 
     size_t cur = 8;
     uint32_t nc = 0, nb = 0, nov = 0, noi = 0, ngv = 0, ngi = 0;

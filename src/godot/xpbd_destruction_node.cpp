@@ -2598,14 +2598,19 @@ void XPBDDestructibleStructure3D::setup_voronoi_mesh_and_palette() {
     scorch_cursor_ = 0;
 
     // 3. Bind SOTA procedural exterior/interior PBR Voronoi shader (Surface 0)
+    //    Reuse existing ShaderMaterial if already loaded (avoids disk shader reloads on chunk split!)
     if (opaque_surf >= 0) {
-        String sh_path = FileAccess::file_exists("res://addons/xpbd_physics/shaders/xpbd_voronoi_structure.gdshader")
-            ? String("res://addons/xpbd_physics/shaders/xpbd_voronoi_structure.gdshader")
-            : String("res://shaders/xpbd_voronoi_structure.gdshader");
-        Ref<Shader> shader = ResourceLoader::get_singleton()->load(sh_path);
-        voronoi_shader_mat_.instantiate();
-        if (shader.is_valid()) {
-            voronoi_shader_mat_->set_shader(shader);
+        if (voronoi_shader_mat_.is_null() || voronoi_shader_mat_->get_shader().is_null()) {
+            String sh_path = FileAccess::file_exists("res://addons/xpbd_physics/shaders/xpbd_voronoi_structure.gdshader")
+                ? String("res://addons/xpbd_physics/shaders/xpbd_voronoi_structure.gdshader")
+                : String("res://shaders/xpbd_voronoi_structure.gdshader");
+            Ref<Shader> shader = ResourceLoader::get_singleton()->load(sh_path);
+            voronoi_shader_mat_.instantiate();
+            if (shader.is_valid()) {
+                voronoi_shader_mat_->set_shader(shader);
+            }
+        }
+        if (voronoi_shader_mat_.is_valid() && voronoi_shader_mat_->get_shader().is_valid()) {
             voronoi_shader_mat_->set_shader_parameter("chunk_palette", palette_texture_);
             voronoi_shader_mat_->set_shader_parameter("stress_overlay", show_stress_overlay_ ? 1.0f : 0.0f);
             upload_scorch_uniforms();
@@ -2617,28 +2622,34 @@ void XPBDDestructibleStructure3D::setup_voronoi_mesh_and_palette() {
 
     // 3b. Bind translucent Fresnel architectural glass shader (Surface 1, sharing chunk_palette!)
     if (glass_surf >= 0) {
-        String gsh_path = FileAccess::file_exists("res://addons/xpbd_physics/shaders/xpbd_voronoi_glass.gdshader")
-            ? String("res://addons/xpbd_physics/shaders/xpbd_voronoi_glass.gdshader")
-            : String("res://shaders/xpbd_voronoi_glass.gdshader");
-        Ref<Shader> gshader = ResourceLoader::get_singleton()->load(gsh_path);
-        glass_shader_mat_.instantiate();
-        if (gshader.is_valid()) {
-            glass_shader_mat_->set_shader(gshader);
+        if (glass_shader_mat_.is_null() || glass_shader_mat_->get_shader().is_null()) {
+            String gsh_path = FileAccess::file_exists("res://addons/xpbd_physics/shaders/xpbd_voronoi_glass.gdshader")
+                ? String("res://addons/xpbd_physics/shaders/xpbd_voronoi_glass.gdshader")
+                : String("res://shaders/xpbd_voronoi_glass.gdshader");
+            Ref<Shader> gshader = ResourceLoader::get_singleton()->load(gsh_path);
+            glass_shader_mat_.instantiate();
+            if (gshader.is_valid()) {
+                glass_shader_mat_->set_shader(gshader);
+            }
+        }
+        if (glass_shader_mat_.is_valid() && glass_shader_mat_->get_shader().is_valid()) {
             glass_shader_mat_->set_shader_parameter("chunk_palette", palette_texture_);
             apply_visual_uniforms();
         }
         unified_mesh_->surface_set_material(glass_surf, glass_material_.is_valid() ? glass_material_ : Ref<Material>(glass_shader_mat_));
     }
 
-    instance_rid_ = rs->instance_create();
-    rs->instance_set_base(instance_rid_, unified_mesh_->get_rid());
-    if (get_world_3d().is_valid()) {
-        rs->instance_set_scenario(instance_rid_, get_world_3d()->get_scenario());
+    if (!instance_rid_.is_valid()) {
+        instance_rid_ = rs->instance_create();
+        if (get_world_3d().is_valid()) {
+            rs->instance_set_scenario(instance_rid_, get_world_3d()->get_scenario());
+        }
     }
+    rs->instance_set_base(instance_rid_, unified_mesh_->get_rid());
     rs->instance_set_transform(instance_rid_, get_global_transform());
 
-    // 4. Setup lightweight MultiMesh for exposed bent Steel Rebar Rods (skipped on LOW_END tier!)
-    if (!solver_->config().enable_rebar_spawning) {
+    // 4. Setup lightweight MultiMesh for exposed bent Steel Rebar Rods (skipped on LOW_END tier or if already live!)
+    if (!solver_->config().enable_rebar_spawning || rebar_inst_rid_.is_valid()) {
         return;
     }
     constexpr int32_t kMaxRebar = 96;
@@ -3191,10 +3202,11 @@ int XPBDDestructibleStructure3D::apply_cut(
     Vector3 ld = inv.basis.xform(world_depth);
     // Artist-authored chunk meshes cannot be re-cut: only hull-rendered chunks are split
     const bool can_split = split_chunks && !use_prefractured_artist_mesh_;
+    const uint32_t prev_chunks = static_cast<uint32_t>(solver_->chunks().size());
     uint32_t broken = solver_->apply_cut(
         {lf.x, lf.y, lf.z}, {lt.x, lt.y, lt.z}, {ld.x, ld.y, ld.z}, damage, dt_enum, push_speed, can_split
     );
-    if (solver_->last_cut_split_count() > 0) rebuild_after_chunk_split();
+    if (solver_->last_cut_split_count() > 0) rebuild_after_chunk_split(prev_chunks);
     palette_dirty_ = true;
     sync_visuals_and_debris();
     return static_cast<int>(broken);
@@ -3207,37 +3219,20 @@ int XPBDDestructibleStructure3D::split_chunk(int chunk_id, const Vector3& world_
     Vector3 lp = inv.xform(world_plane_point);
     // Plane normals are covectors: transform via inverse-transpose (gx.basis^T) so non-uniform scale stays exact
     Vector3 ln = gx.basis.transposed().xform(world_plane_normal);
+    const uint32_t prev_chunks = static_cast<uint32_t>(solver_->chunks().size());
     uint32_t created = solver_->split_chunk(static_cast<uint32_t>(chunk_id), {lp.x, lp.y, lp.z}, {ln.x, ln.y, ln.z});
     if (created == UINT32_MAX) return -1;
-    rebuild_after_chunk_split();
+    rebuild_after_chunk_split(prev_chunks);
     palette_dirty_ = true;
     sync_visuals_and_debris();
     return static_cast<int>(created);
 }
 
-void XPBDDestructibleStructure3D::rebuild_after_chunk_split() {
+void XPBDDestructibleStructure3D::rebuild_after_chunk_split(uint32_t prev_chunk_count) {
     if (!solver_ || solver_->chunks().empty()) return;
-    // Only what is sized by the chunk count: the unified mesh + palette, the rebar instance that
-    // setup_voronoi_mesh_and_palette recreates, and the static collision body. Kinematic bodies and
-    // baked rubble stay as they are.
-    RenderingServer* rs = RenderingServer::get_singleton();
-    if (rs) {
-        if (instance_rid_.is_valid()) { rs->free_rid(instance_rid_); instance_rid_ = RID(); }
-        if (rebar_inst_rid_.is_valid()) { rs->free_rid(rebar_inst_rid_); rebar_inst_rid_ = RID(); }
-        if (rebar_mm_rid_.is_valid()) { rs->free_rid(rebar_mm_rid_); rebar_mm_rid_ = RID(); }
-    }
-    PhysicsServer3D* ps = PhysicsServer3D::get_singleton();
-    if (ps) {
-        if (static_body_rid_.is_valid()) { ps->free_rid(static_body_rid_); static_body_rid_ = RID(); }
-        for (const RID& sh : static_shape_rids_) {
-            if (sh.is_valid()) ps->free_rid(sh);
-        }
-    }
-    static_shape_rids_.clear();
-    static_chunk_shape_idx_.clear();
-    static_chunk_disabled_.clear();
-    active_static_shapes_ = 0;
 
+    // 1. Rebuild only the unified mesh & palette texture while REUSING instance_rid_, rebar_inst_rid_,
+    //    voronoi_shader_mat_, and glass_shader_mat_ (zero shader disk reloads, zero RS instance churn!)
     Vector4 saved_scorch[4];
     for (int i = 0; i < 4; ++i) saved_scorch[i] = scorch_spots_[i];
     const uint32_t saved_cursor = scorch_cursor_;
@@ -3245,7 +3240,69 @@ void XPBDDestructibleStructure3D::rebuild_after_chunk_split() {
     for (int i = 0; i < 4; ++i) scorch_spots_[i] = saved_scorch[i];
     scorch_cursor_ = saved_cursor;
     upload_scorch_uniforms();
-    setup_static_physics_body();
+
+    // 2. O(1) incremental static physics update: keep static_body_rid_ and all untouched shapes alive!
+    //    Only disable the split source chunk's old shape and append convex shapes for the new halves.
+    PhysicsServer3D* ps = PhysicsServer3D::get_singleton();
+    const auto& chunks = solver_->chunks();
+    if (!enable_godot_physics_colliders_ || !ps) return;
+    if (!static_body_rid_.is_valid() || static_chunk_shape_idx_.size() != prev_chunk_count) {
+        if (static_body_rid_.is_valid()) { ps->free_rid(static_body_rid_); static_body_rid_ = RID(); }
+        for (const RID& sh : static_shape_rids_) {
+            if (sh.is_valid()) ps->free_rid(sh);
+        }
+        static_shape_rids_.clear();
+        static_chunk_shape_idx_.clear();
+        static_chunk_disabled_.clear();
+        active_static_shapes_ = 0;
+        setup_static_physics_body();
+        return;
+    }
+
+    static_chunk_shape_idx_.resize(chunks.size(), -1);
+    static_chunk_disabled_.resize(chunks.size(), 0);
+
+    // Gather modified original chunk IDs from pending CHUNK_SPLIT events + all newly appended chunks
+    std::vector<uint32_t> dirty_ids;
+    dirty_ids.reserve((chunks.size() - prev_chunk_count) * 2u);
+    for (const auto& ev : solver_->peek_events()) {
+        if (ev.type == DestructionEvent::CHUNK_SPLIT && ev.chunks.size() >= 2u && ev.chunks[1] >= prev_chunk_count) {
+            dirty_ids.push_back(ev.chunks[0]);
+            dirty_ids.push_back(ev.chunks[1]);
+        }
+    }
+    for (uint32_t ci = prev_chunk_count; ci < static_cast<uint32_t>(chunks.size()); ++ci) {
+        dirty_ids.push_back(ci);
+    }
+    std::sort(dirty_ids.begin(), dirty_ids.end());
+    dirty_ids.erase(std::unique(dirty_ids.begin(), dirty_ids.end()), dirty_ids.end());
+
+    for (uint32_t ci : dirty_ids) {
+        if (ci >= chunks.size()) continue;
+        // Disable replaced shape on original chunk if it had an active static shape
+        if (ci < prev_chunk_count && static_chunk_shape_idx_[ci] >= 0) {
+            if (!static_chunk_disabled_[ci]) {
+                ps->body_set_shape_disabled(static_body_rid_, static_chunk_shape_idx_[ci], true);
+                if (active_static_shapes_ > 0) --active_static_shapes_;
+            }
+            static_chunk_shape_idx_[ci] = -1;
+            static_chunk_disabled_[ci] = 1;
+        }
+        const auto& ch = chunks[ci];
+        if (ch.role == ChunkRole::VISUAL_ONLY || (ch.flags & (CHUNK_DYNAMIC | CHUNK_DEMOTED | CHUNK_DESTROYED))) {
+            static_chunk_disabled_[ci] = 1;
+            continue;
+        }
+        RID shape = create_chunk_physics_shape(ch);
+        Quaternion q(ch.rest_rot.x, ch.rest_rot.y, ch.rest_rot.z, ch.rest_rot.w);
+        Transform3D local_x(Basis(q.normalized()), Vector3(ch.rest_pos.x, ch.rest_pos.y, ch.rest_pos.z));
+        const int32_t new_sidx = static_cast<int32_t>(static_shape_rids_.size());
+        ps->body_add_shape(static_body_rid_, shape, local_x);
+        static_shape_rids_.push_back(shape);
+        static_chunk_shape_idx_[ci] = new_sidx;
+        static_chunk_disabled_[ci] = 0;
+        ++active_static_shapes_;
+    }
 }
 
 bool XPBDDestructibleStructure3D::release_chunk(int chunk_id, const Vector3& world_velocity) {

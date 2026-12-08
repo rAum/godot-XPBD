@@ -178,6 +178,8 @@ bool RDClothCompute::initialize_on_render_thread(
     shader_skin_ = load_compute_shader(rd, shader_dir.path_join("xpbd_cloth_skin.glsl"));
     shader_predict_ = load_compute_shader(rd, shader_dir.path_join("xpbd_cloth_predict.glsl"));
     shader_constraints_ = load_compute_shader(rd, shader_dir.path_join("xpbd_cloth_constraints.glsl"));
+    shader_self_col_ = load_compute_shader(rd, shader_dir.path_join("xpbd_cloth_self_collision.glsl"));
+    shader_tear_ = load_compute_shader(rd, shader_dir.path_join("xpbd_cloth_tear.glsl"));
     shader_finalize_ = load_compute_shader(rd, shader_dir.path_join("xpbd_cloth_finalize.glsl"));
 
     if (!shader_skin_.is_valid() || !shader_predict_.is_valid() ||
@@ -189,6 +191,8 @@ bool RDClothCompute::initialize_on_render_thread(
     pipe_skin_ = rd->compute_pipeline_create(shader_skin_);
     pipe_predict_ = rd->compute_pipeline_create(shader_predict_);
     pipe_constraints_ = rd->compute_pipeline_create(shader_constraints_);
+    if (shader_self_col_.is_valid()) pipe_self_col_ = rd->compute_pipeline_create(shader_self_col_);
+    if (shader_tear_.is_valid()) pipe_tear_ = rd->compute_pipeline_create(shader_tear_);
     pipe_finalize_ = rd->compute_pipeline_create(shader_finalize_);
 
     // 1. Pack initial positions, velocities, rest pose, tether params & skin weights
@@ -253,9 +257,11 @@ bool RDClothCompute::initialize_on_render_thread(
         if (!c.active) continue;
         gpu_c.push_back({c.i0, c.i1, c.rest_length, c.compliance});
     }
+    constraint_count_ = static_cast<uint32_t>(gpu_c.size());
 
     // 3. Build CSR incident-triangle adjacency for lock-free arbitrary-mesh smooth normals on GPU!
     const uint32_t tri_count = static_cast<uint32_t>(init_data.triangles.size() / 3u);
+    tri_count_ = tri_count;
     std::vector<uint32_t> tri_indices = init_data.triangles;
     std::vector<uint32_t> vert_tri_offsets(vertex_count_ + 1u, 0u);
     std::vector<uint32_t> vert_tri_list;
@@ -334,6 +340,20 @@ bool RDClothCompute::initialize_on_render_thread(
     buf_vert_tri_offsets_ = rd->storage_buffer_create(voff_bytes.size(), voff_bytes);
     buf_vert_tri_list_ = rd->storage_buffer_create(vlist_bytes.size(), vlist_bytes);
     buf_pin_state_ = rd->storage_buffer_create(pin_bytes.size(), pin_bytes);
+
+    // Self-collision spatial hash & race-free Jacobi correction buffers + triangle active mask for GPU tearing
+    std::vector<int32_t> init_cell_head(kClothHashSize, -1);
+    std::vector<int32_t> init_next(vertex_count_, -1);
+    std::vector<float> init_self_corr(vertex_count_ * 4u, 0.0f);
+    std::vector<uint32_t> init_tri_active(std::max(1u, tri_count_), 1u);
+    PackedByteArray ch_bytes = vec_to_bytes(init_cell_head);
+    PackedByteArray pn_bytes = vec_to_bytes(init_next);
+    PackedByteArray sc_bytes = vec_to_bytes(init_self_corr);
+    PackedByteArray ta_bytes = vec_to_bytes(init_tri_active);
+    buf_cell_head_ = rd->storage_buffer_create(ch_bytes.size(), ch_bytes);
+    buf_particle_next_ = rd->storage_buffer_create(pn_bytes.size(), pn_bytes);
+    buf_self_corr_ = rd->storage_buffer_create(sc_bytes.size(), sc_bytes);
+    buf_tri_active_ = rd->storage_buffer_create(ta_bytes.size(), ta_bytes);
 
     // 5. Create packed RGBA32F output textures for Texture2DRD (zero readback!)
     Ref<RDTextureFormat> fmt;
@@ -416,6 +436,23 @@ bool RDClothCompute::initialize_on_render_thread(
         u.push_back(make_ssbo_uniform(1, buf_constraints_));
         uset_constraints_ = rd->uniform_set_create(u, shader_constraints_, 0);
     }
+    if (shader_self_col_.is_valid()) {
+        TypedArray<RDUniform> u;
+        u.push_back(make_ssbo_uniform(0, buf_pos_));
+        u.push_back(make_ssbo_uniform(1, buf_rest_pos_));
+        u.push_back(make_ssbo_uniform(2, buf_cell_head_));
+        u.push_back(make_ssbo_uniform(3, buf_particle_next_));
+        u.push_back(make_ssbo_uniform(4, buf_self_corr_));
+        uset_self_col_ = rd->uniform_set_create(u, shader_self_col_, 0);
+    }
+    if (shader_tear_.is_valid()) {
+        TypedArray<RDUniform> u;
+        u.push_back(make_ssbo_uniform(0, buf_pos_));
+        u.push_back(make_ssbo_uniform(1, buf_constraints_));
+        u.push_back(make_ssbo_uniform(2, buf_tri_indices_));
+        u.push_back(make_ssbo_uniform(3, buf_tri_active_));
+        uset_tear_ = rd->uniform_set_create(u, shader_tear_, 0);
+    }
     {
         TypedArray<RDUniform> u;
         u.push_back(make_ssbo_uniform(0, buf_pos_));
@@ -441,7 +478,10 @@ bool RDClothCompute::initialize_on_render_thread(
     return true;
 }
 
-void RDClothCompute::step_on_render_thread(const GPUClothFrameData& frame) {
+void RDClothCompute::step_on_render_thread(
+    const GPUClothFrameData& frame,
+    const Callable& on_tear_mask_ready
+) {
     if (!initialized_ || frame.dt <= 0.0f) return;
 
     RenderingDevice* rd = RenderingServer::get_singleton()->get_rendering_device();
@@ -528,6 +568,39 @@ void RDClothCompute::step_on_render_thread(const GPUClothFrameData& frame) {
 
     int64_t cl = rd->compute_list_begin();
 
+    // Optional GPU Tearing Pass (runs only on frames where tear_in_sphere / tear_along_segment was called)
+    const bool did_tear = !frame.tear_ops.empty() && pipe_tear_.is_valid() && uset_tear_.is_valid();
+    if (did_tear) {
+        rd->compute_list_bind_compute_pipeline(cl, pipe_tear_);
+        rd->compute_list_bind_uniform_set(cl, uset_tear_, 0);
+        const uint32_t c_groups = (constraint_count_ + kWorkgroupSize - 1u) / kWorkgroupSize;
+        const uint32_t t_groups = (tri_count_ + kWorkgroupSize - 1u) / kWorkgroupSize;
+        for (const auto& op : frame.tear_ops) {
+            if (op.radius <= 1e-5f) continue;
+            struct TearPC {
+                float ax, ay, az, radius;
+                float bx, by, bz, is_seg;
+                uint32_t c_cnt, t_cnt, mode, pad;
+            } pc{
+                op.a.x, op.a.y, op.a.z, op.radius,
+                op.b.x, op.b.y, op.b.z, op.is_segment ? 1.0f : 0.0f,
+                constraint_count_, tri_count_, 0u, 0u
+            };
+            if (c_groups > 0u) {
+                auto bytes = to_bytes(pc);
+                rd->compute_list_set_push_constant(cl, bytes, bytes.size());
+                rd->compute_list_dispatch(cl, c_groups, 1, 1);
+            }
+            if (t_groups > 0u) {
+                pc.mode = 1u;
+                auto bytes = to_bytes(pc);
+                rd->compute_list_set_push_constant(cl, bytes, bytes.size());
+                rd->compute_list_dispatch(cl, t_groups, 1, 1);
+            }
+            rd->compute_list_add_barrier(cl);
+        }
+    }
+
     // Pass 0: GPU Linear-Blend Skinning (computes target_pos & target_norm directly on GPU!)
     if (use_tethers_) {
         struct SkinPC {
@@ -605,6 +678,50 @@ void RDClothCompute::step_on_render_thread(const GPUClothFrameData& frame) {
             }
         }
 
+        // Pass 2b: Optional GPU spatial-hash self-collision (zero overhead when disabled)
+        if (frame.config.enable_self_collision && pipe_self_col_.is_valid() && uset_self_col_.is_valid()) {
+            const float min_dist = std::max(frame.config.particle_radius * 2.0f, 0.015f);
+            const float inv_cell = 1.0f / std::max(min_dist, 0.02f);
+            const float rest_min_d = min_dist * 1.15f;
+            struct SelfColPC {
+                uint32_t vcount, mask, hash_size, mode;
+                float min_d, inv_c, rest_min_d2, max_corr;
+            } pc{
+                vertex_count_, kClothHashSize - 1u, kClothHashSize, 0u,
+                min_dist, inv_cell, rest_min_d * rest_min_d, frame.config.max_correction
+            };
+            const uint32_t h_groups = (kClothHashSize + kWorkgroupSize - 1u) / kWorkgroupSize;
+            rd->compute_list_bind_compute_pipeline(cl, pipe_self_col_);
+            rd->compute_list_bind_uniform_set(cl, uset_self_col_, 0);
+
+            // Mode 0: clear hash table
+            auto b0 = to_bytes(pc);
+            rd->compute_list_set_push_constant(cl, b0, b0.size());
+            rd->compute_list_dispatch(cl, h_groups, 1, 1);
+            rd->compute_list_add_barrier(cl);
+
+            // Mode 1: hash insert
+            pc.mode = 1u;
+            auto b1 = to_bytes(pc);
+            rd->compute_list_set_push_constant(cl, b1, b1.size());
+            rd->compute_list_dispatch(cl, v_groups, 1, 1);
+            rd->compute_list_add_barrier(cl);
+
+            // Mode 2: Jacobi repulsion resolve
+            pc.mode = 2u;
+            auto b2 = to_bytes(pc);
+            rd->compute_list_set_push_constant(cl, b2, b2.size());
+            rd->compute_list_dispatch(cl, v_groups, 1, 1);
+            rd->compute_list_add_barrier(cl);
+
+            // Mode 3: apply corrections
+            pc.mode = 3u;
+            auto b3 = to_bytes(pc);
+            rd->compute_list_set_push_constant(cl, b3, b3.size());
+            rd->compute_list_dispatch(cl, v_groups, 1, 1);
+            rd->compute_list_add_barrier(cl);
+        }
+
         // Pass 3a: Skinned tethers (backstop + max-rise + max-dist), colliders & velocity integration
         {
             const bool is_last = (s + 1u == substeps);
@@ -640,6 +757,11 @@ void RDClothCompute::step_on_render_thread(const GPUClothFrameData& frame) {
     }
 
     rd->compute_list_end();
+
+    // Non-blocking async triangle-active mask readback ONLY when a tear occurred this frame
+    if (did_tear && tri_count_ > 0u && buf_tri_active_.is_valid() && on_tear_mask_ready.is_valid()) {
+        rd->buffer_get_data_async(buf_tri_active_, on_tear_mask_ready, 0u, tri_count_ * sizeof(uint32_t));
+    }
 }
 
 void RDClothCompute::cleanup_on_render_thread() {
@@ -655,20 +777,30 @@ void RDClothCompute::cleanup_on_render_thread() {
     free_if(uset_skin_);
     free_if(uset_predict_);
     free_if(uset_constraints_);
+    free_if(uset_self_col_);
+    free_if(uset_tear_);
     free_if(uset_finalize_);
     free_if(pipe_skin_);
     free_if(pipe_predict_);
     free_if(pipe_constraints_);
+    free_if(pipe_self_col_);
+    free_if(pipe_tear_);
     free_if(pipe_finalize_);
     free_if(shader_skin_);
     free_if(shader_predict_);
     free_if(shader_constraints_);
+    free_if(shader_self_col_);
+    free_if(shader_tear_);
     free_if(shader_finalize_);
     free_if(buf_pos_);
     free_if(buf_prev_pos_);
     free_if(buf_vel_);
     free_if(buf_constraints_);
     free_if(buf_colliders_);
+    free_if(buf_cell_head_);
+    free_if(buf_particle_next_);
+    free_if(buf_self_corr_);
+    free_if(buf_tri_active_);
     free_if(buf_rest_pos_);
     free_if(buf_rest_norm_);
     free_if(buf_tether_params_);
@@ -688,6 +820,8 @@ void RDClothCompute::cleanup_on_render_thread() {
     batches_.clear();
     cached_tether_params_.clear();
     cached_pin_state_.clear();
+    constraint_count_ = 0;
+    tri_count_ = 0;
     has_prev_target_ = false;
     initialized_ = false;
 }
