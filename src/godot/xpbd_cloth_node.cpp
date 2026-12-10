@@ -1315,6 +1315,12 @@ void XPBDCloth3D::_rt_step_gpu(uint64_t gen) {
 
 void XPBDCloth3D::_on_gpu_tear_mask_ready(const PackedByteArray& data, uint64_t gen) {
     if (gen != gpu_generation_.load(std::memory_order_acquire)) return;
+    // Defer mesh index update to the main thread so render_indices_/index_bytes_ never race with rebuild_cloth()
+    call_deferred("_apply_gpu_tear_mask", data, gen);
+}
+
+void XPBDCloth3D::_apply_gpu_tear_mask(const PackedByteArray& data, uint64_t gen) {
+    if (gen != gpu_generation_.load(std::memory_order_acquire)) return;
     RenderingServer* rs = RenderingServer::get_singleton();
     if (!rs || !mesh_rid_.is_valid() || index_bytes_.is_empty() || render_indices_.empty()) return;
     const size_t tri_count = render_indices_.size() / 3u;
@@ -1706,6 +1712,7 @@ void XPBDCloth3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("_rt_step_gpu", "gen"), &XPBDCloth3D::_rt_step_gpu);
     ClassDB::bind_method(D_METHOD("_rt_cleanup_gpu"), &XPBDCloth3D::_rt_cleanup_gpu);
     ClassDB::bind_method(D_METHOD("_on_gpu_tear_mask_ready", "data", "gen"), &XPBDCloth3D::_on_gpu_tear_mask_ready);
+    ClassDB::bind_method(D_METHOD("_apply_gpu_tear_mask", "data", "gen"), &XPBDCloth3D::_apply_gpu_tear_mask);
 
     ClassDB::bind_method(D_METHOD("rebuild_cloth"), &XPBDCloth3D::rebuild_cloth);
     ClassDB::bind_method(D_METHOD("teleport_reset"), &XPBDCloth3D::teleport_reset);

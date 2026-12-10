@@ -57,6 +57,8 @@ func _run_checks(parent: Node) -> void:
 	_check(ok_sever, "sever_limb('RightArm') succeeds")
 	_check(bool(rag.call("is_limb_severed", "RightArm")), "RightArm reported as severed")
 	_check(_severed_signals == 1, "limb_severed signal emitted")
+	rag.call("reset_pose")
+	_check(not bool(rag.call("is_limb_severed", "RightArm")), "reset_pose restores severed limb intact")
 
 	# Watertight mesh slicing on a BoxMesh with triplanar cap shader
 	var mi := MeshInstance3D.new()

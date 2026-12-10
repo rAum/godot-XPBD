@@ -257,6 +257,7 @@ private:
     void _rt_step_gpu(uint64_t gen);
     void _rt_cleanup_gpu();
     void _on_gpu_tear_mask_ready(const godot::PackedByteArray& data, uint64_t gen);
+    void _apply_gpu_tear_mask(const godot::PackedByteArray& data, uint64_t gen);
 
     BackendMode backend_ = BACKEND_CPU_RENDERING_SERVER;
     bool gpu_active_ = false;

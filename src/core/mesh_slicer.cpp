@@ -32,6 +32,7 @@ inline void push_tri(
     const SliceVertex& b,
     const SliceVertex& c
 ) {
+    if ((b.pos - a.pos).cross(c.pos - a.pos).length_sq() < 1e-12f) return;
     uint32_t base = static_cast<uint32_t>(dst_v.size());
     dst_v.push_back(a);
     dst_v.push_back(b);
@@ -338,7 +339,26 @@ bool slice_triangle_mesh(
 
         if (pos_v[0] && pos_v[1] && pos_v[2]) {
             push_tri(out.pos_half.exterior_verts, out.pos_half.exterior_indices, v[0], v[1], v[2]);
-            if (d[0] > kEps || d[1] > kEps || d[2] > kEps) has_pos = true;
+            const int on_cnt = (std::abs(d[0]) <= kEps ? 1 : 0) + (std::abs(d[1]) <= kEps ? 1 : 0) + (std::abs(d[2]) <= kEps ? 1 : 0);
+            if (d[0] > kEps || d[1] > kEps || d[2] > kEps) {
+                has_pos = true;
+                // If an edge of this positive-side triangle lies directly ON the cut plane, record it
+                // so axis-aligned / repeated cuts along existing edges never leave a gap in the cap loop!
+                if (on_cnt == 2) {
+                    int e0 = -1, e1 = -1;
+                    for (int k = 0; k < 3; ++k) {
+                        if (std::abs(d[k]) <= kEps) {
+                            if (e0 < 0) e0 = k; else e1 = k;
+                        }
+                    }
+                    if (e0 >= 0 && e1 >= 0) {
+                        Vec2f pa = to_2d(v[e0].pos);
+                        Vec2f pb = to_2d(v[e1].pos);
+                        float dx = pa.x - pb.x, dy = pa.y - pb.y;
+                        if (dx * dx + dy * dy > 1e-10f) cut_segs.push_back({pa, pb, false});
+                    }
+                }
+            }
             continue;
         }
         if (neg_v[0] && neg_v[1] && neg_v[2]) {

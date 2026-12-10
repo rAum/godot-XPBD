@@ -389,7 +389,11 @@ void XPBDRagdoll3D::rebuild_ragdoll() {
 void XPBDRagdoll3D::reset_pose() {
     Skeleton3D* skel = get_skeleton();
     if (!skel) return;
-    if (bindings_.empty()) {
+    bool any_broken = false;
+    for (const auto& j : solver_.joints()) {
+        if (j.broken) { any_broken = true; break; }
+    }
+    if (bindings_.empty() || any_broken) {
         rebuild_ragdoll();
         return;
     }
@@ -404,6 +408,10 @@ void XPBDRagdoll3D::reset_pose() {
         body.rot = to_quat(body_world.basis.get_rotation_quaternion());
         body.prev_rot = body.rot;
         body.ang_vel = {0, 0, 0};
+        body.active_strength_scale = 1.0f;
+        body.severed = false;
+        body.sleeping = false;
+        body.settle_timer = -1.0f;
     }
     solver_.reset_knockout();
     update_capsule_visuals();
@@ -546,22 +554,10 @@ Dictionary XPBDRagdoll3D::slice_mesh_at_cut(
     const Vector3 local_plane_pt = mesh_inv.xform(world_from);
     const Vector3 local_plane_n = mesh_gx.basis.transposed().xform(cut_n_world).normalized();
 
-    Array arrays = src_mesh->surface_get_arrays(0);
-    if (arrays.size() <= Mesh::ARRAY_VERTEX) return result;
-    PackedVector3Array src_verts = arrays[Mesh::ARRAY_VERTEX];
-    if (src_verts.size() < 3) return result;
-    PackedVector3Array src_norms = arrays[Mesh::ARRAY_NORMAL];
-    PackedVector2Array src_uvs = arrays[Mesh::ARRAY_TEX_UV];
-    PackedInt32Array src_indices = arrays[Mesh::ARRAY_INDEX];
-    PackedInt32Array src_bones = arrays[Mesh::ARRAY_BONES];
-    PackedFloat32Array src_weights = arrays[Mesh::ARRAY_WEIGHTS];
-
-    // If this mesh is skinned to a Skeleton3D, bake the live posed vertices so the slice matches the current ragdoll pose!
+    // Precompute live Skeleton3D skinning palette once (shared across all surfaces of multi-material .glb meshes!)
     Skeleton3D* skel = get_skeleton();
-    const bool do_skin = (skel != nullptr) && !src_bones.is_empty() && !src_weights.is_empty();
-    const int bstride = do_skin ? static_cast<int>(src_bones.size() / src_verts.size()) : 0;
     std::vector<Transform3D> bone_xforms;
-    if (do_skin && (bstride == 4 || bstride == 8)) {
+    if (skel != nullptr) {
         Ref<Skin> skin = mesh_instance->get_skin();
         const int bcount = skel->get_bone_count();
         const Transform3D skel_to_mesh = mesh_inv * skel->get_global_transform();
@@ -574,48 +570,89 @@ Dictionary XPBDRagdoll3D::slice_mesh_at_cut(
         }
     }
 
-    std::vector<SliceVertex> in_verts(static_cast<size_t>(src_verts.size()));
-    for (int64_t i = 0; i < src_verts.size(); ++i) {
-        Vector3 p = src_verts[i];
-        Vector3 n = (i < src_norms.size()) ? src_norms[i] : Vector3(0, 1, 0);
-        if (!bone_xforms.empty()) {
-            Vector3 sp(0, 0, 0), sn(0, 0, 0);
-            float wsum = 0.0f;
-            const int64_t base = i * bstride;
-            for (int k = 0; k < bstride; ++k) {
-                float w = src_weights[base + k];
-                int bi = src_bones[base + k];
-                if (w <= 1e-5f || bi < 0 || static_cast<size_t>(bi) >= bone_xforms.size()) continue;
-                sp += bone_xforms[static_cast<size_t>(bi)].xform(p) * w;
-                sn += bone_xforms[static_cast<size_t>(bi)].basis.xform(n) * w;
-                wsum += w;
+    const int32_t surf_count = src_mesh->get_surface_count();
+    struct SlicedSurf {
+        SliceMeshResult res;
+        Ref<Material> ext_mat;
+    };
+    std::vector<SlicedSurf> sliced_surfs;
+    sliced_surfs.reserve(static_cast<size_t>(surf_count));
+
+    bool any_sliced = false;
+    Vec3 cap_centroid_accum{0, 0, 0};
+    float cap_area_accum = 0.0f;
+    float pos_vol_total = 0.0f;
+    float neg_vol_total = 0.0f;
+
+    for (int32_t si = 0; si < surf_count; ++si) {
+        Array arrays = src_mesh->surface_get_arrays(si);
+        if (arrays.size() <= Mesh::ARRAY_VERTEX) continue;
+        PackedVector3Array src_verts = arrays[Mesh::ARRAY_VERTEX];
+        if (src_verts.size() < 3) continue;
+        PackedVector3Array src_norms = arrays[Mesh::ARRAY_NORMAL];
+        PackedVector2Array src_uvs = arrays[Mesh::ARRAY_TEX_UV];
+        PackedInt32Array src_indices = arrays[Mesh::ARRAY_INDEX];
+        PackedInt32Array src_bones = arrays[Mesh::ARRAY_BONES];
+        PackedFloat32Array src_weights = arrays[Mesh::ARRAY_WEIGHTS];
+
+        const bool do_skin = !bone_xforms.empty() && !src_bones.is_empty() && !src_weights.is_empty();
+        const int bstride = do_skin ? static_cast<int>(src_bones.size() / src_verts.size()) : 0;
+
+        std::vector<SliceVertex> in_verts(static_cast<size_t>(src_verts.size()));
+        for (int64_t i = 0; i < src_verts.size(); ++i) {
+            Vector3 p = src_verts[i];
+            Vector3 n = (i < src_norms.size()) ? src_norms[i] : Vector3(0, 1, 0);
+            if (do_skin && (bstride == 4 || bstride == 8)) {
+                Vector3 sp(0, 0, 0), sn(0, 0, 0);
+                float wsum = 0.0f;
+                const int64_t base = i * bstride;
+                for (int k = 0; k < bstride; ++k) {
+                    float w = src_weights[base + k];
+                    int bi = src_bones[base + k];
+                    if (w <= 1e-5f || bi < 0 || static_cast<size_t>(bi) >= bone_xforms.size()) continue;
+                    sp += bone_xforms[static_cast<size_t>(bi)].xform(p) * w;
+                    sn += bone_xforms[static_cast<size_t>(bi)].basis.xform(n) * w;
+                    wsum += w;
+                }
+                if (wsum > 1e-4f) {
+                    p = sp / wsum;
+                    n = (sn.length_squared() > 1e-8f) ? sn.normalized() : n;
+                }
             }
-            if (wsum > 1e-4f) {
-                p = sp / wsum;
-                n = (sn.length_squared() > 1e-8f) ? sn.normalized() : n;
+            Vector2 uv = (i < src_uvs.size()) ? src_uvs[i] : Vector2();
+            in_verts[static_cast<size_t>(i)] = {to_vec3(p), to_vec3(n), static_cast<float>(uv.x), static_cast<float>(uv.y)};
+        }
+
+        std::vector<uint32_t> in_indices;
+        if (!src_indices.is_empty()) {
+            in_indices.resize(static_cast<size_t>(src_indices.size()));
+            for (int64_t i = 0; i < src_indices.size(); ++i) {
+                in_indices[static_cast<size_t>(i)] = static_cast<uint32_t>(src_indices[i]);
             }
+        } else {
+            in_indices.resize(in_verts.size());
+            for (size_t i = 0; i < in_verts.size(); ++i) in_indices[i] = static_cast<uint32_t>(i);
         }
-        Vector2 uv = (i < src_uvs.size()) ? src_uvs[i] : Vector2();
-        in_verts[static_cast<size_t>(i)] = {to_vec3(p), to_vec3(n), static_cast<float>(uv.x), static_cast<float>(uv.y)};
-    }
 
-    std::vector<uint32_t> in_indices;
-    if (!src_indices.is_empty()) {
-        in_indices.resize(static_cast<size_t>(src_indices.size()));
-        for (int64_t i = 0; i < src_indices.size(); ++i) {
-            in_indices[static_cast<size_t>(i)] = static_cast<uint32_t>(src_indices[i]);
+        SlicedSurf ss;
+        ss.ext_mat = mesh_instance->get_active_material(si);
+        if (slice_triangle_mesh(in_verts, in_indices, to_vec3(local_plane_pt), to_vec3(local_plane_n), ss.res, true)) {
+            any_sliced = true;
+            cap_centroid_accum += ss.res.neg_half.cap_centroid * ss.res.neg_half.cap_area;
+            cap_area_accum += ss.res.neg_half.cap_area;
+            pos_vol_total += ss.res.pos_half.signed_volume;
+            neg_vol_total += ss.res.neg_half.signed_volume;
+            sliced_surfs.push_back(std::move(ss));
+        } else if (!ss.res.pos_half.empty() || !ss.res.neg_half.empty()) {
+            pos_vol_total += ss.res.pos_half.signed_volume;
+            neg_vol_total += ss.res.neg_half.signed_volume;
+            sliced_surfs.push_back(std::move(ss));
         }
-    } else {
-        in_indices.resize(in_verts.size());
-        for (size_t i = 0; i < in_verts.size(); ++i) in_indices[i] = static_cast<uint32_t>(i);
     }
 
-    SliceMeshResult sliced;
-    if (!slice_triangle_mesh(in_verts, in_indices, to_vec3(local_plane_pt), to_vec3(local_plane_n), sliced, true)) {
-        return result;
-    }
+    if (!any_sliced) return result;
+    const Vec3 cap_centroid = (cap_area_accum > 1e-7f) ? (cap_centroid_accum / cap_area_accum) : to_vec3(local_plane_pt);
 
-    Ref<Material> ext_mat = mesh_instance->get_active_material(0);
     Ref<Material> use_cap_mat = cap_material;
     if (use_cap_mat.is_null()) {
         String sh_path = "res://addons/xpbd_physics/shaders/xpbd_cut_cap_triplanar.gdshader";
@@ -627,7 +664,7 @@ Dictionary XPBDRagdoll3D::slice_mesh_at_cut(
                 sm->set_shader(sh);
                 const int m = std::clamp(cap_mode, 0, 3);
                 sm->set_shader_parameter("cap_mode", m);
-                sm->set_shader_parameter("cap_center_local", to_godot(sliced.neg_half.cap_centroid));
+                sm->set_shader_parameter("cap_center_local", to_godot(cap_centroid));
                 if (m == 1) { // Wood
                     sm->set_shader_parameter("primary_color", Color(0.56f, 0.38f, 0.20f, 1.0f));
                     sm->set_shader_parameter("secondary_color", Color(0.78f, 0.60f, 0.36f, 1.0f));
@@ -646,7 +683,7 @@ Dictionary XPBDRagdoll3D::slice_mesh_at_cut(
         }
     }
 
-    auto build_half_mesh = [&](const SliceMeshHalf& half) -> Ref<ArrayMesh> {
+    auto build_half_mesh = [&](bool is_pos) -> Ref<ArrayMesh> {
         Ref<ArrayMesh> am;
         am.instantiate();
         auto add_surf = [&](const std::vector<SliceVertex>& sv, const std::vector<uint32_t>& si, const Ref<Material>& mat) {
@@ -674,18 +711,26 @@ Dictionary XPBDRagdoll3D::slice_mesh_at_cut(
             am->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, surf);
             if (mat.is_valid()) am->surface_set_material(sidx, mat);
         };
-        add_surf(half.exterior_verts, half.exterior_indices, ext_mat);
-        add_surf(half.cap_verts, half.cap_indices, use_cap_mat);
+        std::vector<SliceVertex> merged_cap_v;
+        std::vector<uint32_t> merged_cap_i;
+        for (const auto& ss : sliced_surfs) {
+            const SliceMeshHalf& half = is_pos ? ss.res.pos_half : ss.res.neg_half;
+            add_surf(half.exterior_verts, half.exterior_indices, ss.ext_mat);
+            const uint32_t base = static_cast<uint32_t>(merged_cap_v.size());
+            merged_cap_v.insert(merged_cap_v.end(), half.cap_verts.begin(), half.cap_verts.end());
+            for (uint32_t idx : half.cap_indices) merged_cap_i.push_back(base + idx);
+        }
+        add_surf(merged_cap_v, merged_cap_i, use_cap_mat);
         return am;
     };
 
     result["did_slice"] = true;
-    result["positive_mesh"] = build_half_mesh(sliced.pos_half);
-    result["negative_mesh"] = build_half_mesh(sliced.neg_half);
-    result["cut_point"] = mesh_gx.xform(to_godot(sliced.neg_half.cap_centroid));
+    result["positive_mesh"] = build_half_mesh(true);
+    result["negative_mesh"] = build_half_mesh(false);
+    result["cut_point"] = mesh_gx.xform(to_godot(cap_centroid));
     result["cut_normal"] = cut_n_world;
-    result["pos_volume"] = sliced.pos_half.signed_volume;
-    result["neg_volume"] = sliced.neg_half.signed_volume;
+    result["pos_volume"] = pos_vol_total;
+    result["neg_volume"] = neg_vol_total;
     return result;
 }
 
