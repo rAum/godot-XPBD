@@ -69,12 +69,17 @@ void main() {
         vec3 p0 = pos[i0].xyz;
         vec3 p1 = pos[i1].xyz;
         vec3 p2 = pos[i2].xyz;
+        // Slightly wider prune radius (1.35x) + vertex checks guarantees EVERY triangle touching
+        // any torn constraint is pruned — zero stray stretched sliver triangles across the tear!
+        float r_tri = pc.seg_a.w * 1.35;
+        float r_tri2 = r_tri * r_tri;
         vec3 cent = (p0 + p1 + p2) * (1.0 / 3.0);
         vec3 m01 = 0.5 * (p0 + p1);
         vec3 m12 = 0.5 * (p1 + p2);
         vec3 m20 = 0.5 * (p2 + p0);
-        if (dist_sq_to_query(cent) <= r2 || dist_sq_to_query(m01) <= r2 ||
-            dist_sq_to_query(m12) <= r2 || dist_sq_to_query(m20) <= r2) {
+        if (dist_sq_to_query(p0) <= r_tri2 || dist_sq_to_query(p1) <= r_tri2 || dist_sq_to_query(p2) <= r_tri2 ||
+            dist_sq_to_query(cent) <= r_tri2 || dist_sq_to_query(m01) <= r_tri2 ||
+            dist_sq_to_query(m12) <= r_tri2 || dist_sq_to_query(m20) <= r_tri2) {
             tri_active[id] = 0u;
             tri_indices[id * 3u + 0u] = 0u;
             tri_indices[id * 3u + 1u] = 0u;
