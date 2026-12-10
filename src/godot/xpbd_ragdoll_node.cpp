@@ -607,8 +607,22 @@ Dictionary XPBDRagdoll3D::slice_mesh_at_cut(
                 Ref<ShaderMaterial> sm;
                 sm.instantiate();
                 sm->set_shader(sh);
-                sm->set_shader_parameter("cap_mode", std::clamp(cap_mode, 0, 3));
+                const int m = std::clamp(cap_mode, 0, 3);
+                sm->set_shader_parameter("cap_mode", m);
                 sm->set_shader_parameter("cap_center_local", to_godot(sliced.neg_half.cap_centroid));
+                if (m == 1) { // Wood
+                    sm->set_shader_parameter("primary_color", Color(0.56f, 0.38f, 0.20f, 1.0f));
+                    sm->set_shader_parameter("secondary_color", Color(0.78f, 0.60f, 0.36f, 1.0f));
+                    sm->set_shader_parameter("rim_color", Color(0.24f, 0.14f, 0.07f, 1.0f));
+                } else if (m == 2) { // Stone
+                    sm->set_shader_parameter("primary_color", Color(0.52f, 0.53f, 0.55f, 1.0f));
+                    sm->set_shader_parameter("secondary_color", Color(0.72f, 0.72f, 0.70f, 1.0f));
+                    sm->set_shader_parameter("rim_color", Color(0.28f, 0.29f, 0.31f, 1.0f));
+                } else if (m == 3) { // Sheared Metal
+                    sm->set_shader_parameter("primary_color", Color(0.58f, 0.62f, 0.67f, 1.0f));
+                    sm->set_shader_parameter("secondary_color", Color(0.84f, 0.87f, 0.90f, 1.0f));
+                    sm->set_shader_parameter("rim_color", Color(0.28f, 0.31f, 0.36f, 1.0f));
+                }
                 use_cap_mat = sm;
             }
         }

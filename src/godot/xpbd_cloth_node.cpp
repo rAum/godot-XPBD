@@ -1230,14 +1230,16 @@ void XPBDCloth3D::create_rendering_server_mesh(
         arrays,
         Array(),
         Dictionary(),
-        gpu_active_ ? 0 : RenderingServer::ARRAY_FLAG_USE_DYNAMIC_UPDATE
+        RenderingServer::ARRAY_FLAG_USE_DYNAMIC_UPDATE
     );
 
+    Dictionary surf = rs->mesh_get_surface(mesh_rid_, 0);
+    int64_t fmt = surf["format"];
+    index_bytes_ = surf["index_data"];
+    index_is_16bit_ = (rs->mesh_surface_get_format_index_stride(fmt, vcount) == 2);
+
     if (!gpu_active_) {
-        Dictionary surf = rs->mesh_get_surface(mesh_rid_, 0);
-        int64_t fmt = surf["format"];
         vertex_bytes_ = surf["vertex_data"];
-        index_bytes_ = surf["index_data"];
 
         vertex_layout_.vertex_count = vcount;
         vertex_layout_.vertex_stride = static_cast<uint32_t>(rs->mesh_surface_get_format_vertex_stride(fmt, vcount));
@@ -1247,7 +1249,6 @@ void XPBDCloth3D::create_rendering_server_mesh(
         vertex_layout_.total_vertex_bytes = static_cast<uint32_t>(vertex_bytes_.size());
         vertex_layout_.normal_is_octahedral_u16 = (vertex_layout_.normal_tangent_stride == 4 || vertex_layout_.normal_tangent_stride == 8);
         vertex_layout_.has_tangents = enable_tangents_ && ((fmt & RenderingServer::ARRAY_FORMAT_TANGENT) != 0);
-        index_is_16bit_ = (rs->mesh_surface_get_format_index_stride(fmt, vcount) == 2);
     }
 
     if (material_.is_null()) {
