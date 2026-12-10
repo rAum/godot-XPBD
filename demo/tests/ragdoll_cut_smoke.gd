@@ -19,6 +19,9 @@ func _on_limb_severed(_bone_name: String, _pos: Vector3, _nrm: Vector3) -> void:
 	_severed_signals += 1
 
 func _initialize() -> void:
+	call_deferred("_run_all")
+
+func _run_all() -> void:
 	var runner := Node.new()
 	root.add_child(runner)
 	_run_checks(runner)
@@ -38,6 +41,7 @@ func _run_checks(parent: Node) -> void:
 	skel.add_bone("RightArm")
 	skel.set_bone_parent(3, 1)
 	skel.set_bone_rest(3, Transform3D(Basis.IDENTITY, Vector3(0.35, 0.05, 0.0)))
+	skel.reset_bone_poses()
 	parent.add_child(skel)
 
 	var rag: Node = ClassDB.instantiate("XPBDRagdoll3D")

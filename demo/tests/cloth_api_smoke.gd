@@ -15,6 +15,9 @@ func _check(cond: bool, msg: String) -> void:
 		printerr("[FAIL] ", msg)
 
 func _initialize() -> void:
+	call_deferred("_run_all")
+
+func _run_all() -> void:
 	var runner := Node.new()
 	root.add_child(runner)
 	_run_checks(runner)
@@ -33,7 +36,7 @@ func _run_checks(parent: Node) -> void:
 	_check(eid >= 0, "add_ellipsoid_collider returns valid id")
 	world.call("set_collider_strength", eid, 0.4)
 	world.call("set_collider_strength", eid, 1.0)
-	world.call("remove_collider", eid)
+	world.call("clear_colliders")
 
 	# XPBDCloth3D CPU path smoke test
 	var cloth: Node3D = ClassDB.instantiate("XPBDCloth3D")
