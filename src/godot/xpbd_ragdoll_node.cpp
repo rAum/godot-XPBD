@@ -1,12 +1,21 @@
 #include "xpbd_ragdoll_node.hpp"
 #include "xpbd_world.hpp"
+#include "../core/mesh_slicer.hpp"
 
+#include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
+#include <godot_cpp/classes/resource_loader.hpp>
+#include <godot_cpp/classes/shader.hpp>
+#include <godot_cpp/classes/shader_material.hpp>
+#include <godot_cpp/classes/skin.hpp>
 #include <godot_cpp/classes/standard_material3d.hpp>
 #include <godot_cpp/classes/world3d.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
+#include <godot_cpp/variant/packed_vector2_array.hpp>
+#include <godot_cpp/variant/packed_vector3_array.hpp>
 #include <godot_cpp/variant/quaternion.hpp>
 
 #include <algorithm>
@@ -342,6 +351,11 @@ void XPBDRagdoll3D::rebuild_ragdoll() {
         j.passive_relaxation_compliance = passive_relaxation_compliance_;
         j.motor_compliance = motor_compliance_;
         j.joint_damping = joint_damping_;
+        {
+            String bname_l = skel->get_bone_name(bind.bone_idx).to_lower();
+            j.fatal_on_sever = bname_l.contains("neck") || bname_l.contains("head") ||
+                               bname_l.contains("chest") || bname_l.contains("spine");
+        }
 
         uint32_t j_idx = solver_.add_joint(j);
         bone_to_joint_idx_[bind.bone_idx] = j_idx;
@@ -440,6 +454,209 @@ void XPBDRagdoll3D::apply_blast(const Vector3& world_center, float radius, float
     solver_.apply_radial_blast(to_vec3(world_center), radius, strength);
 }
 
+void XPBDRagdoll3D::set_limb_active_strength(const String& bone_name, float scale) {
+    int32_t idx = find_body_for_bone_name(bone_name);
+    if (idx < 0) return;
+    solver_.set_body_active_strength_scale(static_cast<uint32_t>(idx), scale);
+}
+
+bool XPBDRagdoll3D::sever_limb(const String& bone_name, const Vector3& world_impulse) {
+    int32_t j_idx = find_joint_for_bone_name(bone_name);
+    if (j_idx < 0) return false;
+    bool ok = solver_.sever_joint(static_cast<uint32_t>(j_idx), to_vec3(world_impulse), {0, 1, 0}, true);
+    if (ok) {
+        Skeleton3D* skel = get_skeleton();
+        std::vector<RagdollSeverEvent> evs;
+        solver_.drain_sever_events(evs);
+        for (const auto& ev : evs) {
+            String bn = (skel && ev.bone_idx >= 0) ? skel->get_bone_name(ev.bone_idx) : bone_name;
+            emit_signal("limb_severed", bn, to_godot(ev.world_pos), to_godot(ev.cut_normal));
+        }
+    }
+    return ok;
+}
+
+int XPBDRagdoll3D::apply_cut(
+    const Vector3& world_from,
+    const Vector3& world_to,
+    const Vector3& world_depth,
+    float impulse_speed,
+    bool knockout_on_fatal
+) {
+    uint32_t cnt = solver_.apply_blade_cut(
+        to_vec3(world_from), to_vec3(world_to), to_vec3(world_depth), impulse_speed, knockout_on_fatal
+    );
+    if (cnt > 0) {
+        Skeleton3D* skel = get_skeleton();
+        std::vector<RagdollSeverEvent> evs;
+        solver_.drain_sever_events(evs);
+        for (const auto& ev : evs) {
+            String bn = (skel && ev.bone_idx >= 0) ? skel->get_bone_name(ev.bone_idx) : String();
+            emit_signal("limb_severed", bn, to_godot(ev.world_pos), to_godot(ev.cut_normal));
+        }
+    }
+    return static_cast<int>(cnt);
+}
+
+bool XPBDRagdoll3D::is_limb_severed(const String& bone_name) const {
+    int32_t idx = find_body_for_bone_name(bone_name);
+    if (idx < 0) return false;
+    return solver_.bodies()[idx].severed;
+}
+
+Dictionary XPBDRagdoll3D::slice_mesh_at_cut(
+    MeshInstance3D* mesh_instance,
+    const Vector3& world_from,
+    const Vector3& world_to,
+    const Vector3& world_depth,
+    const Ref<Material>& cap_material,
+    int cap_mode
+) {
+    Dictionary result;
+    result["did_slice"] = false;
+    if (!mesh_instance) return result;
+    Ref<Mesh> src_mesh = mesh_instance->get_mesh();
+    if (src_mesh.is_null() || src_mesh->get_surface_count() <= 0) return result;
+
+    Vector3 blade_u = world_to - world_from;
+    Vector3 cut_n_world = blade_u.cross(world_depth);
+    if (cut_n_world.length_squared() < 1e-10f) return result;
+    cut_n_world.normalize();
+
+    const Transform3D mesh_gx = mesh_instance->get_global_transform();
+    const Transform3D mesh_inv = mesh_gx.affine_inverse();
+    const Vector3 local_plane_pt = mesh_inv.xform(world_from);
+    const Vector3 local_plane_n = mesh_gx.basis.transposed().xform(cut_n_world).normalized();
+
+    Array arrays = src_mesh->surface_get_arrays(0);
+    if (arrays.size() <= Mesh::ARRAY_VERTEX) return result;
+    PackedVector3Array src_verts = arrays[Mesh::ARRAY_VERTEX];
+    if (src_verts.size() < 3) return result;
+    PackedVector3Array src_norms = arrays[Mesh::ARRAY_NORMAL];
+    PackedVector2Array src_uvs = arrays[Mesh::ARRAY_TEX_UV];
+    PackedInt32Array src_indices = arrays[Mesh::ARRAY_INDEX];
+    PackedInt32Array src_bones = arrays[Mesh::ARRAY_BONES];
+    PackedFloat32Array src_weights = arrays[Mesh::ARRAY_WEIGHTS];
+
+    // If this mesh is skinned to a Skeleton3D, bake the live posed vertices so the slice matches the current ragdoll pose!
+    Skeleton3D* skel = get_skeleton();
+    const bool do_skin = (skel != nullptr) && !src_bones.is_empty() && !src_weights.is_empty();
+    const int bstride = do_skin ? static_cast<int>(src_bones.size() / src_verts.size()) : 0;
+    std::vector<Transform3D> bone_xforms;
+    if (do_skin && (bstride == 4 || bstride == 8)) {
+        Ref<Skin> skin = mesh_instance->get_skin();
+        const int bcount = skel->get_bone_count();
+        const Transform3D skel_to_mesh = mesh_inv * skel->get_global_transform();
+        bone_xforms.resize(static_cast<size_t>(bcount), Transform3D());
+        for (int b = 0; b < bcount; ++b) {
+            Transform3D inv_bind = (skin.is_valid() && b < skin->get_bind_count())
+                ? skin->get_bind_pose(b)
+                : skel->get_bone_global_rest(b).affine_inverse();
+            bone_xforms[static_cast<size_t>(b)] = skel_to_mesh * skel->get_bone_global_pose(b) * inv_bind;
+        }
+    }
+
+    std::vector<SliceVertex> in_verts(static_cast<size_t>(src_verts.size()));
+    for (int64_t i = 0; i < src_verts.size(); ++i) {
+        Vector3 p = src_verts[i];
+        Vector3 n = (i < src_norms.size()) ? src_norms[i] : Vector3(0, 1, 0);
+        if (!bone_xforms.empty()) {
+            Vector3 sp(0, 0, 0), sn(0, 0, 0);
+            float wsum = 0.0f;
+            const int64_t base = i * bstride;
+            for (int k = 0; k < bstride; ++k) {
+                float w = src_weights[base + k];
+                int bi = src_bones[base + k];
+                if (w <= 1e-5f || bi < 0 || static_cast<size_t>(bi) >= bone_xforms.size()) continue;
+                sp += bone_xforms[static_cast<size_t>(bi)].xform(p) * w;
+                sn += bone_xforms[static_cast<size_t>(bi)].basis.xform(n) * w;
+                wsum += w;
+            }
+            if (wsum > 1e-4f) {
+                p = sp / wsum;
+                n = (sn.length_squared() > 1e-8f) ? sn.normalized() : n;
+            }
+        }
+        Vector2 uv = (i < src_uvs.size()) ? src_uvs[i] : Vector2();
+        in_verts[static_cast<size_t>(i)] = {to_vec3(p), to_vec3(n), static_cast<float>(uv.x), static_cast<float>(uv.y)};
+    }
+
+    std::vector<uint32_t> in_indices;
+    if (!src_indices.is_empty()) {
+        in_indices.resize(static_cast<size_t>(src_indices.size()));
+        for (int64_t i = 0; i < src_indices.size(); ++i) {
+            in_indices[static_cast<size_t>(i)] = static_cast<uint32_t>(src_indices[i]);
+        }
+    } else {
+        in_indices.resize(in_verts.size());
+        for (size_t i = 0; i < in_verts.size(); ++i) in_indices[i] = static_cast<uint32_t>(i);
+    }
+
+    SliceMeshResult sliced;
+    if (!slice_triangle_mesh(in_verts, in_indices, to_vec3(local_plane_pt), to_vec3(local_plane_n), sliced, true)) {
+        return result;
+    }
+
+    Ref<Material> ext_mat = mesh_instance->get_active_material(0);
+    Ref<Material> use_cap_mat = cap_material;
+    if (use_cap_mat.is_null()) {
+        String sh_path = "res://addons/xpbd_physics/shaders/xpbd_cut_cap_triplanar.gdshader";
+        if (FileAccess::file_exists(sh_path)) {
+            Ref<Shader> sh = ResourceLoader::get_singleton()->load(sh_path);
+            if (sh.is_valid()) {
+                Ref<ShaderMaterial> sm;
+                sm.instantiate();
+                sm->set_shader(sh);
+                sm->set_shader_parameter("cap_mode", std::clamp(cap_mode, 0, 3));
+                sm->set_shader_parameter("cap_center_local", to_godot(sliced.neg_half.cap_centroid));
+                use_cap_mat = sm;
+            }
+        }
+    }
+
+    auto build_half_mesh = [&](const SliceMeshHalf& half) -> Ref<ArrayMesh> {
+        Ref<ArrayMesh> am;
+        am.instantiate();
+        auto add_surf = [&](const std::vector<SliceVertex>& sv, const std::vector<uint32_t>& si, const Ref<Material>& mat) {
+            if (sv.empty() || si.empty()) return;
+            PackedVector3Array vp, vn;
+            PackedVector2Array vuv;
+            PackedInt32Array vi;
+            vp.resize(static_cast<int64_t>(sv.size()));
+            vn.resize(static_cast<int64_t>(sv.size()));
+            vuv.resize(static_cast<int64_t>(sv.size()));
+            vi.resize(static_cast<int64_t>(si.size()));
+            for (size_t i = 0; i < sv.size(); ++i) {
+                vp[static_cast<int64_t>(i)] = to_godot(sv[i].pos);
+                vn[static_cast<int64_t>(i)] = to_godot(sv[i].normal);
+                vuv[static_cast<int64_t>(i)] = Vector2(sv[i].u, sv[i].v);
+            }
+            for (size_t i = 0; i < si.size(); ++i) vi[static_cast<int64_t>(i)] = static_cast<int32_t>(si[i]);
+            Array surf;
+            surf.resize(Mesh::ARRAY_MAX);
+            surf[Mesh::ARRAY_VERTEX] = vp;
+            surf[Mesh::ARRAY_NORMAL] = vn;
+            surf[Mesh::ARRAY_TEX_UV] = vuv;
+            surf[Mesh::ARRAY_INDEX] = vi;
+            int32_t sidx = am->get_surface_count();
+            am->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, surf);
+            if (mat.is_valid()) am->surface_set_material(sidx, mat);
+        };
+        add_surf(half.exterior_verts, half.exterior_indices, ext_mat);
+        add_surf(half.cap_verts, half.cap_indices, use_cap_mat);
+        return am;
+    };
+
+    result["did_slice"] = true;
+    result["positive_mesh"] = build_half_mesh(sliced.pos_half);
+    result["negative_mesh"] = build_half_mesh(sliced.neg_half);
+    result["cut_point"] = mesh_gx.xform(to_godot(sliced.neg_half.cap_centroid));
+    result["cut_normal"] = cut_n_world;
+    result["pos_volume"] = sliced.pos_half.signed_volume;
+    result["neg_volume"] = sliced.neg_half.signed_volume;
+    return result;
+}
+
 void XPBDRagdoll3D::pin_bone_to_world(const String& bone_name, const Vector3& world_target, float compliance) {
     int32_t idx = find_body_for_bone_name(bone_name);
     if (idx < 0) return;
@@ -503,6 +720,14 @@ void XPBDRagdoll3D::_process_modification_with_delta(double p_delta) {
     }
     if (world) {
         solver_.set_colliders(world->colliders());
+        if (world->terrain_version() != last_terrain_version_) {
+            last_terrain_version_ = world->terrain_version();
+            if (world->has_terrain_heightfield()) {
+                solver_.set_terrain_heightfield(world->terrain_heightfield());
+            } else {
+                solver_.clear_terrain_heightfield();
+            }
+        }
     }
     solver_.config().active_strength = active_strength_;
     solver_.config().enable_standing_balance = enable_standing_balance_;
@@ -627,6 +852,17 @@ void XPBDRagdoll3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("apply_impulse_at_bone", "bone_name", "world_impulse"), &XPBDRagdoll3D::apply_impulse_at_bone);
     ClassDB::bind_method(D_METHOD("apply_hit_reaction", "bone_name", "world_impulse", "stagger_amount", "knockout"), &XPBDRagdoll3D::apply_hit_reaction, DEFVAL(0.65f), DEFVAL(false));
     ClassDB::bind_method(D_METHOD("apply_blast", "world_center", "radius", "strength"), &XPBDRagdoll3D::apply_blast);
+    ClassDB::bind_method(D_METHOD("set_limb_active_strength", "bone_name", "scale"), &XPBDRagdoll3D::set_limb_active_strength);
+    ClassDB::bind_method(D_METHOD("sever_limb", "bone_name", "world_impulse"), &XPBDRagdoll3D::sever_limb, DEFVAL(Vector3()));
+    ClassDB::bind_method(
+        D_METHOD("apply_cut", "world_from", "world_to", "world_depth", "impulse_speed", "knockout_on_fatal"),
+        &XPBDRagdoll3D::apply_cut, DEFVAL(Vector3()), DEFVAL(4.5f), DEFVAL(true)
+    );
+    ClassDB::bind_method(D_METHOD("is_limb_severed", "bone_name"), &XPBDRagdoll3D::is_limb_severed);
+    ClassDB::bind_method(
+        D_METHOD("slice_mesh_at_cut", "mesh_instance", "world_from", "world_to", "world_depth", "cap_material", "cap_mode"),
+        &XPBDRagdoll3D::slice_mesh_at_cut, DEFVAL(Ref<Material>()), DEFVAL(0)
+    );
     ClassDB::bind_method(D_METHOD("recover_balance"), &XPBDRagdoll3D::recover_balance);
     ClassDB::bind_method(D_METHOD("is_knocked_out"), &XPBDRagdoll3D::is_knocked_out);
     ClassDB::bind_method(D_METHOD("pin_bone_to_world", "bone_name", "world_target", "compliance"), &XPBDRagdoll3D::pin_bone_to_world, DEFVAL(0.0f));
@@ -726,6 +962,11 @@ void XPBDRagdoll3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_material", "mat"), &XPBDRagdoll3D::set_material);
     ClassDB::bind_method(D_METHOD("get_material"), &XPBDRagdoll3D::get_material);
     ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "material", PROPERTY_HINT_RESOURCE_TYPE, "Material"), "set_material", "get_material");
+
+    ADD_SIGNAL(MethodInfo("limb_severed",
+                          PropertyInfo(Variant::STRING, "bone_name"),
+                          PropertyInfo(Variant::VECTOR3, "world_pos"),
+                          PropertyInfo(Variant::VECTOR3, "world_normal")));
 }
 
 } // namespace xpbd

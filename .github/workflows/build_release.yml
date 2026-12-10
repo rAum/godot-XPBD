@@ -166,10 +166,11 @@ jobs:
         run: |
           /tmp/godot-4.7.2/Godot_v4.7.2-stable_linux.x86_64 --headless --path demo --import --quit || true
 
-      - name: Run Destruction & Cloth Headless API Smoke Tests
+      - name: Run Destruction, Cloth & Ragdoll Headless API Smoke Tests
         run: |
           /tmp/godot-4.7.2/Godot_v4.7.2-stable_linux.x86_64 --headless --path demo -s tests/destruction_api_smoke.gd
           /tmp/godot-4.7.2/Godot_v4.7.2-stable_linux.x86_64 --headless --path demo -s tests/cloth_api_smoke.gd
+          /tmp/godot-4.7.2/Godot_v4.7.2-stable_linux.x86_64 --headless --path demo -s tests/ragdoll_cut_smoke.gd
 
   package-addon:
     name: Package Drop-In Godot 4.7+ Addon

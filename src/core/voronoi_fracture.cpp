@@ -207,6 +207,9 @@ bool clip_polyhedron_halfspace(
                 out_v.push_back(a);
                 if (has_vn) out_n.push_back(f.vert_normals[i]);
             }
+            if (std::abs(da) <= kPlaneEps) {
+                cap_points.push_back(a);
+            }
             if (in_a != in_b) {
                 float denom = da - db;
                 float t = (std::abs(denom) > 1e-8f) ? std::clamp(da / denom, 0.0f, 1.0f) : 0.5f;
@@ -245,41 +248,60 @@ bool clip_polyhedron_halfspace(
         }
     }
 
-    // Build cap polygon on the clipping plane (sort unique intersection points CCW around plane_n)
+    // Build watertight cap polygon on the clipping plane via 2D monotone-chain convex hull (CCW around +plane_n)
     std::vector<Vec3> unique_cap;
     for (const auto& pt : cap_points) {
         bool dup = false;
         for (const auto& u : unique_cap) {
-            if ((pt - u).length_sq() < 1e-7f) { dup = true; break; }
+            if ((pt - u).length_sq() < 1e-8f) { dup = true; break; }
         }
         if (!dup) unique_cap.push_back(pt);
     }
 
     if (unique_cap.size() >= 3) {
-        Vec3 cap_avg{0, 0, 0};
-        for (const auto& u : unique_cap) cap_avg += u;
-        cap_avg = cap_avg / static_cast<float>(unique_cap.size());
-
         Vec3 t1, t2;
         make_tangent_basis(plane_n, t1, t2);
-        std::sort(unique_cap.begin(), unique_cap.end(), [&](const Vec3& a, const Vec3& b) {
-            Vec3 da = a - cap_avg;
-            Vec3 db = b - cap_avg;
-            return std::atan2(da.dot(t2), da.dot(t1)) < std::atan2(db.dot(t2), db.dot(t1));
+        struct CapP2 { float u, v; uint32_t idx; };
+        std::vector<CapP2> flat;
+        flat.reserve(unique_cap.size());
+        for (uint32_t i = 0; i < unique_cap.size(); ++i) {
+            flat.push_back({unique_cap[i].dot(t1), unique_cap[i].dot(t2), i});
+        }
+        std::sort(flat.begin(), flat.end(), [](const CapP2& a, const CapP2& b) {
+            return (a.u < b.u) || (a.u == b.u && a.v < b.v);
         });
+        auto turn2d = [](const CapP2& o, const CapP2& a, const CapP2& b) {
+            return (a.u - o.u) * (b.v - o.v) - (a.v - o.v) * (b.u - o.u);
+        };
+        std::vector<CapP2> ring(flat.size() * 2u);
+        size_t h = 0;
+        for (size_t i = 0; i < flat.size(); ++i) {
+            while (h >= 2 && turn2d(ring[h - 2], ring[h - 1], flat[i]) <= 1e-8f) --h;
+            ring[h++] = flat[i];
+        }
+        for (size_t i = flat.size() - 1, lower = h + 1; i-- > 0;) {
+            while (h >= lower && turn2d(ring[h - 2], ring[h - 1], flat[i]) <= 1e-8f) --h;
+            ring[h++] = flat[i];
+        }
+        if (h >= 4u) {
+            ring.resize(h - 1u);
+            std::vector<Vec3> ordered_cap;
+            ordered_cap.reserve(ring.size());
+            for (const auto& q : ring) ordered_cap.push_back(unique_cap[q.idx]);
 
-        Vec3 cap_c{0, 0, 0};
-        float cap_a = polygon_area_and_centroid(unique_cap, plane_n, cap_c);
-        if (cap_a > 1e-6f) {
-            PolyFace cap;
-            cap.normal = plane_n;
-            cap.verts = std::move(unique_cap);
-            cap.vert_normals.assign(cap.verts.size(), plane_n);
-            cap.is_interior = true;
-            cap.neighbor_cell = neighbor_id;
-            new_faces.push_back(std::move(cap));
-            if (out_cap_centroid) *out_cap_centroid = cap_c;
-            if (out_cap_area) *out_cap_area = cap_a;
+            Vec3 cap_c{0, 0, 0};
+            float cap_a = polygon_area_and_centroid(ordered_cap, plane_n, cap_c);
+            if (cap_a > 1e-7f) {
+                PolyFace cap;
+                cap.normal = plane_n;
+                cap.verts = std::move(ordered_cap);
+                cap.vert_normals.assign(cap.verts.size(), plane_n);
+                cap.is_interior = true;
+                cap.neighbor_cell = neighbor_id;
+                new_faces.push_back(std::move(cap));
+                if (out_cap_centroid) *out_cap_centroid = cap_c;
+                if (out_cap_area) *out_cap_area = cap_a;
+            }
         }
     }
 
@@ -882,35 +904,50 @@ void append_polyhedron_mesh(
             for (const auto& v : f.verts) center += v;
             center = center / static_cast<float>(n);
 
-            // Clamp displacement to <= 22% of face span so thin shards never self-intersect!
+            // Clamp displacement to <= 22% of face span AND <= 12% of chunk thickness along f.normal
+            // so thin planks/slabs never poke through their opposite side or leave pinholes!
             float min_edge_r = 1e30f;
             for (const auto& v : f.verts) min_edge_r = std::min(min_edge_r, (v - center).length());
-            float safe_amp = std::min(interior_roughness_amp, min_edge_r * 0.24f);
-
-            Vec3 center_world = center + poly.centroid + world_rest_offset;
-            Vec3 center_disp = center + rough_interior_offset(center_world, f.normal, safe_amp);
-
-            for (size_t i = 0; i < n; ++i) {
-                const Vec3& a = f.verts[i];
-                const Vec3& b = f.verts[(i + 1) % n];
-                Vec3 mid = (a + b) * 0.5f;
-                // Midpoint sits slightly inset toward center before displacement so exterior silhouette remains crisp!
-                Vec3 inner_mid = mid * 0.72f + center * 0.28f;
-                Vec3 mid_disp = inner_mid + rough_interior_offset(inner_mid + poly.centroid + world_rest_offset, f.normal, safe_amp * 0.75f);
-
-                // Emit 3 crisp faceted rocky triangles per polygon edge (a-b-mid_disp, a-mid_disp-center_disp, mid_disp-b-center_disp)
-                auto faceted_tri = [&](const Vec3& p0, const Vec3& p1, const Vec3& p2) {
-                    Vec3 fn = (p1 - p0).cross(p2 - p0);
-                    if (fn.length_sq() < 1e-10f) return;
-                    fn = fn.normalized();
-                    if (fn.dot(f.normal) < 0.0f) fn = -fn;
-                    emit_cw_tri(p0, p1, p2, fn, fn, fn, t1, t2, true, f.normal);
-                };
-                faceted_tri(a, b, mid_disp);
-                faceted_tri(a, mid_disp, center_disp);
-                faceted_tri(mid_disp, b, center_disp);
+            float thickness = 1e30f;
+            if (!poly.unique_verts.empty()) {
+                float pmin = 1e30f, pmax = -1e30f;
+                for (const auto& uv : poly.unique_verts) {
+                    float pr = uv.dot(f.normal);
+                    pmin = std::min(pmin, pr);
+                    pmax = std::max(pmax, pr);
+                }
+                thickness = std::max(0.0f, pmax - pmin);
             }
-            continue;
+            float safe_amp = std::min({interior_roughness_amp, min_edge_r * 0.24f, thickness * 0.12f});
+            if (min_edge_r >= 0.02f && safe_amp >= 1e-3f) {
+                Vec3 center_world = center + poly.centroid + world_rest_offset;
+                Vec3 center_disp = center + rough_interior_offset(center_world, f.normal, safe_amp);
+
+                for (size_t i = 0; i < n; ++i) {
+                    const Vec3& a = f.verts[i];
+                    const Vec3& b = f.verts[(i + 1) % n];
+                    Vec3 mid = (a + b) * 0.5f;
+                    // Midpoint sits slightly inset toward center before displacement so exterior silhouette remains crisp!
+                    Vec3 inner_mid = mid * 0.72f + center * 0.28f;
+                    Vec3 mid_disp = inner_mid + rough_interior_offset(inner_mid + poly.centroid + world_rest_offset, f.normal, safe_amp * 0.75f);
+
+                    // Emit 3 crisp faceted rocky triangles per polygon edge (never skip slivers: fall back to f.normal)
+                    auto faceted_tri = [&](const Vec3& p0, const Vec3& p1, const Vec3& p2) {
+                        Vec3 fn = (p1 - p0).cross(p2 - p0);
+                        if (fn.length_sq() < 1e-10f) {
+                            fn = f.normal;
+                        } else {
+                            fn = fn.normalized();
+                            if (fn.dot(f.normal) < 0.0f) fn = -fn;
+                        }
+                        emit_cw_tri(p0, p1, p2, fn, fn, fn, t1, t2, true, f.normal);
+                    };
+                    faceted_tri(a, b, mid_disp);
+                    faceted_tri(a, mid_disp, center_disp);
+                    faceted_tri(mid_disp, b, center_disp);
+                }
+                continue;
+            }
         }
 
         // Standard clean exterior (or low-end flat interior) fan
