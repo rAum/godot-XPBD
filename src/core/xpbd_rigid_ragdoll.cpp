@@ -128,6 +128,7 @@ void XPBDRigidRagdollSolver::clear() {
     joints_.clear();
     colliders_.clear();
     interp_colliders_.clear();
+    sever_events_.clear();
     stagger_level_ = 0.0f;
     knocked_out_ = false;
     last_step_ms_ = 0.0;
@@ -210,8 +211,148 @@ void XPBDRigidRagdollSolver::set_body_world_pin(
     b.world_pin_compliance = std::max(0.0f, compliance);
 }
 
+void XPBDRigidRagdollSolver::set_body_active_strength_scale(uint32_t body_idx, float scale) {
+    if (body_idx >= bodies_.size()) return;
+    bodies_[body_idx].active_strength_scale = clampf(scale, 0.0f, 1.0f);
+    if (scale > 0.01f) bodies_[body_idx].sleeping = false;
+}
+
+void XPBDRigidRagdollSolver::wake_all() {
+    for (auto& b : bodies_) {
+        b.sleeping = false;
+        b.settle_timer = -1.0f;
+    }
+}
+
+void XPBDRigidRagdollSolver::drain_sever_events(std::vector<RagdollSeverEvent>& out) {
+    out.insert(out.end(), sever_events_.begin(), sever_events_.end());
+    sever_events_.clear();
+}
+
+bool XPBDRigidRagdollSolver::sever_joint(
+    uint32_t joint_idx,
+    const Vec3& blade_impulse,
+    const Vec3& cut_normal,
+    bool knockout_on_fatal
+) {
+    if (joint_idx >= joints_.size()) return false;
+    auto& j = joints_[joint_idx];
+    if (j.broken || j.body_a >= bodies_.size() || j.body_b >= bodies_.size()) return false;
+
+    j.broken = true;
+    wake_all();
+
+    RagdollBody& a = bodies_[j.body_a];
+    RagdollBody& b = bodies_[j.body_b];
+    const Vec3 world_anchor = a.pos + a.rot.rotate(j.local_anchor_a);
+    const Vec3 nrm = (cut_normal.length_sq() > 1e-8f) ? cut_normal.normalized() : Vec3{0, 1, 0};
+
+    // Detach child from parent so severed limb collides physically with the surviving torso
+    b.parent_body = -1;
+
+    // Mark body_b and all its connected descendants across intact joints as severed & limp
+    std::vector<uint8_t> visited(bodies_.size(), 0u);
+    std::vector<uint32_t> stack;
+    stack.push_back(j.body_b);
+    visited[j.body_b] = 1u;
+    while (!stack.empty()) {
+        uint32_t u = stack.back();
+        stack.pop_back();
+        bodies_[u].severed = true;
+        bodies_[u].active_strength_scale = 0.0f;
+        bodies_[u].has_target_pose = false;
+        bodies_[u].sleeping = false;
+        bodies_[u].settle_timer = -1.0f;
+        for (const auto& ej : joints_) {
+            if (ej.broken) continue;
+            if (ej.body_a == u && !visited[ej.body_b]) {
+                visited[ej.body_b] = 1u;
+                stack.push_back(ej.body_b);
+            }
+        }
+    }
+
+    if (blade_impulse.length_sq() > 1e-8f) {
+        apply_impulse(j.body_b, blade_impulse, world_anchor);
+        apply_impulse(j.body_a, blade_impulse * -0.2f, world_anchor);
+    }
+
+    if (knockout_on_fatal && j.fatal_on_sever) {
+        knocked_out_ = true;
+        stagger_level_ = 1.0f;
+    }
+
+    sever_events_.push_back({joint_idx, j.body_b, b.bone_idx, world_anchor, nrm});
+    return true;
+}
+
+uint32_t XPBDRigidRagdollSolver::apply_blade_cut(
+    const Vec3& from,
+    const Vec3& to,
+    const Vec3& depth_vec,
+    float impulse_speed,
+    bool knockout_on_fatal
+) {
+    if (joints_.empty()) return 0;
+    const Vec3 u = to - from;
+    const float u2 = u.length_sq();
+    const bool has_depth = depth_vec.length_sq() > 1e-8f;
+    if (!has_depth && u2 < 1e-10f) return 0;
+
+    const Vec3 cut_n = has_depth ? u.cross(depth_vec) : Vec3{0, 1, 0};
+    const Vec3 unit_n = (cut_n.length_sq() > 1e-10f) ? cut_n.normalized() : Vec3{0, 1, 0};
+    const Vec3 blade_dir = has_depth ? depth_vec.normalized() : (u2 > 1e-10f ? u.normalized() : Vec3{1, 0, 0});
+
+    auto crosses_blade = [&](const Vec3& p0, const Vec3& p1, float hit_r) -> bool {
+        if (!has_depth) {
+            Vec3 c1, c2;
+            closest_points_segments(p0, p1, from, to, c1, c2);
+            return (c1 - c2).length_sq() <= hit_r * hit_r;
+        }
+        const float d0 = (p0 - from).dot(unit_n);
+        const float d1 = (p1 - from).dot(unit_n);
+        Vec3 pt;
+        if ((d0 > 0.0f) != (d1 > 0.0f)) {
+            float t = clampf(d0 / (d0 - d1), 0.0f, 1.0f);
+            pt = p0 + (p1 - p0) * t;
+        } else if (std::min(std::abs(d0), std::abs(d1)) <= hit_r) {
+            pt = (std::abs(d0) <= std::abs(d1)) ? p0 : p1;
+        } else {
+            return false;
+        }
+        const float uu = u.dot(u), uv = u.dot(depth_vec), vv = depth_vec.dot(depth_vec);
+        const float det = uu * vv - uv * uv;
+        if (std::abs(det) < 1e-10f) return false;
+        const Vec3 rel = pt - from;
+        const float du = rel.dot(u), dv = rel.dot(depth_vec);
+        const float sc = (du * vv - dv * uv) / det;
+        const float tc = (dv * uu - du * uv) / det;
+        const float pad_s = hit_r / std::sqrt(std::max(1e-8f, uu));
+        const float pad_t = hit_r / std::sqrt(std::max(1e-8f, vv));
+        return sc >= -pad_s && sc <= 1.0f + pad_s && tc >= -pad_t && tc <= 1.0f + pad_t;
+    };
+
+    uint32_t severed_count = 0;
+    for (uint32_t ji = 0; ji < joints_.size(); ++ji) {
+        const auto& j = joints_[ji];
+        if (j.broken || j.body_a >= bodies_.size() || j.body_b >= bodies_.size()) continue;
+        const RagdollBody& a = bodies_[j.body_a];
+        const RagdollBody& b = bodies_[j.body_b];
+        const Vec3 anchor = a.pos + a.rot.rotate(j.local_anchor_a);
+        const float hit_r = std::max(0.06f, std::min(a.radius, b.radius) * 1.15f);
+        if (crosses_blade(a.pos, b.pos, hit_r) || crosses_blade(anchor, anchor, hit_r)) {
+            Vec3 imp = (blade_dir * 0.7f + unit_n * 0.3f).normalized() * (impulse_speed * b.mass);
+            if (sever_joint(ji, imp, unit_n, knockout_on_fatal)) {
+                ++severed_count;
+            }
+        }
+    }
+    return severed_count;
+}
+
 void XPBDRigidRagdollSolver::apply_impulse(uint32_t body_idx, const Vec3& world_impulse, const Vec3& world_point) {
     if (body_idx >= bodies_.size() || !world_impulse.is_finite() || !world_point.is_finite()) return;
+    wake_all();
     auto& b = bodies_[body_idx];
     if (b.inv_mass <= 0.0f) return;
     b.vel += world_impulse * b.inv_mass;
@@ -367,9 +508,10 @@ void XPBDRigidRagdollSolver::solve_axis_soft_hard_limit(
 }
 
 void XPBDRigidRagdollSolver::solve_joint(RagdollJoint& j, float inv_h2) {
-    if (j.body_a >= bodies_.size() || j.body_b >= bodies_.size()) return;
+    if (j.broken || j.body_a >= bodies_.size() || j.body_b >= bodies_.size()) return;
     RagdollBody& a = bodies_[j.body_a];
     RagdollBody& b = bodies_[j.body_b];
+    if (a.sleeping && b.sleeping) return;
     const float relax = clampf(config_.relaxation, 0.4f, 1.0f);
 
     // 1. Ball-and-socket positional constraint (zero separation!)
@@ -394,8 +536,8 @@ void XPBDRigidRagdollSolver::solve_joint(RagdollJoint& j, float inv_h2) {
         }
     }
 
-    // 3. Active Ragdoll compliant angular motor drive toward animated pose (modulated by Euphoria stagger/knockout!)
-    const float eff_active = effective_active_strength();
+    // 3. Active Ragdoll compliant angular motor drive toward animated pose (modulated by stagger/knockout + per-limb scale!)
+    const float eff_active = effective_active_strength() * std::min(a.active_strength_scale, b.active_strength_scale);
     if (eff_active > 1e-4f) {
         Quat desired_b = (a.rot * j.target_rel_rot).normalized();
         Quat q_err = desired_b * b.rot.conjugate();
@@ -450,10 +592,10 @@ void XPBDRigidRagdollSolver::solve_joint(RagdollJoint& j, float inv_h2) {
 }
 
 void XPBDRigidRagdollSolver::solve_joint_damping(const RagdollJoint& j, float h) {
-    if (j.joint_damping <= 1e-5f || j.body_a >= bodies_.size() || j.body_b >= bodies_.size()) return;
+    if (j.broken || j.joint_damping <= 1e-5f || j.body_a >= bodies_.size() || j.body_b >= bodies_.size()) return;
     RagdollBody& a = bodies_[j.body_a];
     RagdollBody& b = bodies_[j.body_b];
-    if (a.inv_mass <= 0.0f && b.inv_mass <= 0.0f) return;
+    if ((a.inv_mass <= 0.0f && b.inv_mass <= 0.0f) || (a.sleeping && b.sleeping)) return;
 
     // Viscous relative angular velocity damping: dissipates joint buzzing while keeping 1G free-fall crisp!
     Vec3 w_rel = b.ang_vel - a.ang_vel;
@@ -482,9 +624,42 @@ void XPBDRigidRagdollSolver::solve_joint_damping(const RagdollJoint& j, float h)
 void XPBDRigidRagdollSolver::solve_world_collisions(
     RagdollBody& body, float /*substep_alpha*/, float h, float inv_h2
 ) {
-    if (body.inv_mass <= 0.0f || interp_colliders_.empty()) return;
+    if (body.inv_mass <= 0.0f || body.sleeping) return;
+    if (interp_colliders_.empty() && !terrain_.valid()) return;
 
     const float offsets[3] = {-body.half_height, 0.0f, body.half_height};
+
+    // Sloped terrain heightfield contact (matches XPBDWorld3D terrain!)
+    if (terrain_.valid()) {
+        for (int k = 0; k < 3; ++k) {
+            Vec3 r_loc{0.0f, offsets[k], 0.0f};
+            Vec3 r_w = body.rot.rotate(r_loc);
+            Vec3 p = body.pos + r_w;
+            float gy = 0.0f;
+            Vec3 gn{0, 1, 0};
+            if (terrain_.sample(p.x, p.z, gy, gn)) {
+                float d = (p.y - gy) * gn.y;
+                if (d < body.radius) {
+                    float pen = body.radius - d;
+                    Vec3 contact_r = r_w - gn * body.radius;
+                    apply_positional_correction(body, contact_r, nullptr, {0, 0, 0}, gn * pen, 0.0f, inv_h2, 1.0f);
+                    body.had_contact = true;
+                    if (config_.contact_friction > 0.0f) {
+                        Vec3 p_now = body.pos + body.rot.rotate(r_loc) - gn * body.radius;
+                        Vec3 p_prev = body.prev_pos + body.prev_rot.rotate(r_loc) - gn * body.radius;
+                        Vec3 dp = p_now - p_prev;
+                        Vec3 tang = dp - gn * dp.dot(gn);
+                        float tl = tang.length();
+                        if (tl > 1e-7f) {
+                            float max_t = config_.contact_friction * pen;
+                            Vec3 f_corr = (tl <= max_t) ? (-tang) : (-tang * (max_t / tl));
+                            apply_positional_correction(body, contact_r, nullptr, {0, 0, 0}, f_corr, 0.0f, inv_h2, 1.0f);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     for (const auto& col : interp_colliders_) {
         for (int k = 0; k < 3; ++k) {
@@ -568,6 +743,7 @@ void XPBDRigidRagdollSolver::solve_world_collisions(
             if (pen > 1e-6f) {
                 Vec3 contact_r = r_w - normal * body.radius;
                 apply_positional_correction(body, contact_r, nullptr, {0, 0, 0}, normal * pen, 0.0f, inv_h2, 1.0f);
+                body.had_contact = true;
 
                 // Automatic Euphoria-style stagger/knockout when struck by fast-moving projectile colliders!
                 float col_spd = col.velocity.length();
@@ -662,7 +838,8 @@ void XPBDRigidRagdollSolver::step(float dt) {
         for (auto& b : bodies_) {
             b.prev_pos = b.pos;
             b.prev_rot = b.rot;
-            if (b.inv_mass <= 0.0f) continue;
+            b.had_contact = false;
+            if (b.inv_mass <= 0.0f || b.sleeping) continue;
 
             b.vel = (b.vel + config_.gravity * h) * lin_damp;
             b.pos += b.vel * h;
@@ -681,8 +858,8 @@ void XPBDRigidRagdollSolver::step(float dt) {
                     Vec3 p_w = b.pos + r_w;
                     apply_positional_correction(b, r_w, nullptr, {0, 0, 0}, b.world_pin_target - p_w, b.world_pin_compliance, inv_h2, 1.0f);
                 }
-                const float eff_active = effective_active_strength();
-                if (b.parent_body < 0 && b.has_target_pose && eff_active > 0.15f) {
+                const float eff_active = effective_active_strength() * b.active_strength_scale;
+                if (!b.severed && b.parent_body < 0 && b.has_target_pose && eff_active > 0.15f) {
                     // Check if torso tilted past fall threshold -> natural fall transition!
                     Vec3 cur_up = b.rot.rotate({0, 1, 0});
                     float tilt = std::acos(clampf(cur_up.y, -1.0f, 1.0f));
@@ -726,7 +903,7 @@ void XPBDRigidRagdollSolver::step(float dt) {
 
         // 3. Derive velocities (Müller 2020 Eqs. 7-9) + NaN firewall
         for (auto& b : bodies_) {
-            if (b.inv_mass <= 0.0f) {
+            if (b.inv_mass <= 0.0f || b.sleeping) {
                 b.vel = {0, 0, 0};
                 b.ang_vel = {0, 0, 0};
                 continue;
@@ -750,6 +927,11 @@ void XPBDRigidRagdollSolver::step(float dt) {
             Quat dq = b.rot * b.prev_rot.conjugate();
             float sign = (dq.w >= 0.0f) ? 2.0f : -2.0f;
             b.ang_vel = Vec3{dq.x, dq.y, dq.z} * (sign * inv_h);
+            if (b.had_contact) {
+                // Rolling resistance on ground contact so fallen capsule limbs come to a natural rest
+                b.ang_vel *= 0.94f;
+                if (vl < 0.35f) b.vel *= 0.96f;
+            }
             float al = b.ang_vel.length();
             if (al > config_.max_angular_velocity) {
                 b.ang_vel *= (config_.max_angular_velocity / al);
@@ -761,6 +943,34 @@ void XPBDRigidRagdollSolver::step(float dt) {
         // 4. Joint-relative synovial viscous angular damping (dissipates internal joint oscillation cleanly!)
         for (const auto& j : joints_) {
             solve_joint_damping(j, h);
+        }
+    }
+
+    // 5. Wobble-settle sleep window: puts resting limbs cleanly to sleep once net pose drift stays tiny
+    if (config_.settle_window > 0.0f && effective_active_strength() < 0.05f) {
+        for (auto& b : bodies_) {
+            if (b.inv_mass <= 0.0f || b.sleeping) continue;
+            if (b.settle_timer < 0.0f) {
+                b.settle_ref_pos = b.pos;
+                b.settle_ref_rot = b.rot;
+                b.settle_timer = 0.0f;
+                continue;
+            }
+            b.settle_timer += dt;
+            if (b.settle_timer >= config_.settle_window) {
+                Quat net = b.rot * b.settle_ref_rot.conjugate();
+                float half_sin = std::sqrt(net.x * net.x + net.y * net.y + net.z * net.z);
+                float net_ang = 2.0f * std::asin(std::min(1.0f, half_sin));
+                float net_mov = (b.pos - b.settle_ref_pos).length();
+                if (net_mov < 0.03f && net_ang < 0.06f &&
+                    b.vel.length() < config_.sleep_linear_threshold * 4.0f &&
+                    b.ang_vel.length() < config_.sleep_angular_threshold * 4.0f) {
+                    b.sleeping = true;
+                    b.vel = {0, 0, 0};
+                    b.ang_vel = {0, 0, 0};
+                }
+                b.settle_timer = -1.0f;
+            }
         }
     }
 

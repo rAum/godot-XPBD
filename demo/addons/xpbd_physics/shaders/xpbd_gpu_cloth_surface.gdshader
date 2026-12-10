@@ -91,7 +91,7 @@ void fragment() {
 		base_col *= pattern;
 	}
 	float fresnel = pow(1.0 - clamp(abs(dot(NORMAL, VIEW)), 0.0, 1.0), 3.0);
-	ALBEDO = base_col + vec3(sheen_strength * fresnel);
+	ALBEDO = base_col * (1.0 + sheen_strength * 0.6 * fresnel);
 
 	float rough = roughness_val;
 	if (use_roughness_tex) {

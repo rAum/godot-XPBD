@@ -49,6 +49,17 @@ struct RagdollBody {
     Vec3 target_pos{0, 0, 0};
     Quat target_rot{0, 0, 0, 1};
     bool has_target_pose = false;
+
+    // Per-limb active motor multiplier (0 = limp/flinching/severed, 1 = full active_strength)
+    float active_strength_scale = 1.0f;
+    bool severed = false;
+
+    // Wobble-settle sleep (puts resting ragdoll bodies cleanly to sleep without micro-twitching)
+    bool sleeping = false;
+    bool had_contact = false;
+    Vec3 settle_ref_pos{0, 0, 0};
+    Quat settle_ref_rot{0, 0, 0, 1};
+    float settle_timer = -1.0f;
 };
 
 struct RagdollJoint {
@@ -95,6 +106,18 @@ struct RagdollJoint {
 
     // Joint-relative synovial viscous damping (damps omega_b - omega_a without slowing 1G free-fall!)
     float joint_damping = 5.5f;
+
+    // Dismemberment / blade severing state
+    bool broken = false;
+    bool fatal_on_sever = false; // True on neck/chest/spine joints -> auto-knockout when severed
+};
+
+struct RagdollSeverEvent {
+    uint32_t joint_idx = 0;
+    uint32_t body_idx = 0;
+    int32_t bone_idx = -1;
+    Vec3 world_pos{0, 0, 0};
+    Vec3 cut_normal{0, 1, 0};
 };
 
 struct RagdollConfig {
@@ -121,6 +144,7 @@ struct RagdollConfig {
     float contact_friction = 0.60f;
     float sleep_linear_threshold = 0.015f;
     float sleep_angular_threshold = 0.03f;
+    float settle_window = 1.25f; // Seconds of negligible net movement after which resting limbs sleep
 };
 
 class XPBDRigidRagdollSolver {
@@ -140,9 +164,18 @@ public:
     uint32_t add_joint(const RagdollJoint& joint);
 
     void set_colliders(const std::vector<Collider>& colliders) { colliders_ = colliders; }
+    void set_terrain_heightfield(const TerrainHeightfield& hf) { terrain_ = hf; }
+    void clear_terrain_heightfield() { terrain_.clear(); }
     void set_body_target_pose(uint32_t body_idx, const Vec3& pos, const Quat& rot);
+    void set_body_active_strength_scale(uint32_t body_idx, float scale);
     void set_joint_target_rotation(uint32_t joint_idx, const Quat& target_rel_rot);
     void set_body_world_pin(uint32_t body_idx, bool enabled, const Vec3& local_anchor, const Vec3& world_target, float compliance = 0.0f);
+
+    // Joint severing & blade dismemberment
+    bool sever_joint(uint32_t joint_idx, const Vec3& blade_impulse = {0, 0, 0}, const Vec3& cut_normal = {0, 1, 0}, bool knockout_on_fatal = true);
+    uint32_t apply_blade_cut(const Vec3& from, const Vec3& to, const Vec3& depth_vec, float impulse_speed = 4.5f, bool knockout_on_fatal = true);
+    void drain_sever_events(std::vector<RagdollSeverEvent>& out);
+    void wake_all();
 
     void apply_impulse(uint32_t body_idx, const Vec3& world_impulse, const Vec3& world_point);
     void apply_hit_reaction(uint32_t body_idx, const Vec3& world_impulse, const Vec3& world_point, float stagger_amount = 0.65f, bool knockout = false);
@@ -191,6 +224,8 @@ private:
     std::vector<RagdollJoint> joints_;
     std::vector<Collider> colliders_;
     std::vector<Collider> interp_colliders_;
+    TerrainHeightfield terrain_;
+    std::vector<RagdollSeverEvent> sever_events_;
     RagdollConfig config_;
     float stagger_level_ = 0.0f; // 0 = full active_strength, 1 = fully staggered
     bool knocked_out_ = false;

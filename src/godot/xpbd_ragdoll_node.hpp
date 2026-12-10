@@ -4,6 +4,7 @@
 
 #include <godot_cpp/classes/capsule_mesh.hpp>
 #include <godot_cpp/classes/material.hpp>
+#include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/classes/skeleton3d.hpp>
 #include <godot_cpp/classes/skeleton_modifier3d.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
@@ -42,6 +43,25 @@ public:
     void apply_impulse_at_bone(const godot::String& bone_name, const godot::Vector3& world_impulse);
     void apply_hit_reaction(const godot::String& bone_name, const godot::Vector3& world_impulse, float stagger_amount = 0.65f, bool knockout = false);
     void apply_blast(const godot::Vector3& world_center, float radius, float strength);
+    void set_limb_active_strength(const godot::String& bone_name, float scale);
+    bool sever_limb(const godot::String& bone_name, const godot::Vector3& world_impulse = godot::Vector3());
+    int apply_cut(
+        const godot::Vector3& world_from,
+        const godot::Vector3& world_to,
+        const godot::Vector3& world_depth = godot::Vector3(),
+        float impulse_speed = 4.5f,
+        bool knockout_on_fatal = true
+    );
+    bool is_limb_severed(const godot::String& bone_name) const;
+    // Watertight planar slice of a posed/skinned MeshInstance3D with triplanar procedural cross-section caps
+    godot::Dictionary slice_mesh_at_cut(
+        godot::MeshInstance3D* mesh_instance,
+        const godot::Vector3& world_from,
+        const godot::Vector3& world_to,
+        const godot::Vector3& world_depth,
+        const godot::Ref<godot::Material>& cap_material = godot::Ref<godot::Material>(),
+        int cap_mode = 0
+    );
     void recover_balance() { solver_.reset_knockout(); }
     bool is_knocked_out() const { return solver_.is_knocked_out(); }
     void pin_bone_to_world(const godot::String& bone_name, const godot::Vector3& world_target, float compliance = 0.0f);
@@ -169,6 +189,7 @@ private:
     std::unordered_map<int32_t, uint32_t> bone_to_body_idx_;
     std::unordered_map<int32_t, uint32_t> bone_to_joint_idx_;
     bool needs_rebuild_ = true;
+    uint64_t last_terrain_version_ = 0;
 
     godot::Ref<godot::CapsuleMesh> capsule_mesh_;
     godot::Ref<godot::Material> material_;

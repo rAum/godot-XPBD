@@ -31,6 +31,7 @@ void main() {
     if (local_idx >= pc.batch_count) return;
 
     GPUConstraint c = constraints[pc.batch_offset + local_idx];
+    if (c.rest_length < 0.0) return; // Torn constraint
     vec4 p0 = pos[c.i0];
     vec4 p1 = pos[c.i1];
 
