@@ -57,19 +57,19 @@ func _build_ragdoll_stage() -> void:
 	_skel = Skeleton3D.new()
 	_skel.position = Vector3(0.0, 0.0, 0.0)
 	var bones := [
-		["Hips", -1, Vector3(0.0, 1.05, 0.0)],
+		["Hips", -1, Vector3(0.0, 0.90, 0.0)],
 		["Spine", 0, Vector3(0.0, 0.22, 0.0)],
 		["Chest", 1, Vector3(0.0, 0.26, 0.0)],
-		["Neck", 2, Vector3(0.0, 0.20, 0.0)],
-		["Head", 3, Vector3(0.0, 0.18, 0.0)],
+		["Neck", 2, Vector3(0.0, 0.18, 0.0)],
+		["Head", 3, Vector3(0.0, 0.16, 0.0)],
 		["LeftUpperArm", 2, Vector3(-0.24, 0.14, 0.0)],
 		["LeftLowerArm", 5, Vector3(-0.28, -0.04, 0.0)],
 		["RightUpperArm", 2, Vector3(0.24, 0.14, 0.0)],
 		["RightLowerArm", 7, Vector3(0.28, -0.04, 0.0)],
-		["LeftUpperLeg", 0, Vector3(-0.12, -0.10, 0.0)],
-		["LeftLowerLeg", 9, Vector3(0.0, -0.42, 0.0)],
-		["RightUpperLeg", 0, Vector3(0.12, -0.10, 0.0)],
-		["RightLowerLeg", 11, Vector3(0.0, -0.42, 0.0)],
+		["LeftUpperLeg", 0, Vector3(-0.12, -0.08, 0.0)],
+		["LeftLowerLeg", 9, Vector3(0.0, -0.40, 0.0)],
+		["RightUpperLeg", 0, Vector3(0.12, -0.08, 0.0)],
+		["RightLowerLeg", 11, Vector3(0.0, -0.40, 0.0)],
 	]
 	for b in bones:
 		var idx: int = _skel.add_bone(b[0])
@@ -80,9 +80,11 @@ func _build_ragdoll_stage() -> void:
 	_stage_root.add_child(_skel)
 
 	_ragdoll = XPBDRagdoll3D.new()
-	_ragdoll.active_strength = 0.75
+	_ragdoll.total_body_mass = 80.0
+	_ragdoll.active_strength = 0.78
 	_ragdoll.enable_standing_balance = true
-	_ragdoll.balance_height = 1.05
+	_ragdoll.balance_height = 0.90
+	_ragdoll.tip_length = 0.36
 	_ragdoll.render_capsules = true
 	_ragdoll.connect("limb_severed", Callable(self, "_on_limb_severed"))
 	_skel.add_child(_ragdoll)
@@ -168,12 +170,12 @@ func _build_cloth_stage() -> void:
 	_cloth.pin_strength = 1.0
 	world.wind = Vector3(0.8, 0.0, 1.4)
 	var cmat := StandardMaterial3D.new()
-	cmat.albedo_color = Color(0.76, 0.18, 0.16)
-	cmat.roughness = 0.65
-	cmat.metallic_specular = 0.6
+	cmat.albedo_color = Color(0.68, 0.16, 0.14)
+	cmat.roughness = 0.88
+	cmat.metallic_specular = 0.12
 	cmat.rim_enabled = true
-	cmat.rim = 0.55
-	cmat.rim_tint = 0.4
+	cmat.rim = 0.25
+	cmat.rim_tint = 0.35
 	_cloth.material = cmat
 	_stage_root.add_child(_cloth)
 

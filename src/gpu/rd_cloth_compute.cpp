@@ -682,7 +682,8 @@ void RDClothCompute::step_on_render_thread(
         if (frame.config.enable_self_collision && pipe_self_col_.is_valid() && uset_self_col_.is_valid()) {
             const float min_dist = std::max(frame.config.particle_radius * 2.0f, 0.015f);
             const float inv_cell = 1.0f / std::max(min_dist, 0.02f);
-            const float rest_min_d = min_dist * 1.15f;
+            // Skip 1-ring and 2-ring rest neighbors so self-collision never fights distance/bending constraints
+            const float rest_min_d = std::max(min_dist * 2.2f, 0.065f);
             struct SelfColPC {
                 uint32_t vcount, mask, hash_size, mode;
                 float min_d, inv_c, rest_min_d2, max_corr;

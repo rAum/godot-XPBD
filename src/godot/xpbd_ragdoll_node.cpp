@@ -61,16 +61,30 @@ AnatomicalJointSpec classify_humanoid_bone(const String& raw_name, float fallbac
     if (n.contains("pelvis") || n.contains("hips") || n == "root") {
         s.mass_fraction = 0.16f;
         s.radius_scale = 1.45f;
-    } else if (n.contains("spine") || n.contains("chest") || n.contains("torso")) {
-        s.mass_fraction = 0.36f;
-        s.radius_scale = 1.50f;
+    } else if (n.contains("chest") || n.contains("torso")) {
+        s.mass_fraction = 0.22f;
+        s.radius_scale = 1.55f;
+        s.sx_min_deg = -35.0f; s.sx_max_deg = 22.0f;
+        s.sz_min_deg = -25.0f; s.sz_max_deg = 25.0f;
+        s.tw_min_deg = -32.0f; s.tw_max_deg = 32.0f;
+        s.neutral_x_deg = -12.0f;
+    } else if (n.contains("spine")) {
+        s.mass_fraction = 0.16f;
+        s.radius_scale = 1.40f;
         // Spine curls forward (-X) in NASA zero-G posture (~14 deg)
         s.sx_min_deg = -38.0f; s.sx_max_deg = 22.0f;
         s.sz_min_deg = -25.0f; s.sz_max_deg = 25.0f;
         s.tw_min_deg = -32.0f; s.tw_max_deg = 32.0f;
         s.neutral_x_deg = -14.0f;
-    } else if (n.contains("neck") || n.contains("head")) {
-        s.mass_fraction = 0.08f;
+    } else if (n.contains("neck")) {
+        s.mass_fraction = 0.025f;
+        s.radius_scale = 0.85f;
+        s.sx_min_deg = -40.0f; s.sx_max_deg = 30.0f;
+        s.sz_min_deg = -30.0f; s.sz_max_deg = 30.0f;
+        s.tw_min_deg = -55.0f; s.tw_max_deg = 55.0f;
+        s.neutral_x_deg = -12.0f;
+    } else if (n.contains("head")) {
+        s.mass_fraction = 0.07f;
         s.radius_scale = 1.25f;
         // Head pitches forward ~22 deg in NASA Neutral Body Posture
         s.sx_min_deg = -48.0f; s.sx_max_deg = 35.0f;
@@ -112,7 +126,7 @@ AnatomicalJointSpec classify_humanoid_bone(const String& raw_name, float fallbac
             s.tw_min_deg = -75.0f;  s.tw_max_deg = 75.0f;
             s.neutral_x_deg = 52.0f;
         }
-    } else if (n.contains("thigh") || n.contains("upleg") || n.contains("hip")) {
+    } else if (n.contains("thigh") || n.contains("upleg") || n.contains("upperleg") || n.contains("hip")) {
         s.mass_fraction = 0.105f;
         s.radius_scale = 1.05f;
         // Thigh (+Y down, +X right): +X flexes thigh forward toward chest! NASA neutral = +46 deg flexion!
@@ -208,11 +222,15 @@ void XPBDRagdoll3D::rebuild_ragdoll() {
     const Vec3 char_up = to_vec3(skel_xform.basis.get_column(1).normalized());
 
     std::vector<AnatomicalJointSpec> specs(bone_count);
+    float mass_frac_sum = 0.0f;
+    for (int32_t b = 0; b < bone_count; ++b) {
+        specs[b] = classify_humanoid_bone(skel->get_bone_name(b), swing_limit_deg_, twist_limit_deg_);
+        mass_frac_sum += specs[b].mass_fraction;
+    }
+    const float mass_norm = (mass_frac_sum > 1e-4f) ? (total_body_mass_ / mass_frac_sum) : total_body_mass_;
 
     // 1. Create one articulated capsule rigid body per Skeleton3D bone
     for (int32_t b = 0; b < bone_count; ++b) {
-        String bname = skel->get_bone_name(b);
-        specs[b] = classify_humanoid_bone(bname, swing_limit_deg_, twist_limit_deg_);
 
         Transform3D bone_gp = skel->get_bone_global_pose(b);
         Transform3D bone_world = skel_xform * bone_gp;
@@ -260,7 +278,7 @@ void XPBDRagdoll3D::rebuild_ragdoll() {
             ? std::clamp(capsule_radius_ * specs[b].radius_scale, 0.03f, 0.35f)
             : std::clamp(capsule_radius_ * (children.size() > 1 ? 1.35f : 1.0f), 0.03f, 0.35f);
         float mass = use_anatomical_preset_
-            ? std::max(0.5f, total_body_mass_ * specs[b].mass_fraction)
+            ? std::max(0.5f, specs[b].mass_fraction * mass_norm)
             : (limb_mass_ * (children.size() > 1 ? 2.2f : 1.0f));
 
         int32_t parent_bone = skel->get_bone_parent(b);
@@ -347,7 +365,7 @@ void XPBDRagdoll3D::rebuild_ragdoll() {
         j.soft_limit_ratio = soft_limit_ratio_;
         j.soft_limit_compliance = soft_limit_compliance_;
         j.hard_limit_compliance = hard_limit_compliance_;
-        j.enable_passive_relaxation = passive_relaxation_enabled_;
+        j.enable_passive_relaxation = passive_relaxation_enabled_ && zero_gravity_;
         j.passive_relaxation_compliance = passive_relaxation_compliance_;
         j.motor_compliance = motor_compliance_;
         j.joint_damping = joint_damping_;
