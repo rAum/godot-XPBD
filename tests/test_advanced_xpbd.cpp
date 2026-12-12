@@ -1,6 +1,8 @@
 #include "core/job_system.hpp"
 #include "core/mesh_generators.hpp"
+#include "core/mesh_slicer.hpp"
 #include "core/vertex_packer.hpp"
+#include "core/voronoi_fracture.hpp"
 #include "core/xpbd_rigid_ragdoll.hpp"
 #include "core/xpbd_solver.hpp"
 
@@ -325,12 +327,157 @@ static void test_biomechanical_zero_g_neutral_posture_and_limits() {
                 worst_hyperextension_deg, settled_flex_deg, settled_ang_speed);
 }
 
+// -----------------------------------------------------------------------------
+// 5. Watertight Convex Clip (on-plane vertices) + Concave L-Shape Mesh Slicer
+// -----------------------------------------------------------------------------
+static void test_watertight_cuts_and_concave_mesh_slicer() {
+    // 5a. Diagonal cut passing directly through existing box edges/vertices (tests on-plane cap points!)
+    ConvexPolyhedron box = make_convex_box({0.5f, 0.5f, 0.5f});
+    finalize_convex_polyhedron(box);
+    const float orig_box_vol = box.volume;
+
+    ConvexPolyhedron h0 = box, h1 = box;
+    const Vec3 diag_n = Vec3{1.0f, 1.0f, 0.0f}.normalized();
+    clip_polyhedron_halfspace(h0, {0, 0, 0}, diag_n, -1);
+    clip_polyhedron_halfspace(h1, {0, 0, 0}, -diag_n, -1);
+    finalize_convex_polyhedron(h0);
+    finalize_convex_polyhedron(h1);
+
+    EXPECT_TRUE(h0.faces.size() >= 5u && h1.faces.size() >= 5u, "Diagonal on-vertex cut keeps watertight cap on both halves");
+    EXPECT_TRUE(std::abs((h0.volume + h1.volume) - orig_box_vol) < 0.01f, "Diagonal convex cut conserves exact volume");
+
+    // 5b. Concave L-shaped closed prism sliced horizontally via slice_triangle_mesh()
+    // Base footprint (CCW in XZ): 2x2 square with top-right 1x1 cutout -> area = 3.0, height = 2.0 -> volume = 6.0
+    const float lx[6] = {0.0f, 2.0f, 2.0f, 1.0f, 1.0f, 0.0f};
+    const float lz[6] = {0.0f, 0.0f, 1.0f, 1.0f, 2.0f, 2.0f};
+    std::vector<SliceVertex> l_verts;
+    std::vector<uint32_t> l_idx;
+    auto add_cw_tri = [&](const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& outward) {
+        bool ccw = (b - a).cross(c - a).dot(outward) >= 0.0f;
+        Vec3 p1 = ccw ? c : b;
+        Vec3 p2 = ccw ? b : c;
+        uint32_t base = static_cast<uint32_t>(l_verts.size());
+        l_verts.push_back({a, outward, a.x, a.z});
+        l_verts.push_back({p1, outward, p1.x, p1.z});
+        l_verts.push_back({p2, outward, p2.x, p2.z});
+        l_idx.push_back(base);
+        l_idx.push_back(base + 1u);
+        l_idx.push_back(base + 2u);
+    };
+    // Bottom (y=0) & Top (y=2) split into two rectangles: [0..2]x[0..1] and [0..1]x[1..2]
+    auto add_rect = [&](float x0, float z0, float x1, float z1, float y, const Vec3& n) {
+        add_cw_tri({x0, y, z0}, {x1, y, z0}, {x1, y, z1}, n);
+        add_cw_tri({x0, y, z0}, {x1, y, z1}, {x0, y, z1}, n);
+    };
+    add_rect(0, 0, 2, 1, 0.0f, {0, -1, 0});
+    add_rect(0, 1, 1, 2, 0.0f, {0, -1, 0});
+    add_rect(0, 0, 2, 1, 2.0f, {0,  1, 0});
+    add_rect(0, 1, 1, 2, 2.0f, {0,  1, 0});
+    for (int i = 0; i < 6; ++i) {
+        int j = (i + 1) % 6;
+        Vec3 p0{lx[i], 0.0f, lz[i]}, p1{lx[j], 0.0f, lz[j]};
+        Vec3 q0{lx[i], 2.0f, lz[i]}, q1{lx[j], 2.0f, lz[j]};
+        Vec3 edge = p1 - p0;
+        Vec3 out_n = Vec3{edge.z, 0.0f, -edge.x}.normalized(); // outward for CCW in XZ
+        add_cw_tri(p0, p1, q1, out_n);
+        add_cw_tri(p0, q1, q0, out_n);
+    }
+    const float orig_l_vol = compute_mesh_signed_volume(l_verts, l_idx, true);
+    EXPECT_TRUE(std::abs(orig_l_vol - 6.0f) < 0.02f, "Concave L-prism initial volume is 6.0");
+
+    SliceMeshResult sliced;
+    bool ok = slice_triangle_mesh(l_verts, l_idx, {0.0f, 0.8f, 0.0f}, {0.0f, 1.0f, 0.0f}, sliced, true);
+    EXPECT_TRUE(ok && sliced.did_slice, "Concave L-prism slices cleanly");
+    EXPECT_TRUE(!sliced.pos_half.cap_indices.empty() && !sliced.neg_half.cap_indices.empty(), "Both halves receive ear-clipped cap triangles");
+    EXPECT_TRUE(std::abs(sliced.neg_half.cap_area - 3.0f) < 0.05f, "Concave L-prism cap area matches exact L-footprint (3.0)");
+    EXPECT_TRUE(std::abs(sliced.neg_half.signed_volume - 2.4f) < 0.05f, "Lower half signed volume is exact (2.4)");
+    EXPECT_TRUE(std::abs(sliced.pos_half.signed_volume - 3.6f) < 0.05f, "Upper half signed volume is exact (3.6)");
+
+    std::printf("[PASS] test_watertight_cuts_and_concave_mesh_slicer (box=%.3f+%.3f, L_vol=%.3f+%.3f, cap_area=%.3f)\n",
+                h0.volume, h1.volume, sliced.neg_half.signed_volume, sliced.pos_half.signed_volume, sliced.neg_half.cap_area);
+}
+
+// -----------------------------------------------------------------------------
+// 6. Ragdoll Blade Dismemberment, Per-Limb Active Strength & Wobble-Settle Sleep
+// -----------------------------------------------------------------------------
+static void test_ragdoll_blade_dismemberment_and_settle_sleep() {
+    XPBDRigidRagdollSolver rag;
+    rag.config().gravity = {0.0f, -9.81f, 0.0f};
+    rag.config().active_strength = 0.65f;
+    rag.config().enable_standing_balance = true;
+    rag.config().balance_height = 1.0f;
+    rag.config().settle_window = 0.6f;
+
+    Collider floor_col;
+    floor_col.type = ColliderType::PLANE;
+    floor_col.pos_a = {0.0f, 1.0f, 0.0f};
+    floor_col.radius = 0.0f;
+    floor_col.friction = 0.7f;
+    std::vector<Collider> cols{floor_col};
+    rag.set_colliders(cols);
+
+    uint32_t torso = rag.add_body({0.0f, 1.0f, 0.0f}, Quat{}, 35.0f, 0.18f, 0.25f, 0, -1);
+    uint32_t arm   = rag.add_body({0.5f, 1.15f, 0.0f}, Quat{}, 5.0f, 0.07f, 0.20f, 1, static_cast<int32_t>(torso));
+    uint32_t head  = rag.add_body({0.0f, 1.55f, 0.0f}, Quat{}, 5.0f, 0.11f, 0.11f, 2, static_cast<int32_t>(torso));
+    rag.set_body_target_pose(torso, {0.0f, 1.0f, 0.0f}, Quat{});
+
+    RagdollJoint j_arm;
+    j_arm.body_a = torso; j_arm.body_b = arm;
+    j_arm.local_anchor_a = {0.22f, 0.15f, 0.0f};
+    j_arm.local_anchor_b = {-0.28f, 0.0f, 0.0f};
+    j_arm.fatal_on_sever = false;
+    rag.add_joint(j_arm);
+
+    RagdollJoint j_neck;
+    j_neck.body_a = torso; j_neck.body_b = head;
+    j_neck.local_anchor_a = {0.0f, 0.30f, 0.0f};
+    j_neck.local_anchor_b = {0.0f, -0.25f, 0.0f};
+    j_neck.fatal_on_sever = true;
+    rag.add_joint(j_neck);
+
+    // 1. Per-limb active strength scale works without affecting torso
+    rag.set_body_active_strength_scale(arm, 0.15f);
+    EXPECT_TRUE(std::abs(rag.bodies()[arm].active_strength_scale - 0.15f) < 1e-4f, "Per-limb active strength scale set");
+
+    // 2. Blade cut through shoulder severs arm (non-fatal -> torso stays conscious, arm flies away)
+    uint32_t cut1 = rag.apply_blade_cut({0.25f, 1.5f, -0.5f}, {0.25f, 0.8f, -0.5f}, {0.0f, 0.0f, 1.0f}, 5.0f, true);
+    EXPECT_TRUE(cut1 == 1u, "Blade cut severs shoulder joint cleanly");
+    EXPECT_TRUE(rag.bodies()[arm].severed && !rag.bodies()[torso].severed, "Arm marked severed, torso remains intact");
+    EXPECT_TRUE(!rag.is_knocked_out(), "Non-fatal arm sever does not knock out ragdoll");
+
+    std::vector<RagdollSeverEvent> evs;
+    rag.drain_sever_events(evs);
+    EXPECT_TRUE(evs.size() == 1u && evs[0].body_idx == arm, "Sever event emitted for detached arm");
+
+    for (int f = 0; f < 30; ++f) rag.step(1.0f / 60.0f);
+    EXPECT_TRUE((rag.bodies()[arm].pos - rag.bodies()[torso].pos).length() > 0.7f, "Severed arm separates physically from torso");
+
+    // 3. Fatal neck cut (aimed at current live torso/neck position) triggers knockout and resting bodies settle to sleep
+    const Vec3 neck_p = 0.5f * (rag.bodies()[torso].pos + rag.bodies()[head].pos);
+    uint32_t cut2 = rag.apply_blade_cut(
+        neck_p + Vec3{-0.4f, 0.0f, -0.5f},
+        neck_p + Vec3{ 0.4f, 0.0f, -0.5f},
+        {0.0f, 0.0f, 1.0f}, 4.0f, true
+    );
+    EXPECT_TRUE(cut2 >= 1u, "Blade cut severs neck joint");
+    EXPECT_TRUE(rag.is_knocked_out(), "Fatal neck sever triggers knockout");
+
+    for (int f = 0; f < 240; ++f) rag.step(1.0f / 60.0f);
+    bool any_slept = rag.bodies()[torso].sleeping || rag.bodies()[arm].sleeping || rag.bodies()[head].sleeping;
+    EXPECT_TRUE(any_slept, "Knocked-out ragdoll bodies settle to sleep via settle_window");
+
+    std::printf("[PASS] test_ragdoll_blade_dismemberment_and_settle_sleep (arm_sep=%.2fm, knocked_out=%d, slept=%d)\n",
+                (rag.bodies()[arm].pos - rag.bodies()[torso].pos).length(), rag.is_knocked_out() ? 1 : 0, any_slept ? 1 : 0);
+}
+
 int main() {
     std::printf("=== Running Advanced XPBD (Pressure, Neo-Hookean, Cage, Active Ragdoll) Tests ===\n");
     test_pressure_inflatable_and_puncture();
     test_neohookean_inversion_plasticity_and_cage();
     test_xpbd_active_ragdoll();
     test_biomechanical_zero_g_neutral_posture_and_limits();
+    test_watertight_cuts_and_concave_mesh_slicer();
+    test_ragdoll_blade_dismemberment_and_settle_sleep();
 
     if (g_failures == 0) {
         std::printf("\nALL ADVANCED XPBD TESTS PASSED!\n");

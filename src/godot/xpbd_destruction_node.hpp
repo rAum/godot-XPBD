@@ -696,8 +696,8 @@ private:
     void sync_visuals_and_debris();
     void update_intact_visibility();
     void free_rendering_resources();
-    // The chunk count grew (a chunk was split): rebuild the unified mesh, palette and static body
-    void rebuild_after_chunk_split();
+    // The chunk count grew (a chunk was split): incrementally update static physics shapes & swap mesh/palette
+    void rebuild_after_chunk_split(uint32_t prev_chunk_count);
     XPBDDebrisPool3D* resolve_debris_pool();
 
     StructurePreset preset_ = PRESET_TWO_STORY_BUILDING;

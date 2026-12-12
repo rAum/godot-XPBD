@@ -786,6 +786,7 @@ public:
 
     void drain_debris_requests(std::vector<DebrisSpawnRequest>& out);
     void drain_events(std::vector<DestructionEvent>& out);
+    const std::vector<DestructionEvent>& peek_events() const { return pending_events_; }
 
 private:
     void rebuild_adjacency();

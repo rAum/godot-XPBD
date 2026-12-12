@@ -325,10 +325,28 @@ void main() {
             uint ru = (r > 0u) ? (r - 1u) : r;
             uint rd = (r + 1u < rows) ? (r + 1u) : r;
 
-            vec3 pL = pos[r * cols + cl].xyz;
-            vec3 pR = pos[r * cols + cr].xyz;
-            vec3 pU = pos[ru * cols + c].xyz;
-            vec3 pD = pos[rd * cols + c].xyz;
+            vec3 rp = rest_pos[id].xyz;
+            uint idL = r * cols + cl;
+            uint idR = r * cols + cr;
+            uint idU = ru * cols + c;
+            uint idD = rd * cols + c;
+
+            // Skip neighbors across torn seams (stretched > 2.2x rest spacing) so tear edges have zero normal streaks!
+            vec3 pL = pos[idL].xyz;
+            float rL = length(rest_pos[idL].xyz - rp);
+            if (rL > 1e-5 && length(pL - p) > rL * 2.2) pL = p;
+
+            vec3 pR = pos[idR].xyz;
+            float rR = length(rest_pos[idR].xyz - rp);
+            if (rR > 1e-5 && length(pR - p) > rR * 2.2) pR = p;
+
+            vec3 pU = pos[idU].xyz;
+            float rU = length(rest_pos[idU].xyz - rp);
+            if (rU > 1e-5 && length(pU - p) > rU * 2.2) pU = p;
+
+            vec3 pD = pos[idD].xyz;
+            float rD = length(rest_pos[idD].xyz - rp);
+            if (rD > 1e-5 && length(pD - p) > rD * 2.2) pD = p;
 
             vec3 acc = cross(pD - pU, pR - pL);
             float nl = length(acc);

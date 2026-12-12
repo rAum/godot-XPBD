@@ -38,6 +38,14 @@ struct GPUClothInitData {
     std::vector<uint32_t> triangles; // Welded particle indices (3 * T) for arbitrary-mesh CSR normals
 };
 
+// One queued GPU cloth tear operation (sphere or line segment in sim space)
+struct GPUClothTearOp {
+    Vec3 a{0.0f, 0.0f, 0.0f};
+    Vec3 b{0.0f, 0.0f, 0.0f};
+    float radius = 0.0f;
+    bool is_segment = false;
+};
+
 // Per-frame GPU step payload (tiny upload: bone palette + colliders + control flags, ZERO vertex readback!).
 struct GPUClothFrameData {
     float dt = 1.0f / 60.0f;
@@ -70,6 +78,9 @@ struct GPUClothFrameData {
     // Optional dirty-range per-particle pin strength overrides (< 0 = inherit config.pin_strength)
     uint32_t updated_pin_strength_offset = 0;
     std::vector<float> updated_pin_strengths;
+
+    // Optional GPU cloth tear operations queued this frame (sphere or segment)
+    std::vector<GPUClothTearOp> tear_ops;
 };
 
 // Vulkan / RenderingDevice GPU Cloth Solver supporting BOTH:
@@ -99,7 +110,10 @@ public:
         const godot::String& shader_dir = "res://addons/xpbd_physics/shaders"
     );
 
-    void step_on_render_thread(const GPUClothFrameData& frame);
+    void step_on_render_thread(
+        const GPUClothFrameData& frame,
+        const godot::Callable& on_tear_mask_ready = godot::Callable()
+    );
 
     void cleanup_on_render_thread();
 
@@ -121,7 +135,10 @@ private:
     uint32_t tex_w_ = 0;
     uint32_t tex_h_ = 0;
     uint32_t vertex_count_ = 0;
+    uint32_t constraint_count_ = 0;
+    uint32_t tri_count_ = 0;
     uint32_t max_colliders_ = 64;
+    static constexpr uint32_t kClothHashSize = 16384u;
 
     std::vector<ColorBatch> batches_;
     std::vector<float> cached_tether_params_; // 4 floats per vertex for fast clearance updates
@@ -130,11 +147,15 @@ private:
     godot::RID shader_skin_;
     godot::RID shader_predict_;
     godot::RID shader_constraints_;
+    godot::RID shader_self_col_;
+    godot::RID shader_tear_;
     godot::RID shader_finalize_;
 
     godot::RID pipe_skin_;
     godot::RID pipe_predict_;
     godot::RID pipe_constraints_;
+    godot::RID pipe_self_col_;
+    godot::RID pipe_tear_;
     godot::RID pipe_finalize_;
 
     godot::RID buf_pos_;
@@ -142,6 +163,10 @@ private:
     godot::RID buf_vel_;
     godot::RID buf_constraints_;
     godot::RID buf_colliders_;
+    godot::RID buf_cell_head_;
+    godot::RID buf_particle_next_;
+    godot::RID buf_self_corr_;
+    godot::RID buf_tri_active_;
 
     // Skinned cloth + tether + CSR normal buffers
     godot::RID buf_rest_pos_;
@@ -164,6 +189,8 @@ private:
     godot::RID uset_skin_;
     godot::RID uset_predict_;
     godot::RID uset_constraints_;
+    godot::RID uset_self_col_;
+    godot::RID uset_tear_;
     godot::RID uset_finalize_;
 };
 

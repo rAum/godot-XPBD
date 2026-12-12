@@ -127,9 +127,54 @@ jobs:
           path: ${{ matrix.artifact_pattern }}
           if-no-files-found: error
 
+  godot-headless-smoke:
+    name: Godot 4.7 Headless Smoke Tests
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Linux GDExtension binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: bin-linux-steamdeck-x86_64
+          path: staging_linux
+
+      - name: Install Linux binaries into demo addon
+        run: |
+          mkdir -p demo/addons/xpbd_physics/bin
+          find staging_linux -type f -name "*.so" -exec cp {} demo/addons/xpbd_physics/bin/ \;
+          ls -lh demo/addons/xpbd_physics/bin/
+
+      - name: Cache Godot 4.7.2 Linux binary
+        id: cache-godot
+        uses: actions/cache@v4
+        with:
+          path: /tmp/godot-4.7.2
+          key: godot-linux-x86_64-4.7.2-stable
+
+      - name: Download Godot 4.7.2 Linux binary
+        if: steps.cache-godot.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/godot-4.7.2
+          curl -fsSL "https://github.com/godotengine/godot/releases/download/4.7.2-stable/Godot_v4.7.2-stable_linux.x86_64.zip" -o /tmp/godot.zip
+          unzip -q /tmp/godot.zip -d /tmp/godot-4.7.2
+          chmod +x /tmp/godot-4.7.2/Godot_v4.7.2-stable_linux.x86_64
+
+      - name: Import demo project (headless)
+        run: |
+          /tmp/godot-4.7.2/Godot_v4.7.2-stable_linux.x86_64 --headless --path demo --import --quit || true
+
+      - name: Run Destruction, Cloth & Ragdoll Headless API Smoke Tests
+        run: |
+          /tmp/godot-4.7.2/Godot_v4.7.2-stable_linux.x86_64 --headless --path demo -s tests/destruction_api_smoke.gd
+          /tmp/godot-4.7.2/Godot_v4.7.2-stable_linux.x86_64 --headless --path demo -s tests/cloth_api_smoke.gd
+          /tmp/godot-4.7.2/Godot_v4.7.2-stable_linux.x86_64 --headless --path demo -s tests/ragdoll_cut_smoke.gd
+
   package-addon:
     name: Package Drop-In Godot 4.7+ Addon
-    needs: build
+    needs: [ build, godot-headless-smoke ]
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository

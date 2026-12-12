@@ -1,6 +1,7 @@
 #include "voronoi_fracture.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <map>
 
@@ -207,6 +208,9 @@ bool clip_polyhedron_halfspace(
                 out_v.push_back(a);
                 if (has_vn) out_n.push_back(f.vert_normals[i]);
             }
+            if (std::abs(da) <= kPlaneEps) {
+                cap_points.push_back(a);
+            }
             if (in_a != in_b) {
                 float denom = da - db;
                 float t = (std::abs(denom) > 1e-8f) ? std::clamp(da / denom, 0.0f, 1.0f) : 0.5f;
@@ -245,41 +249,60 @@ bool clip_polyhedron_halfspace(
         }
     }
 
-    // Build cap polygon on the clipping plane (sort unique intersection points CCW around plane_n)
+    // Build watertight cap polygon on the clipping plane via 2D monotone-chain convex hull (CCW around +plane_n)
     std::vector<Vec3> unique_cap;
     for (const auto& pt : cap_points) {
         bool dup = false;
         for (const auto& u : unique_cap) {
-            if ((pt - u).length_sq() < 1e-7f) { dup = true; break; }
+            if ((pt - u).length_sq() < 1e-8f) { dup = true; break; }
         }
         if (!dup) unique_cap.push_back(pt);
     }
 
     if (unique_cap.size() >= 3) {
-        Vec3 cap_avg{0, 0, 0};
-        for (const auto& u : unique_cap) cap_avg += u;
-        cap_avg = cap_avg / static_cast<float>(unique_cap.size());
-
         Vec3 t1, t2;
         make_tangent_basis(plane_n, t1, t2);
-        std::sort(unique_cap.begin(), unique_cap.end(), [&](const Vec3& a, const Vec3& b) {
-            Vec3 da = a - cap_avg;
-            Vec3 db = b - cap_avg;
-            return std::atan2(da.dot(t2), da.dot(t1)) < std::atan2(db.dot(t2), db.dot(t1));
+        struct CapP2 { float u, v; uint32_t idx; };
+        std::vector<CapP2> flat;
+        flat.reserve(unique_cap.size());
+        for (uint32_t i = 0; i < unique_cap.size(); ++i) {
+            flat.push_back({unique_cap[i].dot(t1), unique_cap[i].dot(t2), i});
+        }
+        std::sort(flat.begin(), flat.end(), [](const CapP2& a, const CapP2& b) {
+            return (a.u < b.u) || (a.u == b.u && a.v < b.v);
         });
+        auto turn2d = [](const CapP2& o, const CapP2& a, const CapP2& b) {
+            return (a.u - o.u) * (b.v - o.v) - (a.v - o.v) * (b.u - o.u);
+        };
+        std::vector<CapP2> ring(flat.size() * 2u);
+        size_t h = 0;
+        for (size_t i = 0; i < flat.size(); ++i) {
+            while (h >= 2 && turn2d(ring[h - 2], ring[h - 1], flat[i]) <= 1e-8f) --h;
+            ring[h++] = flat[i];
+        }
+        for (size_t i = flat.size() - 1, lower = h + 1; i-- > 0;) {
+            while (h >= lower && turn2d(ring[h - 2], ring[h - 1], flat[i]) <= 1e-8f) --h;
+            ring[h++] = flat[i];
+        }
+        if (h >= 4u) {
+            ring.resize(h - 1u);
+            std::vector<Vec3> ordered_cap;
+            ordered_cap.reserve(ring.size());
+            for (const auto& q : ring) ordered_cap.push_back(unique_cap[q.idx]);
 
-        Vec3 cap_c{0, 0, 0};
-        float cap_a = polygon_area_and_centroid(unique_cap, plane_n, cap_c);
-        if (cap_a > 1e-6f) {
-            PolyFace cap;
-            cap.normal = plane_n;
-            cap.verts = std::move(unique_cap);
-            cap.vert_normals.assign(cap.verts.size(), plane_n);
-            cap.is_interior = true;
-            cap.neighbor_cell = neighbor_id;
-            new_faces.push_back(std::move(cap));
-            if (out_cap_centroid) *out_cap_centroid = cap_c;
-            if (out_cap_area) *out_cap_area = cap_a;
+            Vec3 cap_c{0, 0, 0};
+            float cap_a = polygon_area_and_centroid(ordered_cap, plane_n, cap_c);
+            if (cap_a > 1e-7f) {
+                PolyFace cap;
+                cap.normal = plane_n;
+                cap.verts = std::move(ordered_cap);
+                cap.vert_normals.assign(cap.verts.size(), plane_n);
+                cap.is_interior = true;
+                cap.neighbor_cell = neighbor_id;
+                new_faces.push_back(std::move(cap));
+                if (out_cap_centroid) *out_cap_centroid = cap_c;
+                if (out_cap_area) *out_cap_area = cap_a;
+            }
         }
     }
 
@@ -416,49 +439,136 @@ ConvexPolyhedron make_convex_hull(const std::vector<Vec3>& points) {
     make_tri(i2, i0, i3);
     if (tris.size() < 4u) return p;
 
-    std::vector<uint8_t> vis;
-    std::vector<std::pair<uint32_t, uint32_t>> vis_edges;
-    for (uint32_t m = 0; m < n; ++m) {
-        if (m == i0 || m == i1 || m == i2 || m == i3) continue;
-        vis.assign(tris.size(), 0u);
-        bool any_vis = false;
-        for (size_t t = 0; t < tris.size(); ++t) {
-            if (tris[t].n.dot(pts[m]) - tris[t].d > eps) {
-                vis[t] = 1u;
-                any_vis = true;
+    // Expansion, Quickhull order: each round adds the point farthest outside the current hull. Near-coplanar
+    // points (common in baked mesh pieces) used to make the eps-visible set non-convex: horizon edges then
+    // repeated, the mesh went non-manifold and the triangle count doubled per point (an apparent hang).
+    // Now the visible set grows by flood fill from the farthest face, a horizon triangle keeps its winding,
+    // and when it would be degenerate or make a reflex edge with the face beyond, that face joins the
+    // visible set. Distances are recomputed every round, so a vertex cut off by eps drift is picked up
+    // again; a point whose cone cannot be closed is dropped (it lies within a few eps of the hull).
+    // Round and size caps guarantee termination.
+    const size_t max_tris = n * 4u + 16u;
+    const float face_tol = eps * 0.25f;
+    std::vector<uint8_t> vis, dropped(n, 0u), on_mesh(n, 0u);
+    std::vector<float> dist;
+    std::vector<uint32_t> stack;
+    std::vector<std::pair<uint32_t, uint32_t>> horizon;
+    std::vector<std::array<uint32_t, 3>> edge_key; // (u, v, tri) per directed edge, sorted for lookup
+    auto opposite = [](const HullTri& t, uint32_t u, uint32_t v) {
+        return (t.a != u && t.a != v) ? t.a : ((t.b != u && t.b != v) ? t.b : t.c);
+    };
+    auto cone_ok = [&](uint32_t u, uint32_t v, uint32_t m, uint32_t w) {
+        Vec3 nrm = (pts[v] - pts[u]).cross(pts[m] - pts[u]);
+        float len = nrm.length();
+        if (!(len >= min_cross)) return false;
+        nrm = nrm / len;
+        const float d = nrm.dot(pts[u]);
+        return nrm.dot(interior) < d - face_tol && nrm.dot(pts[w]) <= d + face_tol;
+    };
+    const size_t max_rounds = n * 4u;
+    for (size_t round = 0; round < max_rounds; ++round) {
+        const size_t tn = tris.size();
+        uint32_t m = UINT32_MAX, best_t = 0;
+        float best_dist = eps;
+        std::fill(on_mesh.begin(), on_mesh.end(), 0u);
+        for (const auto& t : tris) on_mesh[t.a] = on_mesh[t.b] = on_mesh[t.c] = 1u;
+        for (uint32_t q = 0; q < n; ++q) {
+            if (dropped[q] || on_mesh[q]) continue; // a current vertex again would pinch the mesh
+            for (uint32_t t = 0; t < tn; ++t) {
+                float dq = tris[t].n.dot(pts[q]) - tris[t].d;
+                if (dq > best_dist) { best_dist = dq; m = q; best_t = t; }
             }
         }
-        if (!any_vis) continue;
+        if (m == UINT32_MAX) break; // every point inside: done
 
-        vis_edges.clear();
-        for (size_t t = 0; t < tris.size(); ++t) {
-            if (!vis[t]) continue;
-            vis_edges.emplace_back(tris[t].a, tris[t].b);
-            vis_edges.emplace_back(tris[t].b, tris[t].c);
-            vis_edges.emplace_back(tris[t].c, tris[t].a);
+        dist.resize(tn);
+        for (uint32_t t = 0; t < tn; ++t) dist[t] = tris[t].n.dot(pts[m]) - tris[t].d;
+        edge_key.clear();
+        for (uint32_t t = 0; t < tn; ++t) {
+            edge_key.push_back({tris[t].a, tris[t].b, t});
+            edge_key.push_back({tris[t].b, tris[t].c, t});
+            edge_key.push_back({tris[t].c, tris[t].a, t});
+        }
+        std::sort(edge_key.begin(), edge_key.end());
+        auto across = [&](uint32_t u, uint32_t v) -> int64_t { // face on the other side of directed edge u->v
+            std::array<uint32_t, 3> key{v, u, 0u};
+            auto it = std::lower_bound(edge_key.begin(), edge_key.end(), key);
+            return (it != edge_key.end() && (*it)[0] == v && (*it)[1] == u) ? static_cast<int64_t>((*it)[2]) : -1;
+        };
+
+        vis.assign(tn, 0u);
+        vis[best_t] = 1u;
+        stack.assign(1, best_t);
+        while (!stack.empty()) {
+            uint32_t t = stack.back();
+            stack.pop_back();
+            const uint32_t e[3][2] = {{tris[t].a, tris[t].b}, {tris[t].b, tris[t].c}, {tris[t].c, tris[t].a}};
+            for (const auto& ed : e) {
+                int64_t o = across(ed[0], ed[1]);
+                if (o >= 0 && !vis[o] && dist[o] > face_tol) { vis[o] = 1u; stack.push_back(static_cast<uint32_t>(o)); }
+            }
         }
 
-        // Compact non-visible triangles
+        bool ok = false;
+        for (size_t grow = 0; grow <= tn; ++grow) {
+            horizon.clear();
+            bool grew = false, broken = false;
+            for (uint32_t t = 0; t < tn && !broken; ++t) {
+                if (!vis[t]) continue;
+                const uint32_t e[3][2] = {{tris[t].a, tris[t].b}, {tris[t].b, tris[t].c}, {tris[t].c, tris[t].a}};
+                for (const auto& ed : e) {
+                    int64_t o = across(ed[0], ed[1]);
+                    if (o < 0) { broken = true; break; } // open mesh: should not happen, bail out safely
+                    if (vis[o]) continue;
+                    if (cone_ok(ed[0], ed[1], m, opposite(tris[o], ed[0], ed[1]))) {
+                        horizon.emplace_back(ed[0], ed[1]);
+                    } else {
+                        vis[o] = 1u;
+                        grew = true;
+                    }
+                }
+            }
+            if (broken) break;
+            if (grew) continue;
+            // The horizon must be one simple loop (the region is a disc), else the cone would not close
+            if (horizon.size() < 3u) break;
+            std::sort(horizon.begin(), horizon.end());
+            bool simple = true;
+            for (size_t h = 1; h < horizon.size(); ++h) {
+                if (horizon[h].first == horizon[h - 1].first) { simple = false; break; }
+            }
+            if (simple) {
+                auto next_of = [&](uint32_t u) -> int64_t {
+                    auto it = std::lower_bound(horizon.begin(), horizon.end(), std::make_pair(u, 0u));
+                    return (it != horizon.end() && it->first == u) ? static_cast<int64_t>(it->second) : -1;
+                };
+                uint32_t cur = horizon[0].first;
+                size_t steps = 0;
+                do {
+                    int64_t nx = next_of(cur);
+                    if (nx < 0) { simple = false; break; }
+                    cur = static_cast<uint32_t>(nx);
+                } while (cur != horizon[0].first && ++steps < horizon.size());
+                simple = simple && cur == horizon[0].first && steps + 1u == horizon.size();
+            }
+            ok = simple;
+            break;
+        }
+        if (!ok) {
+            dropped[m] = 1u; // within a few eps of the hull: leave it out rather than break the mesh
+            continue;
+        }
+
         size_t keep = 0;
-        for (size_t t = 0; t < tris.size(); ++t) {
+        for (size_t t = 0; t < tn; ++t) {
             if (!vis[t]) tris[keep++] = tris[t];
         }
         tris.resize(keep);
-
-        // Horizon edges are directed edges of visible triangles whose reverse is NOT also visible
-        for (size_t e = 0; e < vis_edges.size(); ++e) {
-            const auto [u, v] = vis_edges[e];
-            bool shared = false;
-            for (size_t o = 0; o < vis_edges.size(); ++o) {
-                if (vis_edges[o].first == v && vis_edges[o].second == u) {
-                    shared = true;
-                    break;
-                }
-            }
-            if (!shared) {
-                make_tri(u, v, m);
-            }
+        for (const auto& h : horizon) {
+            Vec3 nrm = ((pts[h.second] - pts[h.first]).cross(pts[m] - pts[h.first])).normalized();
+            tris.push_back({h.first, h.second, m, nrm, nrm.dot(pts[h.first])});
         }
+        if (tris.size() > max_tris) return p; // cannot happen for a closed manifold hull; termination guard
     }
 
     struct HullPlane { Vec3 n; float d; };
@@ -882,35 +992,50 @@ void append_polyhedron_mesh(
             for (const auto& v : f.verts) center += v;
             center = center / static_cast<float>(n);
 
-            // Clamp displacement to <= 22% of face span so thin shards never self-intersect!
+            // Clamp displacement to <= 22% of face span AND <= 12% of chunk thickness along f.normal
+            // so thin planks/slabs never poke through their opposite side or leave pinholes!
             float min_edge_r = 1e30f;
             for (const auto& v : f.verts) min_edge_r = std::min(min_edge_r, (v - center).length());
-            float safe_amp = std::min(interior_roughness_amp, min_edge_r * 0.24f);
-
-            Vec3 center_world = center + poly.centroid + world_rest_offset;
-            Vec3 center_disp = center + rough_interior_offset(center_world, f.normal, safe_amp);
-
-            for (size_t i = 0; i < n; ++i) {
-                const Vec3& a = f.verts[i];
-                const Vec3& b = f.verts[(i + 1) % n];
-                Vec3 mid = (a + b) * 0.5f;
-                // Midpoint sits slightly inset toward center before displacement so exterior silhouette remains crisp!
-                Vec3 inner_mid = mid * 0.72f + center * 0.28f;
-                Vec3 mid_disp = inner_mid + rough_interior_offset(inner_mid + poly.centroid + world_rest_offset, f.normal, safe_amp * 0.75f);
-
-                // Emit 3 crisp faceted rocky triangles per polygon edge (a-b-mid_disp, a-mid_disp-center_disp, mid_disp-b-center_disp)
-                auto faceted_tri = [&](const Vec3& p0, const Vec3& p1, const Vec3& p2) {
-                    Vec3 fn = (p1 - p0).cross(p2 - p0);
-                    if (fn.length_sq() < 1e-10f) return;
-                    fn = fn.normalized();
-                    if (fn.dot(f.normal) < 0.0f) fn = -fn;
-                    emit_cw_tri(p0, p1, p2, fn, fn, fn, t1, t2, true, f.normal);
-                };
-                faceted_tri(a, b, mid_disp);
-                faceted_tri(a, mid_disp, center_disp);
-                faceted_tri(mid_disp, b, center_disp);
+            float thickness = 1e30f;
+            if (!poly.unique_verts.empty()) {
+                float pmin = 1e30f, pmax = -1e30f;
+                for (const auto& uv : poly.unique_verts) {
+                    float pr = uv.dot(f.normal);
+                    pmin = std::min(pmin, pr);
+                    pmax = std::max(pmax, pr);
+                }
+                thickness = std::max(0.0f, pmax - pmin);
             }
-            continue;
+            float safe_amp = std::min({interior_roughness_amp, min_edge_r * 0.24f, thickness * 0.12f});
+            if (min_edge_r >= 0.02f && safe_amp >= 1e-3f) {
+                Vec3 center_world = center + poly.centroid + world_rest_offset;
+                Vec3 center_disp = center + rough_interior_offset(center_world, f.normal, safe_amp);
+
+                for (size_t i = 0; i < n; ++i) {
+                    const Vec3& a = f.verts[i];
+                    const Vec3& b = f.verts[(i + 1) % n];
+                    Vec3 mid = (a + b) * 0.5f;
+                    // Midpoint sits slightly inset toward center before displacement so exterior silhouette remains crisp!
+                    Vec3 inner_mid = mid * 0.72f + center * 0.28f;
+                    Vec3 mid_disp = inner_mid + rough_interior_offset(inner_mid + poly.centroid + world_rest_offset, f.normal, safe_amp * 0.75f);
+
+                    // Emit 3 crisp faceted rocky triangles per polygon edge (never skip slivers: fall back to f.normal)
+                    auto faceted_tri = [&](const Vec3& p0, const Vec3& p1, const Vec3& p2) {
+                        Vec3 fn = (p1 - p0).cross(p2 - p0);
+                        if (fn.length_sq() < 1e-10f) {
+                            fn = f.normal;
+                        } else {
+                            fn = fn.normalized();
+                            if (fn.dot(f.normal) < 0.0f) fn = -fn;
+                        }
+                        emit_cw_tri(p0, p1, p2, fn, fn, fn, t1, t2, true, f.normal);
+                    };
+                    faceted_tri(a, b, mid_disp);
+                    faceted_tri(a, mid_disp, center_disp);
+                    faceted_tri(mid_disp, b, center_disp);
+                }
+                continue;
+            }
         }
 
         // Standard clean exterior (or low-end flat interior) fan

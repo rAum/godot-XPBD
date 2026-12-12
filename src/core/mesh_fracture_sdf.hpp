@@ -202,6 +202,7 @@ struct BakedDestructionAsset {
         float max_bending = 160000.0f;
     };
 
+    uint8_t format_version = 2; // v1 = legacy AABB bonds, v2 = contact-based bonds + convex hulls
     std::vector<BakedChunk> chunks;
     std::vector<BakedBond> bonds;
     std::vector<PackedChunkVertex> opaque_verts;
