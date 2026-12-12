@@ -43,6 +43,7 @@ func _ready() -> void:
 	await test_state_cut_signals(world)
 	await test_release_destroy(world)
 	await test_rotated_convex_manual_bonds(world)
+	await test_near_coplanar_hull(world)
 	await test_properties_and_save_state(world)
 	await test_split_chunks(world)
 	await test_building_perf(world)
@@ -169,6 +170,54 @@ func test_rotated_convex_manual_bonds(world: Node) -> void:
 	print("[PASS] rotated/convex/manual bonds (wheel x=%.2f)" % wx)
 	s.queue_free()
 	await frames(2)
+
+# A baked mesh piece (69 points on a 0.5 mm grid, many near-coplanar) that sent the incremental hull
+# builder into a non-manifold blow-up: the triangle count doubled per point and add_convex_chunk spun forever.
+const HIVE_CENTRE := Vector3(0.0258, 0.9681, -0.0033)
+const HIVE_POINTS := [
+	-0.009, 0.2215, 0.013, -0.0105, 0.221, 0.017, -0.0115, 0.2215, 0.011, -0.206, 0.0195, -0.126,
+	0.2045, 0.0255, -0.0425, -0.1105, 0.038, 0.191, -0.02, 0.027, -0.2305, 0.332, -0.1895, 0.251,
+	-0.254, 0.019, 0.014, 0.282, -0.1965, -0.2845, -0.037, -0.199, 0.405, -0.2175, -0.167, -0.329,
+	0.416, -0.1695, 0.0475, -0.35, -0.198, 0.247, 0.1355, -0.189, -0.3885, 0.242, -0.2065, 0.3285,
+	-0.379, -0.1875, -0.1685, 0.383, -0.1895, -0.1365, -0.1695, -0.1995, 0.3835, -0.15, -0.1795, -0.3825,
+	0.374, -0.1795, 0.1705, -0.3975, -0.2005, 0.1675, 0.0285, -0.2, 0.406, -0.341, -0.1815, -0.2345,
+	0.418, -0.181, -0.0125, -0.003, -0.1855, -0.409, -0.4125, -0.1905, -0.0195, 0.3405, -0.1935, -0.2155,
+	-0.0975, -0.204, 0.403, -0.2415, -0.195, -0.3305, 0.154, -0.206, 0.3745, 0.3975, -0.186, -0.0985,
+	-0.204, -0.2085, 0.3675, -0.0755, -0.174, -0.4045, -0.418, -0.1965, 0.0685, -0.063, -0.2105, 0.409,
+	-0.2995, -0.1915, -0.2785, 0.4175, -0.176, 0.0415, -0.352, -0.2015, 0.2435, 0.0875, -0.1915, -0.399,
+	-0.4125, -0.2005, -0.038, 0.364, -0.1955, -0.1735, 0.3735, -0.193, 0.1795, 0.108, -0.2085, 0.3875,
+	-0.3715, -0.1975, -0.183, -0.2645, -0.206, 0.3275, -0.025, -0.191, -0.4055, 0.3245, -0.194, 0.2585,
+	-0.416, -0.2035, 0.061, 0.3175, -0.199, -0.2445, -0.266, -0.198, -0.3095, 0.415, -0.1915, 0.022,
+	-0.376, -0.2035, 0.207, 0.2135, -0.212, 0.3435, 0.395, -0.202, -0.0865, -0.1295, -0.1985, -0.377,
+	0.3365, -0.2035, 0.234, -0.3955, -0.2155, 0.116, 0.2085, -0.215, -0.3285, 0.041, -0.2175, 0.3975,
+	-0.351, -0.204, -0.2035, 0.398, -0.202, -0.025, -0.302, -0.2155, 0.2825, -0.003, -0.2015, -0.3945,
+	0.249, -0.2135, 0.3155, -0.3985, -0.211, -0.0655, 0.3215, -0.209, -0.2185, -0.058, -0.2185, 0.401,
+	-0.252, -0.2215, 0.3145,
+]
+
+func test_near_coplanar_hull(world: Node) -> void:
+	var s := make_structure(world, Transform3D(Basis(), Vector3(0, 0, -12)))
+	var pts := PackedVector3Array()
+	for i in range(0, HIVE_POINTS.size(), 3):
+		pts.append(HIVE_CENTRE + Vector3(HIVE_POINTS[i], HIVE_POINTS[i + 1], HIVE_POINTS[i + 2]))
+	var aabb := AABB(pts[0], Vector3.ZERO)
+	for p in pts:
+		aabb = aabb.expand(p)
+	var t0 := Time.get_ticks_usec()
+	var id: int = s.add_convex_chunk(pts, XPBDDestructibleStructure3D.MAT_STONE, 0, false, -1)
+	var ms := (Time.get_ticks_usec() - t0) / 1000.0
+	check(id == 0, "near-coplanar hull gives a chunk, got %d" % id)
+	check(ms < 50.0, "near-coplanar hull builds fast, took %.1f ms" % ms)
+	# Every 64-point window goes straight to the incremental builder (no extreme-point reduction)
+	for off in 6:
+		var sub := pts.slice(off, off + 64)
+		check(s.add_convex_chunk(sub, XPBDDestructibleStructure3D.MAT_STONE, 0, false, -1) == off + 1, "64-point window %d gives a chunk" % off)
+	s.commit_chunks()
+	var c := s.get_chunk_transform(id, false).origin
+	check(aabb.grow(0.001).has_point(c), "hull centre %s inside the point bounds" % c)
+	print("[PASS] near-coplanar convex hull (%.2f ms)" % ms)
+	s.queue_free()
+	await frames(1)
 
 func test_properties_and_save_state(world: Node) -> void:
 	var xf := Transform3D(Basis(), Vector3(8, 0, -6))

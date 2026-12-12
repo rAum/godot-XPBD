@@ -1,6 +1,7 @@
 #include "voronoi_fracture.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <map>
 
@@ -438,49 +439,136 @@ ConvexPolyhedron make_convex_hull(const std::vector<Vec3>& points) {
     make_tri(i2, i0, i3);
     if (tris.size() < 4u) return p;
 
-    std::vector<uint8_t> vis;
-    std::vector<std::pair<uint32_t, uint32_t>> vis_edges;
-    for (uint32_t m = 0; m < n; ++m) {
-        if (m == i0 || m == i1 || m == i2 || m == i3) continue;
-        vis.assign(tris.size(), 0u);
-        bool any_vis = false;
-        for (size_t t = 0; t < tris.size(); ++t) {
-            if (tris[t].n.dot(pts[m]) - tris[t].d > eps) {
-                vis[t] = 1u;
-                any_vis = true;
+    // Expansion, Quickhull order: each round adds the point farthest outside the current hull. Near-coplanar
+    // points (common in baked mesh pieces) used to make the eps-visible set non-convex: horizon edges then
+    // repeated, the mesh went non-manifold and the triangle count doubled per point (an apparent hang).
+    // Now the visible set grows by flood fill from the farthest face, a horizon triangle keeps its winding,
+    // and when it would be degenerate or make a reflex edge with the face beyond, that face joins the
+    // visible set. Distances are recomputed every round, so a vertex cut off by eps drift is picked up
+    // again; a point whose cone cannot be closed is dropped (it lies within a few eps of the hull).
+    // Round and size caps guarantee termination.
+    const size_t max_tris = n * 4u + 16u;
+    const float face_tol = eps * 0.25f;
+    std::vector<uint8_t> vis, dropped(n, 0u), on_mesh(n, 0u);
+    std::vector<float> dist;
+    std::vector<uint32_t> stack;
+    std::vector<std::pair<uint32_t, uint32_t>> horizon;
+    std::vector<std::array<uint32_t, 3>> edge_key; // (u, v, tri) per directed edge, sorted for lookup
+    auto opposite = [](const HullTri& t, uint32_t u, uint32_t v) {
+        return (t.a != u && t.a != v) ? t.a : ((t.b != u && t.b != v) ? t.b : t.c);
+    };
+    auto cone_ok = [&](uint32_t u, uint32_t v, uint32_t m, uint32_t w) {
+        Vec3 nrm = (pts[v] - pts[u]).cross(pts[m] - pts[u]);
+        float len = nrm.length();
+        if (!(len >= min_cross)) return false;
+        nrm = nrm / len;
+        const float d = nrm.dot(pts[u]);
+        return nrm.dot(interior) < d - face_tol && nrm.dot(pts[w]) <= d + face_tol;
+    };
+    const size_t max_rounds = n * 4u;
+    for (size_t round = 0; round < max_rounds; ++round) {
+        const size_t tn = tris.size();
+        uint32_t m = UINT32_MAX, best_t = 0;
+        float best_dist = eps;
+        std::fill(on_mesh.begin(), on_mesh.end(), 0u);
+        for (const auto& t : tris) on_mesh[t.a] = on_mesh[t.b] = on_mesh[t.c] = 1u;
+        for (uint32_t q = 0; q < n; ++q) {
+            if (dropped[q] || on_mesh[q]) continue; // a current vertex again would pinch the mesh
+            for (uint32_t t = 0; t < tn; ++t) {
+                float dq = tris[t].n.dot(pts[q]) - tris[t].d;
+                if (dq > best_dist) { best_dist = dq; m = q; best_t = t; }
             }
         }
-        if (!any_vis) continue;
+        if (m == UINT32_MAX) break; // every point inside: done
 
-        vis_edges.clear();
-        for (size_t t = 0; t < tris.size(); ++t) {
-            if (!vis[t]) continue;
-            vis_edges.emplace_back(tris[t].a, tris[t].b);
-            vis_edges.emplace_back(tris[t].b, tris[t].c);
-            vis_edges.emplace_back(tris[t].c, tris[t].a);
+        dist.resize(tn);
+        for (uint32_t t = 0; t < tn; ++t) dist[t] = tris[t].n.dot(pts[m]) - tris[t].d;
+        edge_key.clear();
+        for (uint32_t t = 0; t < tn; ++t) {
+            edge_key.push_back({tris[t].a, tris[t].b, t});
+            edge_key.push_back({tris[t].b, tris[t].c, t});
+            edge_key.push_back({tris[t].c, tris[t].a, t});
+        }
+        std::sort(edge_key.begin(), edge_key.end());
+        auto across = [&](uint32_t u, uint32_t v) -> int64_t { // face on the other side of directed edge u->v
+            std::array<uint32_t, 3> key{v, u, 0u};
+            auto it = std::lower_bound(edge_key.begin(), edge_key.end(), key);
+            return (it != edge_key.end() && (*it)[0] == v && (*it)[1] == u) ? static_cast<int64_t>((*it)[2]) : -1;
+        };
+
+        vis.assign(tn, 0u);
+        vis[best_t] = 1u;
+        stack.assign(1, best_t);
+        while (!stack.empty()) {
+            uint32_t t = stack.back();
+            stack.pop_back();
+            const uint32_t e[3][2] = {{tris[t].a, tris[t].b}, {tris[t].b, tris[t].c}, {tris[t].c, tris[t].a}};
+            for (const auto& ed : e) {
+                int64_t o = across(ed[0], ed[1]);
+                if (o >= 0 && !vis[o] && dist[o] > face_tol) { vis[o] = 1u; stack.push_back(static_cast<uint32_t>(o)); }
+            }
         }
 
-        // Compact non-visible triangles
+        bool ok = false;
+        for (size_t grow = 0; grow <= tn; ++grow) {
+            horizon.clear();
+            bool grew = false, broken = false;
+            for (uint32_t t = 0; t < tn && !broken; ++t) {
+                if (!vis[t]) continue;
+                const uint32_t e[3][2] = {{tris[t].a, tris[t].b}, {tris[t].b, tris[t].c}, {tris[t].c, tris[t].a}};
+                for (const auto& ed : e) {
+                    int64_t o = across(ed[0], ed[1]);
+                    if (o < 0) { broken = true; break; } // open mesh: should not happen, bail out safely
+                    if (vis[o]) continue;
+                    if (cone_ok(ed[0], ed[1], m, opposite(tris[o], ed[0], ed[1]))) {
+                        horizon.emplace_back(ed[0], ed[1]);
+                    } else {
+                        vis[o] = 1u;
+                        grew = true;
+                    }
+                }
+            }
+            if (broken) break;
+            if (grew) continue;
+            // The horizon must be one simple loop (the region is a disc), else the cone would not close
+            if (horizon.size() < 3u) break;
+            std::sort(horizon.begin(), horizon.end());
+            bool simple = true;
+            for (size_t h = 1; h < horizon.size(); ++h) {
+                if (horizon[h].first == horizon[h - 1].first) { simple = false; break; }
+            }
+            if (simple) {
+                auto next_of = [&](uint32_t u) -> int64_t {
+                    auto it = std::lower_bound(horizon.begin(), horizon.end(), std::make_pair(u, 0u));
+                    return (it != horizon.end() && it->first == u) ? static_cast<int64_t>(it->second) : -1;
+                };
+                uint32_t cur = horizon[0].first;
+                size_t steps = 0;
+                do {
+                    int64_t nx = next_of(cur);
+                    if (nx < 0) { simple = false; break; }
+                    cur = static_cast<uint32_t>(nx);
+                } while (cur != horizon[0].first && ++steps < horizon.size());
+                simple = simple && cur == horizon[0].first && steps + 1u == horizon.size();
+            }
+            ok = simple;
+            break;
+        }
+        if (!ok) {
+            dropped[m] = 1u; // within a few eps of the hull: leave it out rather than break the mesh
+            continue;
+        }
+
         size_t keep = 0;
-        for (size_t t = 0; t < tris.size(); ++t) {
+        for (size_t t = 0; t < tn; ++t) {
             if (!vis[t]) tris[keep++] = tris[t];
         }
         tris.resize(keep);
-
-        // Horizon edges are directed edges of visible triangles whose reverse is NOT also visible
-        for (size_t e = 0; e < vis_edges.size(); ++e) {
-            const auto [u, v] = vis_edges[e];
-            bool shared = false;
-            for (size_t o = 0; o < vis_edges.size(); ++o) {
-                if (vis_edges[o].first == v && vis_edges[o].second == u) {
-                    shared = true;
-                    break;
-                }
-            }
-            if (!shared) {
-                make_tri(u, v, m);
-            }
+        for (const auto& h : horizon) {
+            Vec3 nrm = ((pts[h.second] - pts[h.first]).cross(pts[m] - pts[h.first])).normalized();
+            tris.push_back({h.first, h.second, m, nrm, nrm.dot(pts[h.first])});
         }
+        if (tris.size() > max_tris) return p; // cannot happen for a closed manifold hull; termination guard
     }
 
     struct HullPlane { Vec3 n; float d; };
