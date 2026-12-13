@@ -5,6 +5,9 @@
 #include "xpbd_destruction_node.hpp"
 #include "xpbd_fluid_node.hpp"
 #include "xpbd_jiggle_node.hpp"
+#include "xpbd_pose_batch.hpp"
+#include "xpbd_pose_clip.hpp"
+#include "xpbd_pose_rig.hpp"
 #include "xpbd_ragdoll_node.hpp"
 #include "xpbd_rope_node.hpp"
 #include "xpbd_softbody_node.hpp"
@@ -30,6 +33,9 @@ void initialize_xpbd_module(ModuleInitializationLevel p_level) {
     GDREGISTER_CLASS(xpbd::XPBDSkeletonJiggle3D);
     GDREGISTER_CLASS(xpbd::XPBDSoftBody3D);
     GDREGISTER_CLASS(xpbd::XPBDRagdoll3D);
+    GDREGISTER_CLASS(xpbd::XPBDPoseClip);
+    GDREGISTER_CLASS(xpbd::XPBDPoseRig);
+    GDREGISTER_CLASS(xpbd::XPBDPoseBatch);
 }
 
 void uninitialize_xpbd_module(ModuleInitializationLevel p_level) {
