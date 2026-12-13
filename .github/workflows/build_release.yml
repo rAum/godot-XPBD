@@ -1,4 +1,4 @@
-name: Build & Package Godot 4.7+ XPBD Addon
+name: Build & Package Godot 4.7 & 4.8 XPBD Addon
 
 on:
   push:
@@ -12,17 +12,18 @@ permissions:
   contents: write
 
 env:
-  # Pinned godot-cpp master commit supporting Godot 4.7+ (extension_api-4-7.json)
+  # godot-cpp master supports both Godot 4.7 (extension_api-4-7.json) and 4.8 (extension_api-4-8.json)
   GODOT_CPP_BRANCH: master
 
 jobs:
   build:
-    name: Build ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
+    name: Build Godot ${{ matrix.godot_version }} (${{ matrix.platform.name }})
+    runs-on: ${{ matrix.platform.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
+        godot_version: [ "4.7", "4.8" ]
+        platform:
           # Steam Deck (SteamOS 3 / Arch Linux x86_64) & Desktop Linux — built on Ubuntu 22.04 (glibc 2.35)
           - name: linux-steamdeck-x86_64
             os: ubuntu-22.04
@@ -53,7 +54,7 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Clone godot-cpp (Godot 4.7 API) if not vendored
+      - name: Clone godot-cpp (Godot 4.7 & 4.8 APIs) if not vendored
         shell: bash
         run: |
           if [ ! -f thirdparty/godot-cpp/CMakeLists.txt ]; then
@@ -81,37 +82,37 @@ jobs:
         shell: pwsh
         run: choco install ninja -y
 
-      - name: Configure & Build Debug/Editor GDExtension
+      - name: Configure & Build Debug/Editor GDExtension (Godot ${{ matrix.godot_version }})
         shell: bash
         env:
           CC: ${{ runner.os == 'Linux' && 'clang' || '' }}
           CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
         run: |
-          cmake --preset ${{ matrix.debug_preset }}
-          cmake --build --preset ${{ matrix.debug_preset }} -j
+          cmake --preset ${{ matrix.platform.debug_preset }} -DGODOTCPP_API_VERSION=${{ matrix.godot_version }}
+          cmake --build --preset ${{ matrix.platform.debug_preset }} -j
 
-      - name: Configure & Build Release GDExtension
+      - name: Configure & Build Release GDExtension (Godot ${{ matrix.godot_version }})
         shell: bash
         env:
           CC: ${{ runner.os == 'Linux' && 'clang' || '' }}
           CXX: ${{ runner.os == 'Linux' && 'clang++' || '' }}
         run: |
-          cmake --preset ${{ matrix.release_preset }}
-          cmake --build --preset ${{ matrix.release_preset }} -j
+          cmake --preset ${{ matrix.platform.release_preset }} -DGODOTCPP_API_VERSION=${{ matrix.godot_version }}
+          cmake --build --preset ${{ matrix.platform.release_preset }} -j
 
-      - name: Run C++ Unit Tests, Stability Soak Tests & Steam Deck Benchmark
+      - name: Run C++ Unit Tests, Stability Soak Tests & Benchmarks
         shell: bash
         run: |
-          ctest --test-dir ${{ matrix.test_dir }} --output-on-failure
-          if [ -x "${{ matrix.test_dir }}/bench_steamdeck" ]; then
-            "./${{ matrix.test_dir }}/bench_steamdeck"
-          elif [ -f "${{ matrix.test_dir }}/bench_steamdeck.exe" ]; then
-            "./${{ matrix.test_dir }}/bench_steamdeck.exe"
+          ctest --test-dir ${{ matrix.platform.test_dir }} --output-on-failure
+          if [ -x "${{ matrix.platform.test_dir }}/bench_steamdeck" ]; then
+            "./${{ matrix.platform.test_dir }}/bench_steamdeck"
+          elif [ -f "${{ matrix.platform.test_dir }}/bench_steamdeck.exe" ]; then
+            "./${{ matrix.platform.test_dir }}/bench_steamdeck.exe"
           fi
-          if [ -x "${{ matrix.test_dir }}/bench_pose" ]; then
-            "./${{ matrix.test_dir }}/bench_pose"
-          elif [ -f "${{ matrix.test_dir }}/bench_pose.exe" ]; then
-            "./${{ matrix.test_dir }}/bench_pose.exe"
+          if [ -x "${{ matrix.platform.test_dir }}/bench_pose" ]; then
+            "./${{ matrix.platform.test_dir }}/bench_pose"
+          elif [ -f "${{ matrix.platform.test_dir }}/bench_pose.exe" ]; then
+            "./${{ matrix.platform.test_dir }}/bench_pose.exe"
           fi
 
       - name: Strip Release Binaries (Linux/macOS)
@@ -125,25 +126,37 @@ jobs:
           fi
           ls -lh demo/addons/xpbd_physics/bin/
 
-      - name: Upload Platform Binaries
+      - name: Upload Platform Binaries (Godot ${{ matrix.godot_version }})
         uses: actions/upload-artifact@v4
         with:
-          name: bin-${{ matrix.name }}
-          path: ${{ matrix.artifact_pattern }}
+          name: bin-godot${{ matrix.godot_version }}-${{ matrix.platform.name }}
+          path: ${{ matrix.platform.artifact_pattern }}
           if-no-files-found: error
 
   godot-headless-smoke:
-    name: Godot 4.7 Headless Smoke Tests
+    name: Godot ${{ matrix.godot_version }} Headless Smoke Tests
     needs: build
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - godot_version: "4.7"
+            godot_tag: "4.7.2-stable"
+            godot_zip: "Godot_v4.7.2-stable_linux.x86_64.zip"
+            godot_bin: "Godot_v4.7.2-stable_linux.x86_64"
+          - godot_version: "4.8"
+            godot_tag: "4.8-stable"
+            godot_zip: "Godot_v4.8-stable_linux.x86_64.zip"
+            godot_bin: "Godot_v4.8-stable_linux.x86_64"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download Linux GDExtension binaries
+      - name: Download Linux GDExtension binaries (Godot ${{ matrix.godot_version }})
         uses: actions/download-artifact@v4
         with:
-          name: bin-linux-steamdeck-x86_64
+          name: bin-godot${{ matrix.godot_version }}-linux-steamdeck-x86_64
           path: staging_linux
 
       - name: Install Linux binaries into demo addon
@@ -152,88 +165,107 @@ jobs:
           find staging_linux -type f -name "*.so" -exec cp {} demo/addons/xpbd_physics/bin/ \;
           ls -lh demo/addons/xpbd_physics/bin/
 
-      - name: Cache Godot 4.7.2 Linux binary
+      - name: Cache Godot ${{ matrix.godot_tag }} Linux binary
         id: cache-godot
         uses: actions/cache@v4
         with:
-          path: /tmp/godot-4.7.2
-          key: godot-linux-x86_64-4.7.2-stable
+          path: /tmp/godot-${{ matrix.godot_tag }}
+          key: godot-linux-x86_64-${{ matrix.godot_tag }}
 
-      - name: Download Godot 4.7.2 Linux binary
+      - name: Download Godot ${{ matrix.godot_tag }} Linux binary
         if: steps.cache-godot.outputs.cache-hit != 'true'
         run: |
-          mkdir -p /tmp/godot-4.7.2
-          curl -fsSL "https://github.com/godotengine/godot/releases/download/4.7.2-stable/Godot_v4.7.2-stable_linux.x86_64.zip" -o /tmp/godot.zip
-          unzip -q /tmp/godot.zip -d /tmp/godot-4.7.2
-          chmod +x /tmp/godot-4.7.2/Godot_v4.7.2-stable_linux.x86_64
+          mkdir -p /tmp/godot-${{ matrix.godot_tag }}
+          curl -fsSL "https://github.com/godotengine/godot/releases/download/${{ matrix.godot_tag }}/${{ matrix.godot_zip }}" -o /tmp/godot.zip
+          unzip -q /tmp/godot.zip -d /tmp/godot-${{ matrix.godot_tag }}
+          chmod +x /tmp/godot-${{ matrix.godot_tag }}/${{ matrix.godot_bin }}
 
       - name: Import demo project (headless)
         run: |
-          /tmp/godot-4.7.2/Godot_v4.7.2-stable_linux.x86_64 --headless --path demo --import --quit || true
+          /tmp/godot-${{ matrix.godot_tag }}/${{ matrix.godot_bin }} --headless --path demo --import --quit || true
 
-      - name: Run Destruction, Cloth & Ragdoll Headless API Smoke Tests
+      - name: Run Destruction, Cloth, Ragdoll & Pose Kernel Headless API Smoke Tests
         run: |
-          /tmp/godot-4.7.2/Godot_v4.7.2-stable_linux.x86_64 --headless --path demo -s tests/destruction_api_smoke.gd
-          /tmp/godot-4.7.2/Godot_v4.7.2-stable_linux.x86_64 --headless --path demo -s tests/cloth_api_smoke.gd
-          /tmp/godot-4.7.2/Godot_v4.7.2-stable_linux.x86_64 --headless --path demo -s tests/ragdoll_cut_smoke.gd
-          /tmp/godot-4.7.2/Godot_v4.7.2-stable_linux.x86_64 --headless --path demo -s tests/pose_kernel_smoke.gd
+          /tmp/godot-${{ matrix.godot_tag }}/${{ matrix.godot_bin }} --headless --path demo -s tests/destruction_api_smoke.gd
+          /tmp/godot-${{ matrix.godot_tag }}/${{ matrix.godot_bin }} --headless --path demo -s tests/cloth_api_smoke.gd
+          /tmp/godot-${{ matrix.godot_tag }}/${{ matrix.godot_bin }} --headless --path demo -s tests/ragdoll_cut_smoke.gd
+          /tmp/godot-${{ matrix.godot_tag }}/${{ matrix.godot_bin }} --headless --path demo -s tests/pose_kernel_smoke.gd
 
   package-addon:
-    name: Package Drop-In Godot 4.7+ Addon
+    name: Package Drop-In Godot 4.7 & 4.8 Addons
     needs: [ build, godot-headless-smoke ]
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download all platform binaries
+      - name: Download Godot 4.7 binaries
         uses: actions/download-artifact@v4
         with:
-          pattern: bin-*
-          path: staging_bins
+          pattern: bin-godot4.7-*
+          path: staging_4.7
           merge-multiple: true
 
-      - name: Assemble self-contained addons/xpbd_physics zip
-        run: |
-          mkdir -p dist/addons/xpbd_physics/bin
-          cp demo/addons/xpbd_physics/xpbd_physics.gdextension dist/addons/xpbd_physics/
-          cp demo/addons/xpbd_physics/plugin.cfg dist/addons/xpbd_physics/
-          cp demo/addons/xpbd_physics/plugin.gd dist/addons/xpbd_physics/
-          cp demo/addons/xpbd_physics/destruction_inspector_plugin.gd dist/addons/xpbd_physics/
-          cp demo/addons/xpbd_physics/destruction_gizmo_plugin.gd dist/addons/xpbd_physics/
-          cp demo/addons/xpbd_physics/destruction_vfx_controller.gd dist/addons/xpbd_physics/
-          cp -r demo/addons/xpbd_physics/shaders dist/addons/xpbd_physics/
-          cp -r demo/addons/xpbd_physics/resources dist/addons/xpbd_physics/
-          cp -r demo/addons/xpbd_physics/prefabs dist/addons/xpbd_physics/
-          cp README.md dist/addons/xpbd_physics/
-          if [ -f docs/DESTRUCTION_GUIDE.md ]; then cp docs/DESTRUCTION_GUIDE.md dist/addons/xpbd_physics/; fi
-          find staging_bins -type f \( -name "*.so" -o -name "*.dylib" -o -name "*.dll" \) -exec cp {} dist/addons/xpbd_physics/bin/ \;
-          echo "=== Packaged binaries ==="
-          ls -lh dist/addons/xpbd_physics/bin/
+      - name: Download Godot 4.8 binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bin-godot4.8-*
+          path: staging_4.8
+          merge-multiple: true
 
-          # Verify all 6 required libraries referenced by xpbd_physics.gdextension exist!
-          for f in \
-            libxpbd_physics.macos.template_debug.universal.dylib \
-            libxpbd_physics.macos.template_release.universal.dylib \
-            libxpbd_physics.linux.template_debug.x86_64.so \
-            libxpbd_physics.linux.template_release.x86_64.so \
-            libxpbd_physics.windows.template_debug.x86_64.dll \
-            libxpbd_physics.windows.template_release.x86_64.dll; do
-            test -f "dist/addons/xpbd_physics/bin/$f" || { echo "MISSING: $f"; exit 1; }
+      - name: Assemble self-contained addons/xpbd_physics zips (Godot 4.7 & 4.8)
+        run: |
+          for VER in 4.7 4.8; do
+            DIST="dist_${VER}"
+            mkdir -p "${DIST}/addons/xpbd_physics/bin"
+            sed "s/^compatibility_minimum = \".*\"/compatibility_minimum = \"${VER}\"/" \
+              demo/addons/xpbd_physics/xpbd_physics.gdextension > "${DIST}/addons/xpbd_physics/xpbd_physics.gdextension"
+            cp demo/addons/xpbd_physics/plugin.cfg "${DIST}/addons/xpbd_physics/"
+            cp demo/addons/xpbd_physics/plugin.gd "${DIST}/addons/xpbd_physics/"
+            cp demo/addons/xpbd_physics/destruction_inspector_plugin.gd "${DIST}/addons/xpbd_physics/"
+            cp demo/addons/xpbd_physics/destruction_gizmo_plugin.gd "${DIST}/addons/xpbd_physics/"
+            cp demo/addons/xpbd_physics/destruction_vfx_controller.gd "${DIST}/addons/xpbd_physics/"
+            cp -r demo/addons/xpbd_physics/shaders "${DIST}/addons/xpbd_physics/"
+            cp -r demo/addons/xpbd_physics/resources "${DIST}/addons/xpbd_physics/"
+            cp -r demo/addons/xpbd_physics/prefabs "${DIST}/addons/xpbd_physics/"
+            cp README.md "${DIST}/addons/xpbd_physics/"
+            if [ -f docs/DESTRUCTION_GUIDE.md ]; then cp docs/DESTRUCTION_GUIDE.md "${DIST}/addons/xpbd_physics/"; fi
+            find "staging_${VER}" -type f \( -name "*.so" -o -name "*.dylib" -o -name "*.dll" \) -exec cp {} "${DIST}/addons/xpbd_physics/bin/" \;
+            echo "=== Packaged Godot ${VER} binaries ==="
+            ls -lh "${DIST}/addons/xpbd_physics/bin/"
+
+            # Verify all 6 required libraries referenced by xpbd_physics.gdextension exist!
+            for f in \
+              libxpbd_physics.macos.template_debug.universal.dylib \
+              libxpbd_physics.macos.template_release.universal.dylib \
+              libxpbd_physics.linux.template_debug.x86_64.so \
+              libxpbd_physics.linux.template_release.x86_64.so \
+              libxpbd_physics.windows.template_debug.x86_64.dll \
+              libxpbd_physics.windows.template_release.x86_64.dll; do
+              test -f "${DIST}/addons/xpbd_physics/bin/$f" || { echo "MISSING (${VER}): $f"; exit 1; }
+            done
+
+            (cd "${DIST}" && zip -r "../xpbd_physics-godot${VER}-addon.zip" addons)
+            ls -lh "xpbd_physics-godot${VER}-addon.zip"
           done
 
-          (cd dist && zip -r ../xpbd_physics-godot4.7-addon.zip addons)
-          ls -lh xpbd_physics-godot4.7-addon.zip
-
-      - name: Upload Drop-In Addon Zip Artifact
+      - name: Upload Godot 4.7 Drop-In Addon Zip Artifact
         uses: actions/upload-artifact@v4
         with:
           name: xpbd_physics-godot4.7-addon
           path: xpbd_physics-godot4.7-addon.zip
 
+      - name: Upload Godot 4.8 Drop-In Addon Zip Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xpbd_physics-godot4.8-addon
+          path: xpbd_physics-godot4.8-addon.zip
+
       - name: Publish GitHub Release on Version Tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: xpbd_physics-godot4.7-addon.zip
+          files: |
+            xpbd_physics-godot4.7-addon.zip
+            xpbd_physics-godot4.8-addon.zip
           generate_release_notes: true
