@@ -74,25 +74,30 @@ func _init() -> void:
 	if not clip.has_track(&"blade") or not clip.has_track(&"sword.dir"):
 		_fail("Missing expected extra tracks on XPBDPoseClip")
 		return
-	var b_sample := clip.sample_track(&"sword.dir", 0.1, true)
-	if not b_sample.is_finite() or b_sample.length() < 0.5:
-		_fail("Invalid extra track sample: %s" % [b_sample])
+	var b_sample := clip.sample_track(&"sword.dir", 3.0, true)
+	if not b_sample.is_finite() or absf(b_sample.length() - 1.0) > 1e-4:
+		_fail("Invalid extra track sample (expected unit vector): %s" % [b_sample])
 		return
 
-	# 2. Rig setup, layered solve, ground correction, freed-skeleton safety
+	# 2. Rig setup (spec `capture`), aim-child rest_dir, layered solve, bulk read-back,
+	#    frozen-bone regression, ground correction, freed-skeleton safety
 	var skel := _make_test_skeleton()
 	var rig := XPBDPoseRig.new()
-	rig.init_from_skeleton(skel)
+	rig.capture(skel)
 	if rig.get_bone_count() != 9:
 		_fail("Expected 9 bones, got %d" % [rig.get_bone_count()])
 		return
+	if rig.write_epsilon != 0.0:
+		_fail("Expected default write_epsilon == 0.0, got %f" % [rig.write_epsilon])
+		return
+	if rig.get_rest_dir(0).distance_to(Vector3.UP) > 1e-4:
+		_fail("Aim-child rest_dir not captured on root: %s" % [rig.get_rest_dir(0)])
+		return
 
-	rig.set_rest_dir(1, Vector3.UP)
 	rig.set_rest_across(1, Vector3.RIGHT)
-	rig.set_rest_dir(2, Vector3.UP)
 	rig.set_group(1, 0)
 	rig.set_group(2, 0)
-	rig.set_clip_weight(0, 0.7)
+	rig.set_clip_weights_bulk(PackedFloat32Array([0.7]))
 	rig.set_action_untwist(1, 0.3)
 
 	var l0 := rig.add_leg(3, 4, 5, XPBDPoseRig.LEG_FRAME, Vector3.BACK)
@@ -105,18 +110,56 @@ func _init() -> void:
 	rig.action_weight = 0.5
 
 	for step in range(20):
-		var t := float(step) / 60.0
+		var f := float(step) * 0.5
 		rig.begin_frame()
-		rig.set_root_offset(clip.sample_root(t, true))
-		rig.turn(1, Vector3.UP, 0.2 * sin(t))
+		rig.root_offset = clip.sample_root(f, true)
+		rig.turn(1, Quaternion(Vector3.UP, 0.2 * sin(f * 0.1)))
 		rig.set_leg_target(0, Vector3(-0.1, 0.05, 0.1))
 		rig.set_leg_target(1, Vector3(0.1, 0.05, -0.1))
-		rig.sample_clip_layer(clip, t, true, 0.1, 1)
-		rig.sample_action_layer(clip, t, 0.15)
+		rig.sample_clip_layer(clip, f, true, 0.1, 1)
+		rig.sample_action_layer(clip, f, 0.15)
 		if step == 10:
 			rig.body_handover()
 			rig.leg_handover(0)
 		rig.solve(1.0 / 60.0)
+
+	# Regression test: external bone edit between solves must NOT freeze!
+	var expected_rot: Quaternion = skel.get_bone_pose_rotation(2)
+	skel.set_bone_pose_rotation(2, Quaternion(Vector3.UP, 1.0))
+	rig.solve(1.0 / 60.0)
+	if skel.get_bone_pose_rotation(2).angle_to(expected_rot) > 0.05:
+		_fail("Bone 2 remained frozen after external edit!")
+		return
+
+	# Bulk read-back test (get_positions & get_rotations)
+	var positions: PackedVector3Array = rig.get_positions()
+	var rotations: PackedFloat32Array = rig.get_rotations()
+	if positions.size() != 9 or rotations.size() != 36:
+		_fail("Unexpected bulk read-back sizes: %d, %d" % [positions.size(), rotations.size()])
+		return
+	for i in range(9):
+		if positions[i].distance_to(rig.get_pos(i)) > 1e-5:
+			_fail("get_positions[%d] mismatch" % [i])
+			return
+		var q_bulk := Quaternion(rotations[i * 4], rotations[i * 4 + 1], rotations[i * 4 + 2], rotations[i * 4 + 3])
+		var q_one := rig.get_rot(i)
+		if (q_bulk - q_one).length() > 1e-6:
+			_fail("get_rotations[%d] mismatch: %s vs %s" % [i, q_bulk, q_one])
+			return
+
+	# set_pos / set_rot / write_bone test
+	var custom_rot := Quaternion(Vector3.RIGHT, 0.4)
+	rig.set_rot(2, custom_rot)
+	rig.write_bone(2)
+	if rig.get_rot(2).angle_to(custom_rot) > 1e-5:
+		_fail("set_rot / get_rot mismatch")
+		return
+
+	# clear_action single bone & clear_action_layer preserving action_prev
+	rig.push_action_prev()
+	rig.clear_action_layer()
+	rig.clear_action(1)
+	rig.clear_action_prev()
 
 	var chest_rot: Quaternion = skel.get_bone_pose_rotation(2)
 	if not chest_rot.is_normalized():

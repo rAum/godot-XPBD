@@ -79,7 +79,8 @@ public:
 
     void set_own(int32_t bone, const Quat& q);
     Quat get_own(int32_t bone) const;
-    void turn(int32_t bone, const Vec3& axis, float angle);
+    void turn(int32_t bone, const Quat& q);
+    void turn_axis(int32_t bone, const Vec3& axis, float angle);
 
     void set_abs(int32_t bone, const Quat& q);
     void clear_abs(int32_t bone);
@@ -107,7 +108,7 @@ public:
 
     // --- Clip layer ---
     void sample_clip_layer(const PoseClipData& clip,
-                           float time,
+                           float frame,
                            bool loop,
                            float yaw,
                            uint32_t yaw_groups,
@@ -116,17 +117,22 @@ public:
                            float prev_yaw = 0.0f);
     Vec3 get_clip_dir(int32_t bone) const;
     void set_clip_dir(int32_t bone, const Vec3& dir);
+    void set_clip_dirs_bulk(const int32_t* bones, const Vec3* dirs, size_t count);
     void clear_clip_dir(int32_t bone);
     void clear_clip_layer();
     void set_clip_weight(int32_t group_id, float weight);
+    void set_clip_weights_bulk(const float* weights, size_t count);
     float get_clip_weight(int32_t group_id) const;
 
     // --- Action layer ---
     void set_action_untwist(int32_t bone, float amount);
-    void sample_action_layer(const PoseClipData& clip, float time, float yaw);
+    void sample_action_layer(const PoseClipData& clip, float frame, float yaw);
     void set_action(int32_t bone, const Quat& q);
+    void set_actions_bulk(const int32_t* bones, const Quat* quats, size_t count);
+    void clear_action(int32_t bone);
     void push_action_prev();
     void clear_action_layer();
+    void clear_action_prev();
     void set_action_group(int32_t group_id, bool enabled);
     bool get_action_group(int32_t group_id) const;
 
@@ -145,11 +151,16 @@ public:
                      const float* tilts,
                      size_t count);
 
-    // --- Outputs ---
+    // --- Outputs & post-solve overrides ---
     Vec3 get_pos(int32_t bone) const;
     Quat get_tot(int32_t bone) const;
     Quat get_local(int32_t bone) const;
+    Vec3 get_rest_dir(int32_t bone) const;
     int32_t get_parent(int32_t bone) const;
+
+    void set_pos(int32_t bone, const Vec3& pos);
+    void set_rot(int32_t bone, const Quat& q);
+    void recompute_bone_local(int32_t bone);
 
     const std::vector<Vec3>& positions() const { return pos_; }
     const std::vector<Quat>& totals() const { return tot_; }
@@ -174,7 +185,6 @@ private:
     Quat apply_leg_carry(LegConfig& leg, int32_t slot, Quat q);
     Vec3 apply_root_carry(const Vec3& at);
     Quat apply_body_carry(uint32_t bone, Quat q, float dt);
-    void recompute_bone_local(int32_t bone);
 
     uint32_t bone_count_ = 0;
 

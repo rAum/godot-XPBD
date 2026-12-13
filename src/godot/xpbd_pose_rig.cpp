@@ -25,6 +25,10 @@ godot::Skeleton3D* XPBDPoseRig::resolve_skeleton() const {
     return godot::Object::cast_to<godot::Skeleton3D>(obj);
 }
 
+void XPBDPoseRig::capture(godot::Skeleton3D* skeleton) {
+    init_from_skeleton(skeleton);
+}
+
 void XPBDPoseRig::init_from_skeleton(godot::Skeleton3D* skeleton) {
     if (!skeleton) {
         skeleton_id_ = 0;
@@ -59,6 +63,10 @@ void XPBDPoseRig::init_from_skeleton(godot::Skeleton3D* skeleton) {
 
 void XPBDPoseRig::set_rest_dir(int32_t bone, const godot::Vector3& dir) {
     core_.set_rest_dir(bone, to_vec3(dir));
+}
+
+godot::Vector3 XPBDPoseRig::get_rest_dir(int32_t bone) const {
+    return to_godot_vec3(core_.get_rest_dir(bone));
 }
 
 void XPBDPoseRig::set_rest_across(int32_t bone, const godot::Vector3& across) {
@@ -99,8 +107,12 @@ godot::Quaternion XPBDPoseRig::get_own(int32_t bone) const {
     return to_godot_quat(core_.get_own(bone));
 }
 
-void XPBDPoseRig::turn(int32_t bone, const godot::Vector3& axis, float angle) {
-    core_.turn(bone, to_vec3(axis), angle);
+void XPBDPoseRig::turn(int32_t bone, const godot::Quaternion& q) {
+    core_.turn(bone, to_quat(q));
+}
+
+void XPBDPoseRig::turn_axis(int32_t bone, const godot::Vector3& axis, float angle) {
+    core_.turn_axis(bone, to_vec3(axis), angle);
 }
 
 void XPBDPoseRig::set_abs(int32_t bone, const godot::Quaternion& q) {
@@ -156,7 +168,7 @@ void XPBDPoseRig::set_severed(int32_t bone, bool severed) {
 }
 
 void XPBDPoseRig::sample_clip_layer(const godot::Ref<XPBDPoseClip>& clip,
-                                    float time,
+                                    float frame,
                                     bool loop,
                                     float yaw,
                                     int32_t yaw_groups,
@@ -166,7 +178,7 @@ void XPBDPoseRig::sample_clip_layer(const godot::Ref<XPBDPoseClip>& clip,
     if (!clip.is_valid()) return;
     const PoseClipData* prev_ptr = prev_clip.is_valid() ? &prev_clip->core() : nullptr;
     core_.sample_clip_layer(clip->core(),
-                            time,
+                            frame,
                             loop,
                             yaw,
                             static_cast<uint32_t>(yaw_groups),
@@ -183,6 +195,15 @@ void XPBDPoseRig::set_clip_dir(int32_t bone, const godot::Vector3& dir) {
     core_.set_clip_dir(bone, to_vec3(dir));
 }
 
+void XPBDPoseRig::set_clip_dirs_bulk(const godot::PackedInt32Array& bones, const godot::PackedVector3Array& dirs) {
+    const int64_t n = std::min(bones.size(), dirs.size());
+    const int32_t* bptr = bones.ptr();
+    const godot::Vector3* dptr = dirs.ptr();
+    for (int64_t i = 0; i < n; ++i) {
+        core_.set_clip_dir(bptr[i], to_vec3(dptr[i]));
+    }
+}
+
 void XPBDPoseRig::clear_clip_dir(int32_t bone) {
     core_.clear_clip_dir(bone);
 }
@@ -195,6 +216,10 @@ void XPBDPoseRig::set_clip_weight(int32_t group_id, float weight) {
     core_.set_clip_weight(group_id, weight);
 }
 
+void XPBDPoseRig::set_clip_weights_bulk(const godot::PackedFloat32Array& weights) {
+    core_.set_clip_weights_bulk(weights.ptr(), static_cast<size_t>(weights.size()));
+}
+
 float XPBDPoseRig::get_clip_weight(int32_t group_id) const {
     return core_.get_clip_weight(group_id);
 }
@@ -203,13 +228,25 @@ void XPBDPoseRig::set_action_untwist(int32_t bone, float amount) {
     core_.set_action_untwist(bone, amount);
 }
 
-void XPBDPoseRig::sample_action_layer(const godot::Ref<XPBDPoseClip>& clip, float time, float yaw) {
+void XPBDPoseRig::sample_action_layer(const godot::Ref<XPBDPoseClip>& clip, float frame, float yaw) {
     if (!clip.is_valid()) return;
-    core_.sample_action_layer(clip->core(), time, yaw);
+    core_.sample_action_layer(clip->core(), frame, yaw);
 }
 
 void XPBDPoseRig::set_action(int32_t bone, const godot::Quaternion& q) {
     core_.set_action(bone, to_quat(q));
+}
+
+void XPBDPoseRig::set_actions_bulk(const godot::PackedInt32Array& bones, const godot::Array& quats) {
+    const int64_t n = std::min(bones.size(), quats.size());
+    const int32_t* bptr = bones.ptr();
+    for (int64_t i = 0; i < n; ++i) {
+        core_.set_action(bptr[i], to_quat(godot::Quaternion(quats[i])));
+    }
+}
+
+void XPBDPoseRig::clear_action(int32_t bone) {
+    core_.clear_action(bone);
 }
 
 void XPBDPoseRig::push_action_prev() {
@@ -218,6 +255,10 @@ void XPBDPoseRig::push_action_prev() {
 
 void XPBDPoseRig::clear_action_layer() {
     core_.clear_action_layer();
+}
+
+void XPBDPoseRig::clear_action_prev() {
+    core_.clear_action_prev();
 }
 
 void XPBDPoseRig::set_action_group(int32_t group_id, bool enabled) {
@@ -279,6 +320,22 @@ void XPBDPoseRig::write_skeleton() {
         }
         has_written_[i] = 1;
     }
+}
+
+void XPBDPoseRig::write_bone(int32_t bone) {
+    if (bone < 0 || bone >= core_.bone_count()) return;
+    core_.recompute_bone_local(bone);
+    godot::Skeleton3D* skel = resolve_skeleton();
+    if (!skel) return;
+    const Quat loc = core_.get_local(bone);
+    skel->set_bone_pose_rotation(bone, to_godot_quat(loc));
+    last_written_local_[bone] = loc;
+    if (core_.get_parent(bone) < 0) {
+        const Vec3 p = core_.get_pos(bone);
+        skel->set_bone_pose_position(bone, to_godot_vec3(p));
+        last_written_pos_[bone] = p;
+    }
+    has_written_[bone] = 1;
 }
 
 void XPBDPoseRig::solve(float dt) {
@@ -385,12 +442,49 @@ godot::Vector3 XPBDPoseRig::get_pos(int32_t bone) const {
     return to_godot_vec3(core_.get_pos(bone));
 }
 
+godot::Quaternion XPBDPoseRig::get_rot(int32_t bone) const {
+    return to_godot_quat(core_.get_tot(bone));
+}
+
 godot::Quaternion XPBDPoseRig::get_tot(int32_t bone) const {
     return to_godot_quat(core_.get_tot(bone));
 }
 
 godot::Quaternion XPBDPoseRig::get_local(int32_t bone) const {
     return to_godot_quat(core_.get_local(bone));
+}
+
+void XPBDPoseRig::set_pos(int32_t bone, const godot::Vector3& pos) {
+    core_.set_pos(bone, to_vec3(pos));
+}
+
+void XPBDPoseRig::set_rot(int32_t bone, const godot::Quaternion& q) {
+    core_.set_rot(bone, to_quat(q));
+}
+
+godot::PackedVector3Array XPBDPoseRig::get_positions() const {
+    const auto& src = core_.positions();
+    godot::PackedVector3Array out;
+    out.resize(static_cast<int64_t>(src.size()));
+    godot::Vector3* dst = out.ptrw();
+    for (size_t i = 0; i < src.size(); ++i) {
+        dst[i] = godot::Vector3(src[i].x, src[i].y, src[i].z);
+    }
+    return out;
+}
+
+godot::PackedFloat32Array XPBDPoseRig::get_rotations() const {
+    const auto& src = core_.totals();
+    godot::PackedFloat32Array out;
+    out.resize(static_cast<int64_t>(src.size() * 4u));
+    float* dst = out.ptrw();
+    for (size_t i = 0; i < src.size(); ++i) {
+        dst[i * 4u + 0u] = src[i].x;
+        dst[i * 4u + 1u] = src[i].y;
+        dst[i * 4u + 2u] = src[i].z;
+        dst[i * 4u + 3u] = src[i].w;
+    }
+    return out;
 }
 
 void XPBDPoseRig::_bind_methods() {
@@ -400,8 +494,10 @@ void XPBDPoseRig::_bind_methods() {
     BIND_CONSTANT(LEG_ARC);
 
     // Setup
+    ClassDB::bind_method(D_METHOD("capture", "skeleton"), &XPBDPoseRig::capture);
     ClassDB::bind_method(D_METHOD("init_from_skeleton", "skeleton"), &XPBDPoseRig::init_from_skeleton);
     ClassDB::bind_method(D_METHOD("set_rest_dir", "bone", "dir"), &XPBDPoseRig::set_rest_dir);
+    ClassDB::bind_method(D_METHOD("get_rest_dir", "bone"), &XPBDPoseRig::get_rest_dir);
     ClassDB::bind_method(D_METHOD("set_rest_across", "bone", "across"), &XPBDPoseRig::set_rest_across);
     ClassDB::bind_method(D_METHOD("set_group", "bone", "group_id"), &XPBDPoseRig::set_group);
     ClassDB::bind_method(D_METHOD("add_leg", "hip", "knee", "foot", "style", "pole"), &XPBDPoseRig::add_leg);
@@ -411,9 +507,11 @@ void XPBDPoseRig::_bind_methods() {
     ClassDB::bind_method(D_METHOD("begin_frame"), &XPBDPoseRig::begin_frame);
     ClassDB::bind_method(D_METHOD("set_root_offset", "offset"), &XPBDPoseRig::set_root_offset);
     ClassDB::bind_method(D_METHOD("get_root_offset"), &XPBDPoseRig::get_root_offset);
+    ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "root_offset"), "set_root_offset", "get_root_offset");
     ClassDB::bind_method(D_METHOD("set_own", "bone", "q"), &XPBDPoseRig::set_own);
     ClassDB::bind_method(D_METHOD("get_own", "bone"), &XPBDPoseRig::get_own);
-    ClassDB::bind_method(D_METHOD("turn", "bone", "axis", "angle"), &XPBDPoseRig::turn);
+    ClassDB::bind_method(D_METHOD("turn", "bone", "q"), &XPBDPoseRig::turn);
+    ClassDB::bind_method(D_METHOD("turn_axis", "bone", "axis", "angle"), &XPBDPoseRig::turn_axis);
     ClassDB::bind_method(D_METHOD("set_abs", "bone", "q"), &XPBDPoseRig::set_abs);
     ClassDB::bind_method(D_METHOD("clear_abs", "bone"), &XPBDPoseRig::clear_abs);
     ClassDB::bind_method(D_METHOD("has_abs", "bone"), &XPBDPoseRig::has_abs);
@@ -457,7 +555,7 @@ void XPBDPoseRig::_bind_methods() {
 
     // Clip layer
     ClassDB::bind_method(
-        D_METHOD("sample_clip_layer", "clip", "time", "loop", "yaw", "yaw_groups", "prev_clip", "prev_mix", "prev_yaw"),
+        D_METHOD("sample_clip_layer", "clip", "frame", "loop", "yaw", "yaw_groups", "prev_clip", "prev_mix", "prev_yaw"),
         &XPBDPoseRig::sample_clip_layer,
         DEFVAL(Ref<XPBDPoseClip>()),
         DEFVAL(0.0f),
@@ -465,33 +563,44 @@ void XPBDPoseRig::_bind_methods() {
     );
     ClassDB::bind_method(D_METHOD("get_clip_dir", "bone"), &XPBDPoseRig::get_clip_dir);
     ClassDB::bind_method(D_METHOD("set_clip_dir", "bone", "dir"), &XPBDPoseRig::set_clip_dir);
+    ClassDB::bind_method(D_METHOD("set_clip_dirs_bulk", "bones", "dirs"), &XPBDPoseRig::set_clip_dirs_bulk);
     ClassDB::bind_method(D_METHOD("clear_clip_dir", "bone"), &XPBDPoseRig::clear_clip_dir);
     ClassDB::bind_method(D_METHOD("clear_clip_layer"), &XPBDPoseRig::clear_clip_layer);
     ClassDB::bind_method(D_METHOD("set_clip_weight", "group_id", "weight"), &XPBDPoseRig::set_clip_weight);
+    ClassDB::bind_method(D_METHOD("set_clip_weights_bulk", "weights"), &XPBDPoseRig::set_clip_weights_bulk);
     ClassDB::bind_method(D_METHOD("get_clip_weight", "group_id"), &XPBDPoseRig::get_clip_weight);
 
     // Action layer
     ClassDB::bind_method(D_METHOD("set_action_untwist", "bone", "amount"), &XPBDPoseRig::set_action_untwist);
-    ClassDB::bind_method(D_METHOD("sample_action_layer", "clip", "time", "yaw"), &XPBDPoseRig::sample_action_layer);
+    ClassDB::bind_method(D_METHOD("sample_action_layer", "clip", "frame", "yaw"), &XPBDPoseRig::sample_action_layer);
     ClassDB::bind_method(D_METHOD("set_action", "bone", "q"), &XPBDPoseRig::set_action);
+    ClassDB::bind_method(D_METHOD("set_actions_bulk", "bones", "quats"), &XPBDPoseRig::set_actions_bulk);
+    ClassDB::bind_method(D_METHOD("clear_action", "bone"), &XPBDPoseRig::clear_action);
     ClassDB::bind_method(D_METHOD("push_action_prev"), &XPBDPoseRig::push_action_prev);
     ClassDB::bind_method(D_METHOD("clear_action_layer"), &XPBDPoseRig::clear_action_layer);
+    ClassDB::bind_method(D_METHOD("clear_action_prev"), &XPBDPoseRig::clear_action_prev);
     ClassDB::bind_method(D_METHOD("set_action_group", "group_id", "enabled"), &XPBDPoseRig::set_action_group);
     ClassDB::bind_method(D_METHOD("get_action_group", "group_id"), &XPBDPoseRig::get_action_group);
 
     // Solve & write
     ClassDB::bind_method(D_METHOD("compute", "dt"), &XPBDPoseRig::compute);
     ClassDB::bind_method(D_METHOD("write_skeleton"), &XPBDPoseRig::write_skeleton);
+    ClassDB::bind_method(D_METHOD("write_bone", "bone"), &XPBDPoseRig::write_bone);
     ClassDB::bind_method(D_METHOD("solve", "dt"), &XPBDPoseRig::solve);
 
     // Ground correction
     ClassDB::bind_method(D_METHOD("ground_legs_to", "body_shift", "goals", "normals", "tilts"), &XPBDPoseRig::ground_legs_to);
     ClassDB::bind_method(D_METHOD("ground_legs", "body_shift", "foot_shifts", "normals", "tilts"), &XPBDPoseRig::ground_legs);
 
-    // Outputs
+    // Outputs & post-solve overrides
     ClassDB::bind_method(D_METHOD("get_pos", "bone"), &XPBDPoseRig::get_pos);
+    ClassDB::bind_method(D_METHOD("get_rot", "bone"), &XPBDPoseRig::get_rot);
     ClassDB::bind_method(D_METHOD("get_tot", "bone"), &XPBDPoseRig::get_tot);
     ClassDB::bind_method(D_METHOD("get_local", "bone"), &XPBDPoseRig::get_local);
+    ClassDB::bind_method(D_METHOD("set_pos", "bone", "pos"), &XPBDPoseRig::set_pos);
+    ClassDB::bind_method(D_METHOD("set_rot", "bone", "q"), &XPBDPoseRig::set_rot);
+    ClassDB::bind_method(D_METHOD("get_positions"), &XPBDPoseRig::get_positions);
+    ClassDB::bind_method(D_METHOD("get_rotations"), &XPBDPoseRig::get_rotations);
     ClassDB::bind_method(D_METHOD("get_bone_count"), &XPBDPoseRig::get_bone_count);
     ClassDB::bind_method(D_METHOD("get_leg_count"), &XPBDPoseRig::get_leg_count);
 }

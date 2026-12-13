@@ -23,8 +23,8 @@ public:
     int32_t get_frame_count() const;
     float get_fps() const;
     bool has_track(const godot::StringName& name) const;
-    godot::Vector3 sample_track(const godot::StringName& name, float time, bool loop = false) const;
-    godot::Vector3 sample_root(float time, bool loop = true) const;
+    godot::Vector3 sample_track(const godot::StringName& name, float frame, bool loop = false) const;
+    godot::Vector3 sample_root(float frame, bool loop = true) const;
     godot::PackedStringArray get_bone_names() const;
 
     const PoseClipData& core() const { return core_; }

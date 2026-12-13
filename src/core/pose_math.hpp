@@ -163,10 +163,7 @@ inline Quat pose_arc(const Vec3& a_in, const Vec3& b_in) {
     const Vec3 b = b_in * (1.0f / std::sqrt(lb2));
     const float d = a.dot(b);
     if (d < -0.9995f) {
-        Vec3 axis = (std::abs(a.x) < 0.9f) ? Vec3{1.0f, 0.0f, 0.0f} : Vec3{0.0f, 1.0f, 0.0f};
-        // Orthogonalize axis to `a` (matches Godot's antiparallel shortest-arc plane cleanly)
-        Vec3 ortho = axis - a * a.dot(axis);
-        if (ortho.length_sq() > 1e-8f) axis = ortho.normalized();
+        const Vec3 axis = (std::abs(a.x) < 0.9f) ? Vec3{1.0f, 0.0f, 0.0f} : Vec3{0.0f, 1.0f, 0.0f};
         return pose_quat_from_axis_angle(axis, kPosePi);
     }
     const Vec3 c = a.cross(b);

@@ -11,7 +11,9 @@ namespace xpbd {
 namespace {
 
 JobSystem& pose_job_system() {
-    static JobSystem s_pool(JobSystem::recommended_steamdeck_threads());
+    const uint32_t hw = std::thread::hardware_concurrency();
+    const uint32_t target = (hw > 2u) ? (hw - 2u) : 1u;
+    static JobSystem s_pool(target);
     return s_pool;
 }
 

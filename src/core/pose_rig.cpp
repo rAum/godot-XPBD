@@ -18,14 +18,14 @@ inline bool valid_group(int32_t group_id) {
 
 inline Vec3 reached_point(const Vec3& hip, const Vec3& target, float l1, float l2) {
     const Vec3 to = target - hip;
-    const float len = to.length();
-    if (len < 1e-6f) return target;
+    const float d = to.length();
+    if (d < 1e-5f) return target;
     const float min_d = std::abs(l1 - l2) + 0.001f;
     const float max_d = l1 + l2 - 0.001f;
-    const float d = std::clamp(len, min_d, max_d);
-    return hip + to * (d / len);
+    return hip + to * (std::clamp(d, min_d, max_d) / d);
 }
 
+// Exact match to FootGround.knee_for (foot_ground.gd lines 230-237)
 inline Vec3 knee_for_ground(const Vec3& hip,
                             const Vec3& old_knee,
                             const Vec3& goal,
@@ -33,33 +33,23 @@ inline Vec3 knee_for_ground(const Vec3& hip,
                             float l2,
                             const Vec3& fallback_pole) {
     const Vec3 to = goal - hip;
-    const float min_d = std::abs(l1 - l2) + 0.001f;
-    const float max_d = l1 + l2 - 0.001f;
-    const float len = to.length();
-    const float d = std::clamp(len, min_d, max_d);
-    const Vec3 dir = (len > 1e-6f) ? (to * (1.0f / len)) : Vec3{0.0f, -1.0f, 0.0f};
-
-    // Preserve the current knee bend plane when well-defined; fall back to configured pole.
-    const Vec3 cur = old_knee - hip;
-    Vec3 pole = cur - dir * cur.dot(dir);
-    if (pole.length_sq() < 1e-6f) {
-        pole = fallback_pole - dir * fallback_pole.dot(dir);
-    }
-    if (pole.length_sq() < 1e-6f) {
-        pole = (std::abs(dir.x) < 0.9f) ? Vec3{1.0f, 0.0f, 0.0f} : Vec3{0.0f, 0.0f, 1.0f};
-        pole = pole - dir * pole.dot(dir);
-    }
-    pole = pole.normalized();
-
-    const float ca = std::clamp((l1 * l1 + d * d - l2 * l2) / std::max(2.0f * l1 * d, 1e-6f), -1.0f, 1.0f);
-    const float sa = std::sqrt(std::max(0.0f, 1.0f - ca * ca));
-    return hip + dir * (l1 * ca) + pole * (l1 * sa);
+    const float d = std::max(to.length(), 1e-5f);
+    const Vec3 dir = to * (1.0f / d);
+    Vec3 bend = (old_knee - hip) + fallback_pole * 0.001f;
+    bend = (bend - dir * bend.dot(dir)).normalized();
+    const float a = (l1 * l1 + d * d - l2 * l2) / (2.0f * d);
+    return hip + dir * a + bend * std::sqrt(std::max(l1 * l1 - a * a, 0.0f));
 }
 
+// Exact match to FootGround.tilt (foot_ground.gd lines 211-215, MAX_TILT = 32 deg)
 inline Quat foot_tilt_quat(const Vec3& normal, float amount) {
-    if (amount <= 1e-6f || normal.length_sq() < 1e-6f) return Quat{};
-    const Quat full = pose_arc(Vec3{0.0f, 1.0f, 0.0f}, normal.normalized());
-    return pose_slerp_identity(full, std::clamp(amount, 0.0f, 1.0f));
+    if (amount <= 0.0f || normal.length_sq() < 1e-8f) return Quat{};
+    const Vec3 nn = normal.normalized();
+    const float angle = std::acos(std::clamp(nn.y, -1.0f, 1.0f));
+    if (angle < 0.002f) return Quat{};
+    constexpr float kMaxTilt = 32.0f * (kPosePi / 180.0f);
+    const float w = std::min(kMaxTilt / angle, 1.0f) * amount;
+    return pose_slerp_identity(pose_arc(Vec3{0.0f, 1.0f, 0.0f}, nn), w);
 }
 
 } // namespace
@@ -100,7 +90,27 @@ void PoseRigCore::init_from_rest(const std::vector<int32_t>& parents,
         }
     }
 
+    // Capture rest_dir via spec 5.1 aim-child rule:
+    // first child whose origin differs from parent's by > 0.001, else inherit parent, else UP.
+    std::vector<int32_t> aim_child(bone_count_, -1);
+    for (uint32_t i = 0; i < bone_count_; ++i) {
+        const int32_t p = parent_[i];
+        if (p >= 0 && static_cast<uint32_t>(p) < bone_count_ && aim_child[p] < 0) {
+            if ((rest_o_[i] - rest_o_[p]).length_sq() > 1e-6f) {
+                aim_child[p] = static_cast<int32_t>(i);
+            }
+        }
+    }
     rest_dir_.assign(bone_count_, Vec3{0.0f, 1.0f, 0.0f});
+    for (uint32_t i = 0; i < bone_count_; ++i) {
+        if (aim_child[i] >= 0) {
+            rest_dir_[i] = (rest_o_[aim_child[i]] - rest_o_[i]).normalized();
+        } else if (parent_[i] >= 0 && static_cast<uint32_t>(parent_[i]) < bone_count_) {
+            rest_dir_[i] = rest_dir_[parent_[i]];
+        } else {
+            rest_dir_[i] = Vec3{0.0f, 1.0f, 0.0f};
+        }
+    }
     rest_across_.assign(bone_count_, Vec3{1.0f, 0.0f, 0.0f});
     has_rest_across_.assign(bone_count_, 0);
     inv_rest_frame_.assign(bone_count_, Mat3::identity());
@@ -274,7 +284,12 @@ Quat PoseRigCore::get_own(int32_t bone) const {
     return own_[bone];
 }
 
-void PoseRigCore::turn(int32_t bone, const Vec3& axis, float angle) {
+void PoseRigCore::turn(int32_t bone, const Quat& q) {
+    if (!valid_bone(bone, bone_count_)) return;
+    own_[bone] = q * own_[bone];
+}
+
+void PoseRigCore::turn_axis(int32_t bone, const Vec3& axis, float angle) {
     if (!valid_bone(bone, bone_count_)) return;
     own_[bone] = pose_quat_from_axis_angle(axis.normalized(), angle) * own_[bone];
 }
@@ -367,7 +382,7 @@ void PoseRigCore::set_severed(int32_t bone, bool severed) {
 // -----------------------------------------------------------------------------
 
 void PoseRigCore::sample_clip_layer(const PoseClipData& clip,
-                                    float time,
+                                    float frame,
                                     bool loop,
                                     float yaw,
                                     uint32_t yaw_groups,
@@ -381,7 +396,7 @@ void PoseRigCore::sample_clip_layer(const PoseClipData& clip,
 
     uint32_t i0 = 0, i1 = 0;
     float frac = 0.0f;
-    clip.compute_frame_indices(time, loop, i0, i1, frac);
+    clip.compute_frame_indices(frame, loop, i0, i1, frac);
 
     const Vec3* row0 = clip.bone_frame_ptr(i0);
     const Vec3* row1 = clip.bone_frame_ptr(i1);
@@ -410,7 +425,10 @@ void PoseRigCore::sample_clip_layer(const PoseClipData& clip,
     uint32_t p0 = i0, p1 = i1;
     float pfrac = frac;
     if (prev_clip->frame_count() != clip.frame_count()) {
-        const float phase = (static_cast<float>(i0) + frac) / static_cast<float>(clip.frame_count());
+        const float denom = loop
+            ? static_cast<float>(clip.frame_count())
+            : static_cast<float>(std::max<uint32_t>(1u, clip.frame_count() - 1u));
+        const float phase = (static_cast<float>(i0) + frac) / denom;
         prev_clip->compute_phase_indices(phase, loop, p0, p1, pfrac);
     }
 
@@ -456,6 +474,18 @@ void PoseRigCore::set_clip_dir(int32_t bone, const Vec3& dir) {
     has_any_clip_ = true;
 }
 
+void PoseRigCore::set_clip_dirs_bulk(const int32_t* bones, const Vec3* dirs, size_t count) {
+    if (!bones || !dirs) return;
+    for (size_t i = 0; i < count; ++i) {
+        const int32_t b = bones[i];
+        if (valid_bone(b, bone_count_)) {
+            clip_dir_[b] = dirs[i].normalized();
+            has_clip_dir_[b] = 1;
+            has_any_clip_ = true;
+        }
+    }
+}
+
 void PoseRigCore::clear_clip_dir(int32_t bone) {
     if (!valid_bone(bone, bone_count_)) return;
     has_clip_dir_[bone] = 0;
@@ -473,6 +503,14 @@ void PoseRigCore::set_clip_weight(int32_t group_id, float weight) {
     clip_weight_[group_id] = weight;
 }
 
+void PoseRigCore::set_clip_weights_bulk(const float* weights, size_t count) {
+    if (!weights) return;
+    const size_t n = std::min<size_t>(count, MAX_GROUPS);
+    for (size_t i = 0; i < n; ++i) {
+        clip_weight_[i] = weights[i];
+    }
+}
+
 float PoseRigCore::get_clip_weight(int32_t group_id) const {
     if (!valid_group(group_id)) return 0.0f;
     return clip_weight_[group_id];
@@ -487,7 +525,7 @@ void PoseRigCore::set_action_untwist(int32_t bone, float amount) {
     untwist_[bone] = amount;
 }
 
-void PoseRigCore::sample_action_layer(const PoseClipData& clip, float time, float yaw) {
+void PoseRigCore::sample_action_layer(const PoseClipData& clip, float frame, float yaw) {
     if (clip.frame_count() == 0 || bone_count_ == 0) return;
 
     const ClipBinding& binding = get_or_bind_clip(clip);
@@ -495,7 +533,7 @@ void PoseRigCore::sample_action_layer(const PoseClipData& clip, float time, floa
 
     uint32_t i0 = 0, i1 = 0;
     float frac = 0.0f;
-    clip.compute_frame_indices(time, /*loop=*/false, i0, i1, frac);
+    clip.compute_frame_indices(frame, /*loop=*/false, i0, i1, frac);
 
     const Vec3* dir0 = clip.bone_frame_ptr(i0);
     const Vec3* dir1 = clip.bone_frame_ptr(i1);
@@ -548,6 +586,23 @@ void PoseRigCore::set_action(int32_t bone, const Quat& q) {
     has_any_action_ = true;
 }
 
+void PoseRigCore::set_actions_bulk(const int32_t* bones, const Quat* quats, size_t count) {
+    if (!bones || !quats) return;
+    for (size_t i = 0; i < count; ++i) {
+        const int32_t b = bones[i];
+        if (valid_bone(b, bone_count_)) {
+            action_[b] = quats[i];
+            has_action_[b] = 1;
+            has_any_action_ = true;
+        }
+    }
+}
+
+void PoseRigCore::clear_action(int32_t bone) {
+    if (!valid_bone(bone, bone_count_)) return;
+    has_action_[bone] = 0;
+}
+
 void PoseRigCore::push_action_prev() {
     if (bone_count_ == 0) return;
     std::memcpy(action_prev_.data(), action_.data(), bone_count_ * sizeof(Quat));
@@ -557,9 +612,14 @@ void PoseRigCore::push_action_prev() {
 void PoseRigCore::clear_action_layer() {
     if (bone_count_ > 0) {
         std::memset(has_action_.data(), 0, bone_count_);
-        std::memset(has_action_prev_.data(), 0, bone_count_);
     }
     has_any_action_ = false;
+}
+
+void PoseRigCore::clear_action_prev() {
+    if (bone_count_ > 0) {
+        std::memset(has_action_prev_.data(), 0, bone_count_);
+    }
 }
 
 void PoseRigCore::set_action_group(int32_t group_id, bool enabled) {
@@ -924,9 +984,24 @@ Quat PoseRigCore::get_local(int32_t bone) const {
     return local_[bone];
 }
 
+Vec3 PoseRigCore::get_rest_dir(int32_t bone) const {
+    if (!valid_bone(bone, bone_count_)) return {0.0f, 1.0f, 0.0f};
+    return rest_dir_[bone];
+}
+
 int32_t PoseRigCore::get_parent(int32_t bone) const {
     if (!valid_bone(bone, bone_count_)) return -1;
     return parent_[bone];
+}
+
+void PoseRigCore::set_pos(int32_t bone, const Vec3& pos) {
+    if (!valid_bone(bone, bone_count_)) return;
+    pos_[bone] = pos;
+}
+
+void PoseRigCore::set_rot(int32_t bone, const Quat& q) {
+    if (!valid_bone(bone, bone_count_)) return;
+    tot_[bone] = q;
 }
 
 } // namespace xpbd

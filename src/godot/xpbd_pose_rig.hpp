@@ -28,8 +28,10 @@ public:
     ~XPBDPoseRig() override = default;
 
     // --- Setup ---
+    void capture(godot::Skeleton3D* skeleton);
     void init_from_skeleton(godot::Skeleton3D* skeleton);
     void set_rest_dir(int32_t bone, const godot::Vector3& dir);
+    godot::Vector3 get_rest_dir(int32_t bone) const;
     void set_rest_across(int32_t bone, const godot::Vector3& across);
     void set_group(int32_t bone, int32_t group_id);
     int32_t add_leg(int32_t hip, int32_t knee, int32_t foot, int32_t style, const godot::Vector3& pole);
@@ -42,7 +44,8 @@ public:
 
     void set_own(int32_t bone, const godot::Quaternion& q);
     godot::Quaternion get_own(int32_t bone) const;
-    void turn(int32_t bone, const godot::Vector3& axis, float angle);
+    void turn(int32_t bone, const godot::Quaternion& q);
+    void turn_axis(int32_t bone, const godot::Vector3& axis, float angle);
 
     void set_abs(int32_t bone, const godot::Quaternion& q);
     void clear_abs(int32_t bone);
@@ -83,7 +86,7 @@ public:
 
     // --- Clip layer ---
     void sample_clip_layer(const godot::Ref<XPBDPoseClip>& clip,
-                           float time,
+                           float frame,
                            bool loop,
                            float yaw,
                            int32_t yaw_groups,
@@ -92,23 +95,29 @@ public:
                            float prev_yaw = 0.0f);
     godot::Vector3 get_clip_dir(int32_t bone) const;
     void set_clip_dir(int32_t bone, const godot::Vector3& dir);
+    void set_clip_dirs_bulk(const godot::PackedInt32Array& bones, const godot::PackedVector3Array& dirs);
     void clear_clip_dir(int32_t bone);
     void clear_clip_layer();
     void set_clip_weight(int32_t group_id, float weight);
+    void set_clip_weights_bulk(const godot::PackedFloat32Array& weights);
     float get_clip_weight(int32_t group_id) const;
 
     // --- Action layer ---
     void set_action_untwist(int32_t bone, float amount);
-    void sample_action_layer(const godot::Ref<XPBDPoseClip>& clip, float time, float yaw);
+    void sample_action_layer(const godot::Ref<XPBDPoseClip>& clip, float frame, float yaw);
     void set_action(int32_t bone, const godot::Quaternion& q);
+    void set_actions_bulk(const godot::PackedInt32Array& bones, const godot::Array& quats);
+    void clear_action(int32_t bone);
     void push_action_prev();
     void clear_action_layer();
+    void clear_action_prev();
     void set_action_group(int32_t group_id, bool enabled);
     bool get_action_group(int32_t group_id) const;
 
     // --- Solve & write ---
     void compute(float dt);
     void write_skeleton();
+    void write_bone(int32_t bone);
     void solve(float dt);
 
     // --- Phase 2: Ground correction ---
@@ -121,10 +130,15 @@ public:
                      const godot::PackedVector3Array& normals,
                      const godot::PackedFloat32Array& tilts);
 
-    // --- Outputs ---
+    // --- Outputs & post-solve overrides ---
     godot::Vector3 get_pos(int32_t bone) const;
+    godot::Quaternion get_rot(int32_t bone) const;
     godot::Quaternion get_tot(int32_t bone) const;
     godot::Quaternion get_local(int32_t bone) const;
+    void set_pos(int32_t bone, const godot::Vector3& pos);
+    void set_rot(int32_t bone, const godot::Quaternion& q);
+    godot::PackedVector3Array get_positions() const;
+    godot::PackedFloat32Array get_rotations() const;
     int32_t get_bone_count() const { return core_.bone_count(); }
     int32_t get_leg_count() const { return core_.leg_count(); }
 
@@ -141,8 +155,9 @@ private:
     PoseRigCore core_;
     uint64_t skeleton_id_ = 0;
 
-    // Dirty-bone write skip cache (default 1e-6 rad; 0 disables skipping)
-    float write_epsilon_ = 1e-6f;
+    // Dirty-bone write skip cache (default 0.0 = always write every bone, avoiding stale poses
+    // if external code modifies a bone between solves; opt-in by setting > 0.0).
+    float write_epsilon_ = 0.0f;
     std::vector<Quat> last_written_local_;
     std::vector<Vec3> last_written_pos_;
     std::vector<uint8_t> has_written_;

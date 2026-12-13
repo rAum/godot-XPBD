@@ -233,20 +233,39 @@ void test_clip_sampling() {
     CHECK(clip.has_track("sword.dir"));
     CHECK(!clip.has_track("missing"));
 
-    // Looping wraps cleanly
+    // Looping wraps cleanly (frame-based per spec 4.1)
     const Vec3 r0 = clip.sample_root(0.0f, true);
-    const Vec3 r1 = clip.sample_root(1.0f, true); // 1.0s * 30fps = frame 30 == frame 0
+    const Vec3 r1 = clip.sample_root(30.0f, true); // frame 30 wraps to frame 0
     CHECK(near_v3(r0, r1, 1e-5f));
 
-    // Clamping holds last frame past end
-    const Vec3 b_end = clip.sample_track("blade", 29.0f / 30.0f, false);
-    const Vec3 b_past = clip.sample_track("blade", 5.0f, false);
+    // Clamping holds last frame past end & sample_track normalizes output
+    const Vec3 b_end = clip.sample_track("blade", 29.0f, false);
+    const Vec3 b_past = clip.sample_track("blade", 150.0f, false);
     CHECK(near_v3(b_end, b_past, 1e-5f));
+    CHECK(near_f(b_end.length(), 1.0f, 1e-5f));
 
-    // Negative time wraps cleanly in loop mode
-    const Vec3 r_neg = clip.sample_root(-1.0f / 30.0f, true);
-    const Vec3 r_29 = clip.sample_root(29.0f / 30.0f, true);
+    // Negative frame wraps cleanly in loop mode
+    const Vec3 r_neg = clip.sample_root(-1.0f, true);
+    const Vec3 r_29 = clip.sample_root(29.0f, true);
     CHECK(near_v3(r_neg, r_29, 1e-5f));
+
+    // Non-looping cross-length clip blending hits exact endpoint (frame / (N - 1))
+    PoseRigCore rig;
+    rig.init_from_rest({-1, 0}, {{0, 0, 0}, {0, 1, 0}}, {Quat{}, Quat{}}, {"hips", "spine"});
+    // Verify aim-child rest_dir auto-capture: hips -> spine = (0,1,0), leaf spine inherits (0,1,0)
+    CHECK(near_v3(rig.get_rest_dir(0), {0.0f, 1.0f, 0.0f}, 1e-5f));
+    CHECK(near_v3(rig.get_rest_dir(1), {0.0f, 1.0f, 0.0f}, 1e-5f));
+
+    PoseClipData c10, c20;
+    c10.reset(30.0f, 10);
+    c20.reset(30.0f, 20);
+    std::vector<Vec3> d10(10, Vec3{0, 1, 0}), d20(20, Vec3{0, 1, 0});
+    d10[9] = Vec3{1, 0, 0};
+    d20[19] = Vec3{0, 0, 1};
+    c10.add_bone_track("spine", d10); c10.finalize();
+    c20.add_bone_track("spine", d20); c20.finalize();
+    rig.sample_clip_layer(c10, 9.0f, false, 0.0f, 0u, &c20, 0.5f, 0.0f);
+    CHECK(near_v3(rig.get_clip_dir(1), Vec3{1.0f, 0.0f, 1.0f}.normalized(), 1e-5f));
 }
 
 void test_human_300_frames_and_carries() {
@@ -278,22 +297,23 @@ void test_human_300_frames_and_carries() {
 
     for (int frame = 0; frame < 300; ++frame) {
         const float t = float(frame) * dt;
+        const float clip_f = t * walk.fps();
         rig.begin_frame();
-        rig.set_root_offset(walk.sample_root(t, true));
-        rig.turn(1, {0.0f, 1.0f, 0.0f}, 0.25f * std::sin(t * 2.0f));
-        rig.turn(4, {0.0f, 1.0f, 0.0f}, 0.4f * std::cos(t * 1.5f));
+        rig.set_root_offset(walk.sample_root(clip_f, true));
+        rig.turn_axis(1, {0.0f, 1.0f, 0.0f}, 0.25f * std::sin(t * 2.0f));
+        rig.turn_axis(4, {0.0f, 1.0f, 0.0f}, 0.4f * std::cos(t * 1.5f));
 
         rig.ik_weight = 1.0f;
         rig.leg_twist = 0.12f * std::sin(t);
         rig.set_leg_target(0, {-0.12f, 0.05f, 0.18f * std::sin(t * 4.0f)});
         rig.set_leg_target(1, {0.12f, 0.05f, -0.18f * std::sin(t * 4.0f)});
 
-        rig.sample_clip_layer(walk, t, true, 0.2f * std::sin(t), 0x1Fu, &run, 0.35f, -0.1f);
+        rig.sample_clip_layer(walk, clip_f, true, 0.2f * std::sin(t), 0x1Fu, &run, 0.35f, -0.1f);
 
         if (frame == 100) {
             // Sudden state change + body handover: must remain continuous on frame 100!
             rig.body_handover();
-            rig.turn(2, {1.0f, 0.0f, 0.0f}, 0.9f);
+            rig.turn(2, pose_quat_from_axis_angle({1.0f, 0.0f, 0.0f}, 0.9f));
         }
         if (frame == 150) {
             rig.leg_handover(0);
@@ -303,11 +323,15 @@ void test_human_300_frames_and_carries() {
             rig.action_weight = 0.85f;
             if (frame == 145) {
                 rig.push_action_prev();
+                rig.clear_action_layer(); // must preserve action_prev!
                 rig.action_fade = 0.6f;
             } else {
                 rig.action_fade = std::max(0.0f, rig.action_fade - dt * 4.0f);
             }
-            rig.sample_action_layer(slash, float(frame - 120) * dt, 0.3f);
+            rig.sample_action_layer(slash, float(frame - 120) * dt * slash.fps(), 0.3f);
+            if (frame == 155) {
+                rig.clear_action(4); // drop single bone from action layer
+            }
         } else {
             rig.action_weight = 0.0f;
         }

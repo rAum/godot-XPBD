@@ -42,10 +42,10 @@ public:
     void add_extra_track(const std::string& track_name, const std::vector<Vec3>& samples);
     void finalize();
 
-    // Compute frame indices (i0, i1) and interpolation factor frac in [0, 1].
-    void compute_frame_indices(float time, bool loop, uint32_t& i0, uint32_t& i1, float& frac) const;
+    // Compute frame indices (i0, i1) and interpolation factor frac in [0, 1] from a frame index (spec 4.1).
+    void compute_frame_indices(float frame, bool loop, uint32_t& i0, uint32_t& i1, float& frac) const;
 
-    // Compute frame indices from a normalized phase in [0, 1) (for cross-length clip blending).
+    // Compute frame indices from a normalized phase in [0, 1] (for cross-length clip blending).
     void compute_phase_indices(float phase01, bool loop, uint32_t& i0, uint32_t& i1, float& frac) const;
 
     // Raw frame row pointers (valid after finalize(); frame < frame_count_).
@@ -57,14 +57,14 @@ public:
         return across_dirs_.data() + static_cast<size_t>(frame) * across_count_;
     }
 
-    // Sample optional root offset track at `time`. Returns {0,0,0} if clip has no root track.
-    Vec3 sample_root(float time, bool loop = true) const;
+    // Sample optional root offset track at `frame` (lerped, not normalized). Returns {0,0,0} if no root track.
+    Vec3 sample_root(float frame, bool loop = true) const;
 
-    // Query and sample arbitrary named extra Vec3 tracks (e.g. "blade", "fist", "sword.dir").
+    // Query and sample arbitrary named extra Vec3 tracks (lerped, normalized per spec 4.1).
     bool has_track(const std::string& name) const;
     int32_t find_track_index(const std::string& name) const;
-    Vec3 sample_track(const std::string& name, float time, bool loop = false) const;
-    Vec3 sample_track_by_index(int32_t track_idx, float time, bool loop = false) const;
+    Vec3 sample_track(const std::string& name, float frame, bool loop = false) const;
+    Vec3 sample_track_by_index(int32_t track_idx, float frame, bool loop = false) const;
 
 private:
     struct TempBoneTrack {

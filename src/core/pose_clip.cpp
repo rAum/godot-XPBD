@@ -107,17 +107,16 @@ void PoseClipData::finalize() {
     staging_bones_.shrink_to_fit();
 }
 
-void PoseClipData::compute_frame_indices(float time, bool loop, uint32_t& i0, uint32_t& i1, float& frac) const {
+void PoseClipData::compute_frame_indices(float frame, bool loop, uint32_t& i0, uint32_t& i1, float& frac) const {
     if (frame_count_ <= 1u) {
         i0 = 0;
         i1 = 0;
         frac = 0.0f;
         return;
     }
-    const float raw = time * fps_;
     if (loop) {
         const float fc = static_cast<float>(frame_count_);
-        float f = std::fmod(raw, fc);
+        float f = std::fmod(frame, fc);
         if (f < 0.0f) f += fc;
         const float fl = std::floor(f);
         i0 = static_cast<uint32_t>(fl) % frame_count_;
@@ -125,7 +124,7 @@ void PoseClipData::compute_frame_indices(float time, bool loop, uint32_t& i0, ui
         frac = f - fl;
     } else {
         const float max_f = static_cast<float>(frame_count_ - 1u);
-        const float f = std::clamp(raw, 0.0f, max_f);
+        const float f = std::clamp(frame, 0.0f, max_f);
         i0 = static_cast<uint32_t>(f);
         i1 = std::min(i0 + 1u, frame_count_ - 1u);
         frac = f - static_cast<float>(i0);
@@ -156,11 +155,11 @@ void PoseClipData::compute_phase_indices(float phase01, bool loop, uint32_t& i0,
     }
 }
 
-Vec3 PoseClipData::sample_root(float time, bool loop) const {
+Vec3 PoseClipData::sample_root(float frame, bool loop) const {
     if (root_offsets_.empty() || frame_count_ == 0) return {0.0f, 0.0f, 0.0f};
     uint32_t i0 = 0, i1 = 0;
     float frac = 0.0f;
-    compute_frame_indices(time, loop, i0, i1, frac);
+    compute_frame_indices(frame, loop, i0, i1, frac);
     const Vec3& a = root_offsets_[i0];
     const Vec3& b = root_offsets_[i1];
     return a + (b - a) * frac;
@@ -175,20 +174,20 @@ int32_t PoseClipData::find_track_index(const std::string& name) const {
     return (it == track_map_.end()) ? -1 : static_cast<int32_t>(it->second);
 }
 
-Vec3 PoseClipData::sample_track(const std::string& name, float time, bool loop) const {
-    return sample_track_by_index(find_track_index(name), time, loop);
+Vec3 PoseClipData::sample_track(const std::string& name, float frame, bool loop) const {
+    return sample_track_by_index(find_track_index(name), frame, loop);
 }
 
-Vec3 PoseClipData::sample_track_by_index(int32_t track_idx, float time, bool loop) const {
+Vec3 PoseClipData::sample_track_by_index(int32_t track_idx, float frame, bool loop) const {
     if (track_idx < 0 || frame_count_ == 0) return {0.0f, 0.0f, 0.0f};
     const size_t offset = static_cast<size_t>(track_idx) * frame_count_;
     if (offset + frame_count_ > extra_tracks_.size()) return {0.0f, 0.0f, 0.0f};
     uint32_t i0 = 0, i1 = 0;
     float frac = 0.0f;
-    compute_frame_indices(time, loop, i0, i1, frac);
+    compute_frame_indices(frame, loop, i0, i1, frac);
     const Vec3& a = extra_tracks_[offset + i0];
     const Vec3& b = extra_tracks_[offset + i1];
-    return a + (b - a) * frac;
+    return (a + (b - a) * frac).normalized();
 }
 
 } // namespace xpbd
