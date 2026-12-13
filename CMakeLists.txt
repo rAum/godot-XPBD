@@ -5,7 +5,7 @@ if(WIN32 AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded" CACHE STRING "Static MSVC runtime matching godot-cpp")
 endif()
 
-project(godot_xpbd_physics VERSION 0.6.0 LANGUAGES CXX)
+project(godot_xpbd_physics VERSION 0.7.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -32,6 +32,8 @@ add_library(xpbd_core STATIC
     src/core/mesh_slicer.cpp
     src/core/structural_destruction.cpp
     src/core/debris_pool.cpp
+    src/core/pose_clip.cpp
+    src/core/pose_rig.cpp
 )
 
 target_include_directories(xpbd_core PUBLIC
@@ -93,6 +95,9 @@ if(XPBD_BUILD_GDEXTENSION)
         src/godot/xpbd_jiggle_node.cpp
         src/godot/xpbd_softbody_node.cpp
         src/godot/xpbd_ragdoll_node.cpp
+        src/godot/xpbd_pose_clip.cpp
+        src/godot/xpbd_pose_rig.cpp
+        src/godot/xpbd_pose_batch.cpp
         src/godot/register_types.cpp
     )
 
@@ -152,6 +157,13 @@ if(XPBD_BUILD_TESTS)
     target_link_libraries(test_structural_destruction PRIVATE xpbd_core)
     add_test(NAME xpbd_structural_destruction_tests COMMAND test_structural_destruction)
 
+    add_executable(test_pose_core tests/test_pose_core.cpp)
+    target_link_libraries(test_pose_core PRIVATE xpbd_core)
+    add_test(NAME xpbd_pose_core_tests COMMAND test_pose_core)
+
     add_executable(bench_steamdeck tests/bench_steamdeck.cpp)
     target_link_libraries(bench_steamdeck PRIVATE xpbd_core)
+
+    add_executable(bench_pose tests/bench_pose.cpp)
+    target_link_libraries(bench_pose PRIVATE xpbd_core)
 endif()
