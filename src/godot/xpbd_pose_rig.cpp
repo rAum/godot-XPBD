@@ -278,8 +278,8 @@ void XPBDPoseRig::push_action_prev() {
     core_.push_action_prev();
 }
 
-void XPBDPoseRig::clear_action_layer() {
-    core_.clear_action_layer();
+void XPBDPoseRig::clear_action_layer(bool clear_prev) {
+    core_.clear_action_layer(clear_prev);
 }
 
 void XPBDPoseRig::clear_action_prev() {
@@ -610,7 +610,7 @@ void XPBDPoseRig::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_actions_bulk", "bones", "quats"), &XPBDPoseRig::set_actions_bulk);
     ClassDB::bind_method(D_METHOD("clear_action", "bone"), &XPBDPoseRig::clear_action);
     ClassDB::bind_method(D_METHOD("push_action_prev"), &XPBDPoseRig::push_action_prev);
-    ClassDB::bind_method(D_METHOD("clear_action_layer"), &XPBDPoseRig::clear_action_layer);
+    ClassDB::bind_method(D_METHOD("clear_action_layer", "clear_prev"), &XPBDPoseRig::clear_action_layer, DEFVAL(false));
     ClassDB::bind_method(D_METHOD("clear_action_prev"), &XPBDPoseRig::clear_action_prev);
     ClassDB::bind_method(D_METHOD("set_action_group", "group_id", "enabled"), &XPBDPoseRig::set_action_group);
     ClassDB::bind_method(D_METHOD("get_action_group", "group_id"), &XPBDPoseRig::get_action_group);

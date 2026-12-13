@@ -159,10 +159,11 @@ func _init() -> void:
 		_fail("set_rot / get_rot mismatch")
 		return
 
-	# clear_action single bone & clear_action_layer preserving action_prev
+	# clear_action single bone & clear_action_layer preserving/clearing action_prev
 	rig.push_action_prev()
 	rig.clear_action_layer()
 	rig.clear_action(1)
+	rig.clear_action_layer(true)
 	rig.clear_action_prev()
 
 	var chest_rot: Quaternion = skel.get_bone_pose_rotation(2)

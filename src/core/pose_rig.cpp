@@ -609,9 +609,12 @@ void PoseRigCore::push_action_prev() {
     std::memcpy(has_action_prev_.data(), has_action_.data(), bone_count_);
 }
 
-void PoseRigCore::clear_action_layer() {
+void PoseRigCore::clear_action_layer(bool clear_prev) {
     if (bone_count_ > 0) {
         std::memset(has_action_.data(), 0, bone_count_);
+        if (clear_prev) {
+            std::memset(has_action_prev_.data(), 0, bone_count_);
+        }
     }
     has_any_action_ = false;
 }
