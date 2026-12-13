@@ -93,6 +93,14 @@ public:
                            const godot::Ref<XPBDPoseClip>& prev_clip = godot::Ref<XPBDPoseClip>(),
                            float prev_mix = 0.0f,
                            float prev_yaw = 0.0f);
+    void sample_clip_layer_time(const godot::Ref<XPBDPoseClip>& clip,
+                                float time_sec,
+                                bool loop,
+                                float yaw,
+                                int32_t yaw_groups,
+                                const godot::Ref<XPBDPoseClip>& prev_clip = godot::Ref<XPBDPoseClip>(),
+                                float prev_mix = 0.0f,
+                                float prev_yaw = 0.0f);
     godot::Vector3 get_clip_dir(int32_t bone) const;
     void set_clip_dir(int32_t bone, const godot::Vector3& dir);
     void set_clip_dirs_bulk(const godot::PackedInt32Array& bones, const godot::PackedVector3Array& dirs);
@@ -105,6 +113,7 @@ public:
     // --- Action layer ---
     void set_action_untwist(int32_t bone, float amount);
     void sample_action_layer(const godot::Ref<XPBDPoseClip>& clip, float frame, float yaw);
+    void sample_action_layer_time(const godot::Ref<XPBDPoseClip>& clip, float time_sec, float yaw);
     void set_action(int32_t bone, const godot::Quaternion& q);
     void set_actions_bulk(const godot::PackedInt32Array& bones, const godot::Array& quats);
     void clear_action(int32_t bone);

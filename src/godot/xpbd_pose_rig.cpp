@@ -187,6 +187,26 @@ void XPBDPoseRig::sample_clip_layer(const godot::Ref<XPBDPoseClip>& clip,
                             prev_yaw);
 }
 
+void XPBDPoseRig::sample_clip_layer_time(const godot::Ref<XPBDPoseClip>& clip,
+                                         float time_sec,
+                                         bool loop,
+                                         float yaw,
+                                         int32_t yaw_groups,
+                                         const godot::Ref<XPBDPoseClip>& prev_clip,
+                                         float prev_mix,
+                                         float prev_yaw) {
+    if (!clip.is_valid()) return;
+    const PoseClipData* prev_ptr = prev_clip.is_valid() ? &prev_clip->core() : nullptr;
+    core_.sample_clip_layer_time(clip->core(),
+                                 time_sec,
+                                 loop,
+                                 yaw,
+                                 static_cast<uint32_t>(yaw_groups),
+                                 prev_ptr,
+                                 prev_mix,
+                                 prev_yaw);
+}
+
 godot::Vector3 XPBDPoseRig::get_clip_dir(int32_t bone) const {
     return to_godot_vec3(core_.get_clip_dir(bone));
 }
@@ -231,6 +251,11 @@ void XPBDPoseRig::set_action_untwist(int32_t bone, float amount) {
 void XPBDPoseRig::sample_action_layer(const godot::Ref<XPBDPoseClip>& clip, float frame, float yaw) {
     if (!clip.is_valid()) return;
     core_.sample_action_layer(clip->core(), frame, yaw);
+}
+
+void XPBDPoseRig::sample_action_layer_time(const godot::Ref<XPBDPoseClip>& clip, float time_sec, float yaw) {
+    if (!clip.is_valid()) return;
+    core_.sample_action_layer_time(clip->core(), time_sec, yaw);
 }
 
 void XPBDPoseRig::set_action(int32_t bone, const godot::Quaternion& q) {
@@ -561,6 +586,13 @@ void XPBDPoseRig::_bind_methods() {
         DEFVAL(0.0f),
         DEFVAL(0.0f)
     );
+    ClassDB::bind_method(
+        D_METHOD("sample_clip_layer_time", "clip", "time_sec", "loop", "yaw", "yaw_groups", "prev_clip", "prev_mix", "prev_yaw"),
+        &XPBDPoseRig::sample_clip_layer_time,
+        DEFVAL(Ref<XPBDPoseClip>()),
+        DEFVAL(0.0f),
+        DEFVAL(0.0f)
+    );
     ClassDB::bind_method(D_METHOD("get_clip_dir", "bone"), &XPBDPoseRig::get_clip_dir);
     ClassDB::bind_method(D_METHOD("set_clip_dir", "bone", "dir"), &XPBDPoseRig::set_clip_dir);
     ClassDB::bind_method(D_METHOD("set_clip_dirs_bulk", "bones", "dirs"), &XPBDPoseRig::set_clip_dirs_bulk);
@@ -573,6 +605,7 @@ void XPBDPoseRig::_bind_methods() {
     // Action layer
     ClassDB::bind_method(D_METHOD("set_action_untwist", "bone", "amount"), &XPBDPoseRig::set_action_untwist);
     ClassDB::bind_method(D_METHOD("sample_action_layer", "clip", "frame", "yaw"), &XPBDPoseRig::sample_action_layer);
+    ClassDB::bind_method(D_METHOD("sample_action_layer_time", "clip", "time_sec", "yaw"), &XPBDPoseRig::sample_action_layer_time);
     ClassDB::bind_method(D_METHOD("set_action", "bone", "q"), &XPBDPoseRig::set_action);
     ClassDB::bind_method(D_METHOD("set_actions_bulk", "bones", "quats"), &XPBDPoseRig::set_actions_bulk);
     ClassDB::bind_method(D_METHOD("clear_action", "bone"), &XPBDPoseRig::clear_action);

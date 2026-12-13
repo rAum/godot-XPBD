@@ -24,7 +24,9 @@ public:
     float get_fps() const;
     bool has_track(const godot::StringName& name) const;
     godot::Vector3 sample_track(const godot::StringName& name, float frame, bool loop = false) const;
+    godot::Vector3 sample_track_time(const godot::StringName& name, float time_sec, bool loop = false) const;
     godot::Vector3 sample_root(float frame, bool loop = true) const;
+    godot::Vector3 sample_root_time(float time_sec, bool loop = true) const;
     godot::PackedStringArray get_bone_names() const;
 
     const PoseClipData& core() const { return core_; }

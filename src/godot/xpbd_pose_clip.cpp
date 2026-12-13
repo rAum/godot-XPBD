@@ -185,8 +185,18 @@ godot::Vector3 XPBDPoseClip::sample_track(const godot::StringName& name, float f
     return godot::Vector3(v.x, v.y, v.z);
 }
 
+godot::Vector3 XPBDPoseClip::sample_track_time(const godot::StringName& name, float time_sec, bool loop) const {
+    const Vec3 v = core_.sample_track_time(to_std_string(godot::String(name)), time_sec, loop);
+    return godot::Vector3(v.x, v.y, v.z);
+}
+
 godot::Vector3 XPBDPoseClip::sample_root(float frame, bool loop) const {
     const Vec3 v = core_.sample_root(frame, loop);
+    return godot::Vector3(v.x, v.y, v.z);
+}
+
+godot::Vector3 XPBDPoseClip::sample_root_time(float time_sec, bool loop) const {
+    const Vec3 v = core_.sample_root_time(time_sec, loop);
     return godot::Vector3(v.x, v.y, v.z);
 }
 
@@ -206,7 +216,9 @@ void XPBDPoseClip::_bind_methods() {
     godot::ClassDB::bind_method(godot::D_METHOD("get_fps"), &XPBDPoseClip::get_fps);
     godot::ClassDB::bind_method(godot::D_METHOD("has_track", "name"), &XPBDPoseClip::has_track);
     godot::ClassDB::bind_method(godot::D_METHOD("sample_track", "name", "frame", "loop"), &XPBDPoseClip::sample_track, DEFVAL(false));
+    godot::ClassDB::bind_method(godot::D_METHOD("sample_track_time", "name", "time_sec", "loop"), &XPBDPoseClip::sample_track_time, DEFVAL(false));
     godot::ClassDB::bind_method(godot::D_METHOD("sample_root", "frame", "loop"), &XPBDPoseClip::sample_root, DEFVAL(true));
+    godot::ClassDB::bind_method(godot::D_METHOD("sample_root_time", "time_sec", "loop"), &XPBDPoseClip::sample_root_time, DEFVAL(true));
     godot::ClassDB::bind_method(godot::D_METHOD("get_bone_names"), &XPBDPoseClip::get_bone_names);
 }
 

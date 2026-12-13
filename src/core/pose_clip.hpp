@@ -57,13 +57,17 @@ public:
         return across_dirs_.data() + static_cast<size_t>(frame) * across_count_;
     }
 
-    // Sample optional root offset track at `frame` (lerped, not normalized). Returns {0,0,0} if no root track.
+    // Sample optional root offset track at `frame` or `time_sec` (lerped, not normalized).
     Vec3 sample_root(float frame, bool loop = true) const;
+    Vec3 sample_root_time(float time_sec, bool loop = true) const { return sample_root(time_sec * fps_, loop); }
 
-    // Query and sample arbitrary named extra Vec3 tracks (lerped, normalized per spec 4.1).
+    // Query and sample arbitrary named extra Vec3 tracks at `frame` or `time_sec` (lerped, normalized).
     bool has_track(const std::string& name) const;
     int32_t find_track_index(const std::string& name) const;
     Vec3 sample_track(const std::string& name, float frame, bool loop = false) const;
+    Vec3 sample_track_time(const std::string& name, float time_sec, bool loop = false) const {
+        return sample_track(name, time_sec * fps_, loop);
+    }
     Vec3 sample_track_by_index(int32_t track_idx, float frame, bool loop = false) const;
 
 private:

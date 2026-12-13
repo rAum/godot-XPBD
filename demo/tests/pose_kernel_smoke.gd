@@ -75,8 +75,12 @@ func _init() -> void:
 		_fail("Missing expected extra tracks on XPBDPoseClip")
 		return
 	var b_sample := clip.sample_track(&"sword.dir", 3.0, true)
-	if not b_sample.is_finite() or absf(b_sample.length() - 1.0) > 1e-4:
-		_fail("Invalid extra track sample (expected unit vector): %s" % [b_sample])
+	var b_sample_t := clip.sample_track_time(&"sword.dir", 3.0 / 30.0, true)
+	if not b_sample.is_finite() or absf(b_sample.length() - 1.0) > 1e-4 or b_sample.distance_to(b_sample_t) > 1e-5:
+		_fail("Invalid extra track sample (frame vs time): %s vs %s" % [b_sample, b_sample_t])
+		return
+	if clip.sample_root(3.0, true).distance_to(clip.sample_root_time(3.0 / 30.0, true)) > 1e-5:
+		_fail("sample_root vs sample_root_time mismatch")
 		return
 
 	# 2. Rig setup (spec `capture`), aim-child rest_dir, layered solve, bulk read-back,

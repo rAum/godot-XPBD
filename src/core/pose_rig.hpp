@@ -115,6 +115,16 @@ public:
                            const PoseClipData* prev_clip = nullptr,
                            float prev_mix = 0.0f,
                            float prev_yaw = 0.0f);
+    void sample_clip_layer_time(const PoseClipData& clip,
+                                float time_sec,
+                                bool loop,
+                                float yaw,
+                                uint32_t yaw_groups,
+                                const PoseClipData* prev_clip = nullptr,
+                                float prev_mix = 0.0f,
+                                float prev_yaw = 0.0f) {
+        sample_clip_layer(clip, time_sec * clip.fps(), loop, yaw, yaw_groups, prev_clip, prev_mix, prev_yaw);
+    }
     Vec3 get_clip_dir(int32_t bone) const;
     void set_clip_dir(int32_t bone, const Vec3& dir);
     void set_clip_dirs_bulk(const int32_t* bones, const Vec3* dirs, size_t count);
@@ -127,6 +137,9 @@ public:
     // --- Action layer ---
     void set_action_untwist(int32_t bone, float amount);
     void sample_action_layer(const PoseClipData& clip, float frame, float yaw);
+    void sample_action_layer_time(const PoseClipData& clip, float time_sec, float yaw) {
+        sample_action_layer(clip, time_sec * clip.fps(), yaw);
+    }
     void set_action(int32_t bone, const Quat& q);
     void set_actions_bulk(const int32_t* bones, const Quat* quats, size_t count);
     void clear_action(int32_t bone);
