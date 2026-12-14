@@ -154,22 +154,32 @@ inline Quat pose_quat_from_mat3(const Mat3& m) {
     return q.normalized();
 }
 
-// Shortest-arc rotation matching spec section 5.2 `arc(a, b)` & Godot Quaternion(from, to)
+// Shortest-arc rotation matching spec section 5.2 `arc(a, b)` & Godot Quaternion(from, to).
+// Uses double precision for (1 + dot) and normalization to avoid float32 cancellation near 180 deg.
 inline Quat pose_arc(const Vec3& a_in, const Vec3& b_in) {
-    const float la2 = a_in.length_sq();
-    const float lb2 = b_in.length_sq();
-    if (la2 < 1e-12f || lb2 < 1e-12f) return Quat{};
-    const Vec3 a = a_in * (1.0f / std::sqrt(la2));
-    const Vec3 b = b_in * (1.0f / std::sqrt(lb2));
-    const float d = a.dot(b);
-    if (d < -0.9995f) {
-        const Vec3 axis = (std::abs(a.x) < 0.9f) ? Vec3{1.0f, 0.0f, 0.0f} : Vec3{0.0f, 1.0f, 0.0f};
+    const double la2 = double(a_in.x) * a_in.x + double(a_in.y) * a_in.y + double(a_in.z) * a_in.z;
+    const double lb2 = double(b_in.x) * b_in.x + double(b_in.y) * b_in.y + double(b_in.z) * b_in.z;
+    if (la2 < 1e-12 || lb2 < 1e-12) return Quat{};
+    const double inv_la = 1.0 / std::sqrt(la2);
+    const double inv_lb = 1.0 / std::sqrt(lb2);
+    const double ax = a_in.x * inv_la, ay = a_in.y * inv_la, az = a_in.z * inv_la;
+    const double bx = b_in.x * inv_lb, by = b_in.y * inv_lb, bz = b_in.z * inv_lb;
+    const double d = ax * bx + ay * by + az * bz;
+    if (d < -0.9995) {
+        const Vec3 axis = (std::abs(ax) < 0.9) ? Vec3{1.0f, 0.0f, 0.0f} : Vec3{0.0f, 1.0f, 0.0f};
         return pose_quat_from_axis_angle(axis, kPosePi);
     }
-    const Vec3 c = a.cross(b);
-    const float s = std::sqrt(std::max(1e-12f, (1.0f + d) * 2.0f));
-    const float inv_s = 1.0f / s;
-    return Quat{c.x * inv_s, c.y * inv_s, c.z * inv_s, s * 0.5f}.normalized();
+    const double cx = ay * bz - az * by;
+    const double cy = az * bx - ax * bz;
+    const double cz = ax * by - ay * bx;
+    const double w = 1.0 + d;
+    const double inv_len = 1.0 / std::sqrt(cx * cx + cy * cy + cz * cz + w * w);
+    return Quat{
+        static_cast<float>(cx * inv_len),
+        static_cast<float>(cy * inv_len),
+        static_cast<float>(cz * inv_len),
+        static_cast<float>(w * inv_len)
+    };
 }
 
 // Fast minimax acos(x) for x in [0, 1]: max error < 2e-7 rad, zero libm calls.

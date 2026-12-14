@@ -116,6 +116,8 @@ public:
     void sample_action_layer_time(const godot::Ref<XPBDPoseClip>& clip, float time_sec, float yaw);
     void set_action(int32_t bone, const godot::Quaternion& q);
     void set_actions_bulk(const godot::PackedInt32Array& bones, const godot::Array& quats);
+    void set_action_prev(int32_t bone, const godot::Quaternion& q);
+    void set_action_prev_bulk(const godot::PackedInt32Array& bones, const godot::Array& quats);
     void clear_action(int32_t bone);
     void push_action_prev();
     void clear_action_layer(bool clear_prev = false);

@@ -142,6 +142,8 @@ public:
     }
     void set_action(int32_t bone, const Quat& q);
     void set_actions_bulk(const int32_t* bones, const Quat* quats, size_t count);
+    void set_action_prev(int32_t bone, const Quat& q);
+    void set_action_prev_bulk(const int32_t* bones, const Quat* quats, size_t count);
     void clear_action(int32_t bone);
     void push_action_prev();
     void clear_action_layer(bool clear_prev = false);

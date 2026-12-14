@@ -179,6 +179,12 @@ void test_math_primitives() {
     CHECK(is_unit_quat(q_anti));
     CHECK(near_v3(q_anti.rotate(a), {-a.x, -a.y, -a.z}, 1e-4f));
 
+    // Near-180 deg shortest arc (d ~ -0.9991 > -0.9995) maintains full float32 precision
+    const Vec3 near_anti = Vec3{0.04f, -1.0f, 0.01f}.normalized();
+    const Quat q_near_anti = pose_arc(a, near_anti);
+    CHECK(is_unit_quat(q_near_anti, 1e-6f));
+    CHECK(near_v3(q_near_anti.rotate(a), near_anti, 1e-6f));
+
     // 2. pose_make_frame & pose_quat_from_mat3 round-trip
     const Mat3 m = pose_make_frame(Vec3{0.3f, 0.9f, -0.2f}, Vec3{1.0f, 0.1f, 0.2f});
     CHECK(near_f(m.x.dot(m.y), 0.0f, 1e-5f));

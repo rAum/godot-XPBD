@@ -159,7 +159,9 @@ func _init() -> void:
 		_fail("set_rot / get_rot mismatch")
 		return
 
-	# clear_action single bone & clear_action_layer preserving/clearing action_prev
+	# set_action_prev / set_action_prev_bulk + clear_action / clear_action_layer
+	rig.set_action_prev(1, Quaternion(Vector3.UP, 0.25))
+	rig.set_action_prev_bulk(PackedInt32Array([1, 2]), [Quaternion(Vector3.UP, 0.3), Quaternion(Vector3.RIGHT, 0.2)])
 	rig.push_action_prev()
 	rig.clear_action_layer()
 	rig.clear_action(1)

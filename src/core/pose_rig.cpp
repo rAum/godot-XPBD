@@ -598,6 +598,23 @@ void PoseRigCore::set_actions_bulk(const int32_t* bones, const Quat* quats, size
     }
 }
 
+void PoseRigCore::set_action_prev(int32_t bone, const Quat& q) {
+    if (!valid_bone(bone, bone_count_)) return;
+    action_prev_[bone] = q;
+    has_action_prev_[bone] = 1;
+}
+
+void PoseRigCore::set_action_prev_bulk(const int32_t* bones, const Quat* quats, size_t count) {
+    if (!bones || !quats) return;
+    for (size_t i = 0; i < count; ++i) {
+        const int32_t b = bones[i];
+        if (valid_bone(b, bone_count_)) {
+            action_prev_[b] = quats[i];
+            has_action_prev_[b] = 1;
+        }
+    }
+}
+
 void PoseRigCore::clear_action(int32_t bone) {
     if (!valid_bone(bone, bone_count_)) return;
     has_action_[bone] = 0;

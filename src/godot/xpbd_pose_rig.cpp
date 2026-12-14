@@ -270,6 +270,18 @@ void XPBDPoseRig::set_actions_bulk(const godot::PackedInt32Array& bones, const g
     }
 }
 
+void XPBDPoseRig::set_action_prev(int32_t bone, const godot::Quaternion& q) {
+    core_.set_action_prev(bone, to_quat(q));
+}
+
+void XPBDPoseRig::set_action_prev_bulk(const godot::PackedInt32Array& bones, const godot::Array& quats) {
+    const int64_t n = std::min(bones.size(), quats.size());
+    const int32_t* bptr = bones.ptr();
+    for (int64_t i = 0; i < n; ++i) {
+        core_.set_action_prev(bptr[i], to_quat(godot::Quaternion(quats[i])));
+    }
+}
+
 void XPBDPoseRig::clear_action(int32_t bone) {
     core_.clear_action(bone);
 }
@@ -608,6 +620,8 @@ void XPBDPoseRig::_bind_methods() {
     ClassDB::bind_method(D_METHOD("sample_action_layer_time", "clip", "time_sec", "yaw"), &XPBDPoseRig::sample_action_layer_time);
     ClassDB::bind_method(D_METHOD("set_action", "bone", "q"), &XPBDPoseRig::set_action);
     ClassDB::bind_method(D_METHOD("set_actions_bulk", "bones", "quats"), &XPBDPoseRig::set_actions_bulk);
+    ClassDB::bind_method(D_METHOD("set_action_prev", "bone", "q"), &XPBDPoseRig::set_action_prev);
+    ClassDB::bind_method(D_METHOD("set_action_prev_bulk", "bones", "quats"), &XPBDPoseRig::set_action_prev_bulk);
     ClassDB::bind_method(D_METHOD("clear_action", "bone"), &XPBDPoseRig::clear_action);
     ClassDB::bind_method(D_METHOD("push_action_prev"), &XPBDPoseRig::push_action_prev);
     ClassDB::bind_method(D_METHOD("clear_action_layer", "clear_prev"), &XPBDPoseRig::clear_action_layer, DEFVAL(false));
