@@ -5,7 +5,7 @@ if(WIN32 AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded" CACHE STRING "Static MSVC runtime matching godot-cpp")
 endif()
 
-project(godot_xpbd_physics VERSION 0.7.3 LANGUAGES CXX)
+project(godot_xpbd_physics VERSION 0.7.4 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -98,6 +98,7 @@ if(XPBD_BUILD_GDEXTENSION)
         src/godot/xpbd_pose_clip.cpp
         src/godot/xpbd_pose_rig.cpp
         src/godot/xpbd_pose_batch.cpp
+        src/godot/xpbd_guided_chain.cpp
         src/godot/register_types.cpp
     )
 

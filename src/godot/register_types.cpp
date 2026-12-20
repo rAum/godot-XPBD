@@ -5,6 +5,7 @@
 #include "xpbd_destruction_node.hpp"
 #include "xpbd_fluid_node.hpp"
 #include "xpbd_jiggle_node.hpp"
+#include "xpbd_guided_chain.hpp"
 #include "xpbd_pose_batch.hpp"
 #include "xpbd_pose_clip.hpp"
 #include "xpbd_pose_rig.hpp"
@@ -36,6 +37,7 @@ void initialize_xpbd_module(ModuleInitializationLevel p_level) {
     GDREGISTER_CLASS(xpbd::XPBDPoseClip);
     GDREGISTER_CLASS(xpbd::XPBDPoseRig);
     GDREGISTER_CLASS(xpbd::XPBDPoseBatch);
+    GDREGISTER_CLASS(xpbd::XPBDGuidedChain);
 }
 
 void uninitialize_xpbd_module(ModuleInitializationLevel p_level) {
